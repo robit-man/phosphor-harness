@@ -1,0 +1,57 @@
+"""Launch the original Sophon streaming Talker on the local interface."""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import os
+from pathlib import Path
+import runpy
+import sys
+
+from aiohttp import web
+import torch
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, required=True, help="Pinned Sophon Realtime source")
+    parser.add_argument("--speech-weights", type=Path, required=True)
+    parser.add_argument("--port", type=int, default=18213)
+    parser.add_argument("--memory-mib", type=int)
+    parser.add_argument("--orin", action="store_true")
+    args = parser.parse_args()
+    if torch.cuda.device_count() != 1:
+        raise RuntimeError("the Talker needs one scoped CUDA device")
+    if args.orin and torch.cuda.get_device_capability(0) != (8, 7):
+        raise RuntimeError("the Orin profile needs an SM87 CUDA device")
+    if args.memory_mib:
+        device_bytes = torch.cuda.get_device_properties(0).total_memory
+        torch.cuda.set_per_process_memory_fraction(min(1, args.memory_mib * 1024**2 / device_bytes))
+
+    os.environ["SOPHON_MODEL_DIR"] = str(args.speech_weights.resolve(strict=True))
+    if args.orin:
+        os.environ.update(
+            S220_SLOTS="1", S220_PREP_WARM="0", S220_KVC_WARM="0", S220_AD_GRAPH="0",
+            S220_HIFT_GRAPH="0", S220_E2B_ALL="0", E2V2_KVCG="0",
+        )
+    args.source = args.source.resolve(strict=True)
+    entry = args.source / "sophon_expressive/talker220_server.py"
+    entry.resolve(strict=True)
+    sys.path.insert(0, str(args.source))
+    run_app = web.run_app
+
+    def start_on_loopback(*app_args, **app_kwargs):
+        gc.collect()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        app_kwargs["host"] = "127.0.0.1"
+        return run_app(*app_args, **app_kwargs)
+
+    web.run_app = start_on_loopback
+    sys.argv = [str(entry), "--port", str(args.port)]
+    runpy.run_path(str(entry), run_name="__main__")
+
+
+if __name__ == "__main__":
+    main()

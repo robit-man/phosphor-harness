@@ -1,0 +1,68 @@
+"""Operate the standalone Sophon harness and its local tool reviews."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+from .tools import CORE_TOOLS, REVIEW_TOOLS, PortalTools, ReviewQueue
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tools-url", default="http://127.0.0.1:18214")
+    parser.add_argument("--token-file", type=Path, required=True)
+    parser.add_argument("--reviews", type=Path, required=True)
+    actions = parser.add_subparsers(dest="command", required=True)
+    actions.add_parser("tools", help="List the exact tool catalog")
+    actions.add_parser("reviews", help="Show pending host actions")
+    attach = actions.add_parser("attach", help="Index an operator-selected document for the voice session")
+    attach.add_argument("path", type=Path)
+    approve = actions.add_parser("approve", help="Approve the exact arguments of one pending action")
+    approve.add_argument("id")
+    run = actions.add_parser("voice", help="Run local audio capture and playback")
+    run.add_argument("--suite", type=Path, required=True, help="Pinned Fine-Tuning Suite source checkout")
+    run.add_argument("--profile", type=Path, required=True)
+    run.add_argument("--vad", type=Path, required=True)
+    run.add_argument("--memory-mib", type=int, required=True)
+    run.add_argument("--orin", action="store_true")
+    run.add_argument("--channels", type=int, default=1)
+    run.add_argument("--channel", type=int, default=0)
+    run.add_argument("--source")
+    run.add_argument("--sink")
+    run.add_argument("--probe", type=Path, action="append", default=[])
+    run.add_argument("--probe-only", action="store_true")
+    args = parser.parse_args()
+
+    if args.command == "voice":
+        if not 0 <= args.channel < args.channels <= 32:
+            parser.error("choose a valid PulseAudio capture channel")
+        if args.probe_only and not args.probe:
+            parser.error("supply at least one WAV with --probe-only")
+        sys.path.insert(0, str(args.suite.resolve(strict=True)))
+        from .voice import start
+        start(args)
+        return
+
+    reviews = ReviewQueue(args.reviews)
+    if args.command == "approve":
+        value = reviews.approve(args.id)
+    elif args.command == "reviews":
+        value = reviews.pending()
+    elif args.command == "attach":
+        with PortalTools(args.tools_url, args.token_file, reviews) as tools:
+            value = tools.attach(args.path)
+    else:
+        with PortalTools(args.tools_url, args.token_file, reviews) as tools:
+            value = [
+                {**item, "shown_initially": item["function"]["name"] in CORE_TOOLS,
+                 "needs_review": item["function"]["name"] in REVIEW_TOOLS}
+                for item in tools.definitions
+            ]
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,19 @@
+{
+  "fine_tuning_suite": {
+    "repository": "https://github.com/robit-man/fine_tuning_suite",
+    "commit": "39baa3ac0901b941bee60d70404454c79fae716f"
+  },
+  "qwen_omni_adapters": {
+    "repository": "https://github.com/robit-man/qwen-omni-adapters",
+    "commit": "3c84f89822666a81d67094ddf105fcf589658dbd"
+  },
+  "sophon_realtime": {
+    "repository": "https://github.com/adventists-ai/sophon-realtime",
+    "commit": "2eddefbdee84fe32e4b27b8c1b67b5e3af0e68b6"
+  },
+  "evaluated_acoustic_bundle": {
+    "id": "qwen4b-sophon-native-midpoint-cac37de",
+    "manifest_sha256": "2ee6956c65a684159abb3079f175340d9ea1c7759854de22d33e1d63c5d07e32",
+    "distribution": "operator-supplied experimental checkpoint"
+  }
+}

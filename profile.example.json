@@ -1,0 +1,11 @@
+{
+  "schema": "robit.sophon-native-server.v1",
+  "model": "midpoint/qwen",
+  "donor_config": "midpoint/donor",
+  "donor_projector": "midpoint/acoustic/comprehension-projector.gguf",
+  "connector": "midpoint/connector",
+  "speech_worker_url": "ws://127.0.0.1:18213/tts",
+  "language": "en",
+  "max_new_tokens": 160,
+  "system_prompt": "Listen to the user and answer briefly. Use the clock and math tools when asked. To use other capabilities, call tool_search for the relevant family, then call the tool with the exact required arguments. Use tool results to answer. Ask for clarification when a spoken name or argument is uncertain."
+}

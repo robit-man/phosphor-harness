@@ -1,0 +1,287 @@
+"""Feed physical microphone turns into the native 4B stack and original Talker."""
+
+from __future__ import annotations
+
+from collections import deque
+import inspect
+import json
+from pathlib import Path
+import re
+import subprocess
+from threading import Event
+import time
+
+import numpy as np
+import onnxruntime as ort
+from scipy.signal import resample_poly
+import soundfile as sf
+import torch
+from jsonschema import ValidationError
+from training_suite.models.backplane import NativeAudioBackplane
+from training_suite.models.native_turn import NativeAssistantTurn, decode_native_turn
+from training_suite.sophon_native_server import load_acoustic_stack, read_profile
+import training_suite.sophon_native_server as native_server
+from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame, NativeToolResult, NativeTurnRuntime
+from training_suite.sophon_speech import SophonSpeech
+from training_suite.training.omni_encoder_bridge import PackedLanguageInputs
+
+from .tools import CORE_TOOLS, PortalTools, ReviewQueue
+
+RATE = 16_000
+FRAME = 512
+_MARKER = re.compile(r"\ufdd0([0-9]+)\ufdd1")
+
+
+def log(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+class SpeechDetector:
+    def __init__(self, model: Path):
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = options.inter_op_num_threads = 1
+        self.session = ort.InferenceSession(str(model), sess_options=options, providers=["CPUExecutionProvider"])
+        self.state = np.zeros((2, 1, 128), dtype=np.float32)
+        self.context = np.zeros(64, dtype=np.float32)
+
+    def probability(self, audio) -> float:
+        signal = np.concatenate((self.context, audio))[None, :]
+        score, self.state = self.session.run(None, {
+            "input": signal, "state": self.state, "sr": np.array(RATE, dtype=np.int64),
+        })
+        self.context = audio[-64:].copy()
+        return float(score[0, 0])
+
+
+def capture_turn(source: str, vad: SpeechDetector, channels: int, channel: int):
+    command = [
+        "parec", "--raw", "--device", source, "--format=s16le", f"--rate={RATE}",
+        f"--channels={channels}", "--latency-msec=35",
+    ]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as capture:
+        try:
+            lead = deque(maxlen=10)
+            speech = []
+            voiced = quiet = 0
+            frame_size = FRAME * channels * 2
+            while raw := capture.stdout.read(frame_size):
+                if len(raw) != frame_size:
+                    break
+                mono = np.frombuffer(raw, dtype="<i2").reshape(FRAME, channels)[:, channel]
+                audio = mono.astype(np.float32) / 32768
+                probability = vad.probability(audio)
+                if not speech:
+                    lead.append(audio)
+                    voiced = voiced + 1 if probability >= 0.6 else 0
+                    if voiced >= 5:
+                        speech.extend(lead)
+                        log(event="speech_detected")
+                    continue
+                speech.append(audio)
+                quiet = quiet + 1 if probability < 0.38 else 0
+                if quiet >= 15 or len(speech) >= 625:
+                    return np.concatenate(speech)
+        finally:
+            capture.terminate()
+            capture.wait(timeout=4)
+    raise RuntimeError("microphone capture ended")
+
+
+def configure_orin(memory_limit_mib: int):
+    if torch.cuda.device_count() != 1 or torch.cuda.get_device_capability(0) != (8, 7):
+        raise RuntimeError("the Orin profile requires one SM87 CUDA device")
+    capacity = torch.cuda.get_device_properties(0).total_memory
+    if not 0 < memory_limit_mib * 1024**2 <= capacity:
+        raise ValueError("invalid Orin CUDA memory limit")
+    torch.cuda.set_per_process_memory_fraction(memory_limit_mib * 1024**2 / capacity, device=0)
+
+
+def configure_encoder_compatibility():
+    from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeAudioEncoder
+
+    forward = Qwen3OmniMoeAudioEncoder.forward
+    parameters = inspect.signature(forward).parameters
+    if "return_dict" not in parameters and not any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    ):
+        def compatible_forward(self, *args, return_dict=None, **kwargs):
+            return forward(self, *args, **kwargs)
+        Qwen3OmniMoeAudioEncoder.forward = compatible_forward
+
+
+def active_tools(definitions, messages, audio_index):
+    """Reveal exact typed schemas from the current turn's latest discovery receipt."""
+    chosen = set(CORE_TOOLS)
+    for message in reversed(messages[(audio_index + 1) if audio_index is not None else 0:]):
+        if message.get("role") != "tool":
+            continue
+        try:
+            envelope = json.loads(message.get("content", ""))
+        except (TypeError, ValueError):
+            break
+        data = envelope.get("data")
+        if message.get("name") == "tool_search" and isinstance(data, dict) and data.get("allowlisted_only") is True:
+            chosen.update(name for name in data.get("available_tools", []) if isinstance(name, str))
+        break
+    return [item for item in definitions if item["function"]["name"] in chosen]
+
+
+class VoiceBackplane(NativeAudioBackplane):
+    """Retain bounded acoustic spans and render only the active tool schemas."""
+
+    prior_audio = ()
+
+    def pack(self, messages, media=None, *, tools=None, audio_index=None):
+        if not self.prior_audio or media is None:
+            return super().pack(messages, media, tools=tools, audio_index=audio_index)
+        positions = {**dict(self.prior_audio), audio_index: media}
+        rendered_messages = [
+            {**message, "content": f"\ufdd0{index}\ufdd1\n" + message["content"]}
+            if index in positions else message
+            for index, message in enumerate(messages)
+        ]
+        text = self.tokenizer.apply_chat_template(
+            rendered_messages, tools=tools, tokenize=False, add_generation_prompt=True,
+        )
+        markers = list(_MARKER.finditer(text))
+        if [int(marker.group(1)) for marker in markers] != sorted(positions):
+            raise ValueError("the native chat template moved an audio span")
+        table = self.model.get_input_embeddings()
+        device = table.weight.device
+        embedding_parts, mask_parts = [], []
+
+        def append_text(segment):
+            ids = self.tokenizer.encode(segment, add_special_tokens=False, return_tensors="pt").to(device)
+            embedding_parts.append(table(ids))
+            mask_parts.append(torch.ones_like(ids, dtype=torch.bool))
+
+        offset = 0
+        for marker in markers:
+            append_text(text[offset:marker.start()])
+            span = positions[int(marker.group(1))]
+            embedding_parts.append(span.embeddings.to(device=device, dtype=table.weight.dtype))
+            mask_parts.append(span.attention_mask.to(device=device, dtype=torch.bool))
+            offset = marker.end()
+        append_text(text[offset:])
+        return PackedLanguageInputs(torch.cat(embedding_parts, dim=1), torch.cat(mask_parts, dim=1), None)
+
+    def complete_turn(self, messages, *, media=None, tools=None, audio_index=None,
+                      max_new_tokens, cancelled):
+        allowed = active_tools(tools or [], messages, audio_index)
+        with torch.inference_mode():
+            packed = self.pack(messages, media, tools=allowed, audio_index=audio_index)
+            ids = self.generate(packed, max_new_tokens=max_new_tokens, cancelled=cancelled)
+            raw = self.tokenizer.decode(ids[0], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        if cancelled.is_set():
+            return None
+        turn = decode_native_turn(self.signature.architecture, raw)
+        names = {item["function"]["name"] for item in allowed}
+        if any(call.name not in names for call in turn.calls):
+            raise ValueError("the model requested a tool outside its current catalog")
+        return turn
+
+
+def read_wave(path: Path):
+    audio, rate = sf.read(path, dtype="float32")
+    if audio.ndim != 1:
+        raise ValueError("use a mono WAV for replay")
+    return resample_poly(audio, RATE, rate).astype(np.float32)
+
+
+def conduct_turn(audio, history, profile, runtime, embed, tools, *, sink=None, fixture=None):
+    start = time.monotonic()
+    cancel = Event()
+    media = embed((np.clip(audio, -1, 32767 / 32768) * 32768).astype("<i2").tobytes(), cancel)
+    messages = [{"role": "system", "content": profile["system_prompt"]}]
+    prior_audio = []
+    for earlier_audio, earlier_messages in history:
+        prior_audio.append((len(messages), earlier_audio))
+        messages.extend(earlier_messages)
+    user = {"role": "user", "content": ""}
+    messages.append(user)
+    transcript = [user]
+    runtime.backplane.prior_audio = prior_audio
+    first = player = None
+    reply = ""
+    results = []
+    try:
+        for event in tools.run_committed_turn(
+            runtime, messages, media=media, cancelled=cancel,
+            max_new_tokens=profile["max_new_tokens"], max_tool_rounds=6,
+            language=profile["language"],
+        ):
+            if isinstance(event, NativeAssistantTurn):
+                transcript.append(event.as_message())
+                if event.calls:
+                    log(event="tool_call", names=[call.name for call in event.calls], fixture=fixture)
+                else:
+                    reply = event.text
+            elif isinstance(event, NativeToolResult):
+                transcript.append(event.as_message())
+                results.append({"name": event.call.name, "status": event.status})
+                log(event="tool_result", name=event.call.name, status=event.status, fixture=fixture)
+            elif isinstance(event, NativeSpeechFailure):
+                raise RuntimeError(event.message)
+            elif isinstance(event, NativeSpeechFrame):
+                payload = event.pcm
+                if first is None and len(payload) and np.max(np.abs(np.frombuffer(payload, dtype="<i2").astype(np.int32))) > 30:
+                    first = round(time.monotonic() - start, 3)
+                    log(event="first_non_silent_pcm", after_turn_commit_s=first,
+                        speaker_stream=bool(sink), fixture=fixture)
+                if sink:
+                    if player is None:
+                        player = subprocess.Popen(
+                            ["pacat", "--raw", "--playback", "--device", sink, "--format=s16le",
+                             "--rate=24000", "--channels=1", "--latency-msec=65",
+                             "--client-name=Sophon standalone"], stdin=subprocess.PIPE,
+                        )
+                    player.stdin.write(payload)
+    finally:
+        cancel.set()
+        runtime.backplane.prior_audio = ()
+        if player is not None:
+            player.stdin.close()
+            if player.wait(timeout=12) != 0:
+                raise RuntimeError("speaker playback failed")
+    if not reply.strip() or first is None:
+        raise RuntimeError("turn produced no audible final response")
+    history.append((media, transcript))
+    return reply, results
+
+
+def start(args):
+    if args.orin:
+        native_server.configure_scoped_cuda = configure_orin
+        configure_encoder_compatibility()
+    torch.set_num_threads(2)
+    profile = read_profile(args.profile)
+    backplane, embed, metadata = load_acoustic_stack(profile, args.memory_mib)
+    if backplane.signature.architecture != "qwen3":
+        raise ValueError("the acoustic history profile requires a Qwen3 backplane")
+    backplane = VoiceBackplane(backplane.model, backplane.tokenizer)
+    runtime = NativeTurnRuntime(backplane, SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice")))
+    with PortalTools(args.tools_url, args.token_file, ReviewQueue(args.reviews)) as tools:
+        log(event="voice_ready", catalog_size=len(tools.definitions), **metadata)
+        for path in args.probe:
+            try:
+                reply, results = conduct_turn(read_wave(path), deque(maxlen=6), profile, runtime,
+                                              embed, tools, fixture=path.name)
+            except (RuntimeError, OSError, ValueError, ValidationError) as error:
+                log(event="fixture_failed", fixture=path.name, error_type=type(error).__name__)
+                continue
+            log(event="fixture_complete", fixture=path.name, reply=reply, tools=results)
+        if args.probe_only:
+            return
+        source = args.source or subprocess.check_output(["pactl", "get-default-source"], text=True).strip()
+        sink = args.sink or subprocess.check_output(["pactl", "get-default-sink"], text=True).strip()
+        vad = SpeechDetector(args.vad)
+        history = deque(maxlen=6)
+        log(event="listening", source=source, sink=sink)
+        while True:
+            audio = capture_turn(source, vad, args.channels, args.channel)
+            try:
+                conduct_turn(audio, history, profile, runtime, embed, tools, sink=sink)
+            except (RuntimeError, OSError, ValueError, ValidationError) as error:
+                log(event="turn_failed", error_type=type(error).__name__)
+                continue
+            log(event="turn_complete", retained_turns=len(history))

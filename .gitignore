@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+runtime/
+runtime-data/
+*.wav
+*.gguf
+*.safetensors
+*.sqlite*
+*.token
+.env

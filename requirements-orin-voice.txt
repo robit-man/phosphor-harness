@@ -1,0 +1,16 @@
+# Install platform-matched PyTorch separately.
+numpy==1.26.1
+scipy==1.15.3
+soundfile==0.13.1
+onnxruntime==1.23.2
+transformers==4.57.6
+accelerate==1.10.1
+tokenizers==0.22.2
+huggingface-hub==0.36.0
+gguf==0.17.1
+safetensors==0.6.2
+httpx==0.28.1
+num2words==0.5.14
+jsonschema==4.26.0
+websockets==15.0.1
+flask==3.1.2
