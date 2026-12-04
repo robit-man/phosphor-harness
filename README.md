@@ -4,7 +4,7 @@ A Linux microphone and speaker harness for a native acoustic Qwen 4B backplane a
 
 ## Capabilities
 
-The pinned adapter exposes 47 tools in 20 families. The model starts with clock, system information, arithmetic, session memory, and typed tool discovery. Discovery adds the selected family's exact schemas to the next model round. The full catalog includes web search and fetch, documents and OCR, notes and tasks, MCP connections, file delivery, browser and desktop operations, camera requests, and device tools.
+The pinned adapter exposes 47 tools in 20 families. The harness adds a headlines tool. The model starts with clock, system information, arithmetic, session memory, web access, and typed tool discovery. Discovery adds the selected family's exact schemas to the next model round. Ask for the latest news to get dated headlines from BBC News, or supply a topic for Bing News discovery. The full catalog includes web search and fetch, documents and OCR, notes and tasks, MCP connections, file delivery, browser and desktop operations, camera requests, and device tools.
 
 The harness preserves typed argument validation, native tool-result messages, and tool execution after the microphone turn commits. Host-changing and sensitive commands go through a local review of the exact call arguments. The tool server listens on loopback and stores its bearer token in a private file.
 

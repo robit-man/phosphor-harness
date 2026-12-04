@@ -14,11 +14,12 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from .news import NEWS_TOOL, get_headlines
 from .portal_server import read_token
 
 CORE_TOOLS = (
     "tool_search", "get_current_time", "get_system_snapshot", "safe_math_eval",
-    "memory_write", "memory_read", "memory_search",
+    "memory_write", "memory_read", "memory_search", "get_news_headlines", "web_search", "web_fetch",
 )
 # These operations can change or inspect an operator's environment outside the
 # conversation. The user reviews the exact call outside model-generated speech.
@@ -165,6 +166,7 @@ class PortalTools:
             tools[name] = definition
         if "tool_search" not in tools:
             raise ValueError("the tool API does not expose typed tool discovery")
+        tools.setdefault("get_news_headlines", NEWS_TOOL)
         return tools
 
     @property
@@ -182,6 +184,8 @@ class PortalTools:
     def invoke(self, name: str, arguments: dict) -> dict:
         if name not in self._definitions:
             return {"ok": False, "error": "unknown_tool"}
+        if name == "get_news_headlines":
+            return get_headlines(arguments)
         if name in REVIEW_TOOLS:
             pending = self.reviews.check(self.session, name, arguments)
             if pending is not None:

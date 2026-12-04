@@ -37,7 +37,7 @@ class ToolTests(unittest.TestCase):
 
             with PortalTools("http://127.0.0.1:18214", token, reviews,
                              transport=httpx.MockTransport(handler)) as tools:
-                self.assertEqual(len(tools.definitions), 3)
+                self.assertEqual(len(tools.definitions), 4)
                 self.assertEqual(tools.invoke("get_current_time", {}), {"value": 323})
                 original = {"command": "printf fixture", "intent": "inspect"}
                 pending = tools.invoke("shell", original)
