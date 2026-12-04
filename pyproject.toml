@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sophon-standalone-harness"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standalone Sophon voice harness with the Qwen Omni Adapters tool catalog"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}

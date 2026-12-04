@@ -1,4 +1,4 @@
-"""Feed physical microphone turns into the native 4B stack and original Talker."""
+"""Feed microphone turns into a structured backplane and the original Talker."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from training_suite.sophon_speech import SophonSpeech
 from training_suite.training.omni_encoder_bridge import PackedLanguageInputs
 
 from .playback_rearm import PlaybackRearm
-from .tools import CORE_TOOLS, PortalTools, ReviewQueue
+from .tools import VOICE_TOOL_ROUNDS, PortalTools, ReviewQueue, active_tools
 
 RATE = 16_000
 FRAME = 512
@@ -120,23 +120,6 @@ def configure_encoder_compatibility():
         Qwen3OmniMoeAudioEncoder.forward = compatible_forward
 
 
-def active_tools(definitions, messages, audio_index):
-    """Reveal exact typed schemas from the current turn's latest discovery receipt."""
-    chosen = set(CORE_TOOLS)
-    for message in reversed(messages[(audio_index + 1) if audio_index is not None else 0:]):
-        if message.get("role") != "tool":
-            continue
-        try:
-            envelope = json.loads(message.get("content", ""))
-        except (TypeError, ValueError):
-            break
-        data = envelope.get("data")
-        if message.get("name") == "tool_search" and isinstance(data, dict) and data.get("allowlisted_only") is True:
-            chosen.update(name for name in data.get("available_tools", []) if isinstance(name, str))
-        break
-    return [item for item in definitions if item["function"]["name"] in chosen]
-
-
 class VoiceBackplane(NativeAudioBackplane):
     """Retain bounded acoustic spans and render only the active tool schemas."""
 
@@ -218,7 +201,7 @@ def conduct_turn(audio, history, profile, runtime, embed, tools, *, sink=None, f
     try:
         for event in tools.run_committed_turn(
             runtime, messages, media=media, cancelled=cancel,
-            max_new_tokens=profile["max_new_tokens"], max_tool_rounds=6,
+            max_new_tokens=profile["max_new_tokens"], max_tool_rounds=VOICE_TOOL_ROUNDS,
             language=profile["language"],
         ):
             if isinstance(event, NativeAssistantTurn):
@@ -261,6 +244,14 @@ def conduct_turn(audio, history, profile, runtime, embed, tools, *, sink=None, f
 
 
 def start(args):
+    if args.ornith_url:
+        from .ornith import AudioTurn, OrnithBackplane
+
+        profile = json.loads(args.profile.read_text(encoding="utf-8"))
+        with OrnithBackplane(args.ornith_url, args.ornith_model) as backplane:
+            run_voice(args, profile, backplane, lambda pcm, cancel: AudioTurn(pcm),
+                      {"backplane": args.ornith_model, "audio_path": "trained_transcript_bridge"})
+        return
     if args.orin:
         native_server.configure_scoped_cuda = configure_orin
         configure_encoder_compatibility()
@@ -270,12 +261,18 @@ def start(args):
     if backplane.signature.architecture != "qwen3":
         raise ValueError("the acoustic history profile requires a Qwen3 backplane")
     backplane = VoiceBackplane(backplane.model, backplane.tokenizer)
+    run_voice(args, profile, backplane, embed, metadata)
+
+
+def run_voice(args, profile, backplane, embed, metadata):
     runtime = NativeTurnRuntime(backplane, SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice")))
+    replay_history = deque(maxlen=6)
     with PortalTools(args.tools_url, args.token_file, ReviewQueue(args.reviews)) as tools:
         log(event="voice_ready", catalog_size=len(tools.definitions), **metadata)
         for path in args.probe:
             try:
-                reply, results = conduct_turn(read_wave(path), deque(maxlen=6), profile, runtime,
+                history = replay_history if args.probe_history else deque(maxlen=6)
+                reply, results = conduct_turn(read_wave(path), history, profile, runtime,
                                               embed, tools, fixture=path.name)
             except (RuntimeError, OSError, ValueError, ValidationError) as error:
                 log(event="fixture_failed", fixture=path.name, error_type=type(error).__name__)

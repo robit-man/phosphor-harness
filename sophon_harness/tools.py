@@ -21,6 +21,7 @@ CORE_TOOLS = (
     "tool_search", "get_current_time", "get_system_snapshot", "safe_math_eval",
     "memory_write", "memory_read", "memory_search", "get_news_headlines", "web_search", "web_fetch",
 )
+VOICE_TOOL_ROUNDS = 6
 # These operations can change or inspect an operator's environment outside the
 # conversation. The user reviews the exact call outside model-generated speech.
 REVIEW_TOOLS = frozenset({
@@ -34,6 +35,24 @@ MAX_RESPONSE = 24 * 1024 * 1024
 MAX_RECEIPT = 12_000
 APPROVAL_TTL = 300
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
+
+
+def active_tools(definitions, messages, audio_index):
+    """Retain exact typed schemas revealed during the current committed turn."""
+    chosen = set(CORE_TOOLS)
+    for message in reversed(messages[(audio_index + 1) if audio_index is not None else 0:]):
+        if message.get("role") != "tool":
+            continue
+        try:
+            envelope = json.loads(message.get("content", ""))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(envelope, dict):
+            continue
+        data = envelope.get("data")
+        if message.get("name") == "tool_search" and isinstance(data, dict) and data.get("allowlisted_only") is True:
+            chosen.update(name for name in data.get("available_tools", []) if isinstance(name, str))
+    return [item for item in definitions if item["function"]["name"] in chosen]
 _ID = re.compile(r"[a-f0-9]{24}\Z")
 
 

@@ -26,7 +26,9 @@ def main() -> None:
     run.add_argument("--suite", type=Path, required=True, help="Pinned Fine-Tuning Suite source checkout")
     run.add_argument("--profile", type=Path, required=True)
     run.add_argument("--vad", type=Path, required=True)
-    run.add_argument("--memory-mib", type=int, required=True)
+    run.add_argument("--memory-mib", type=int, help="CUDA memory reservation for the native Qwen 4B loader")
+    run.add_argument("--ornith-url", help="Loopback address of the Ornith llama-server")
+    run.add_argument("--ornith-model", default="ornith-1.5-9b")
     run.add_argument("--orin", action="store_true")
     run.add_argument("--channels", type=int, default=1)
     run.add_argument("--channel", type=int, default=0)
@@ -34,6 +36,7 @@ def main() -> None:
     run.add_argument("--sink")
     run.add_argument("--probe", type=Path, action="append", default=[])
     run.add_argument("--probe-only", action="store_true")
+    run.add_argument("--probe-history", action="store_true", help="Retain conversation state across WAV replays")
     args = parser.parse_args()
 
     if args.command == "voice":
@@ -41,6 +44,8 @@ def main() -> None:
             parser.error("choose a valid PulseAudio capture channel")
         if args.probe_only and not args.probe:
             parser.error("supply at least one WAV with --probe-only")
+        if args.ornith_url is None and args.memory_mib is None:
+            parser.error("supply --memory-mib for Qwen 4B or --ornith-url for Ornith 9B")
         sys.path.insert(0, str(args.suite.resolve(strict=True)))
         from .voice import start
         start(args)
