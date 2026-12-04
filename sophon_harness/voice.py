@@ -25,6 +25,7 @@ from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame
 from training_suite.sophon_speech import SophonSpeech
 from training_suite.training.omni_encoder_bridge import PackedLanguageInputs
 
+from .playback_rearm import PlaybackRearm
 from .tools import CORE_TOOLS, PortalTools, ReviewQueue
 
 RATE = 16_000
@@ -41,6 +42,9 @@ class SpeechDetector:
         options = ort.SessionOptions()
         options.intra_op_num_threads = options.inter_op_num_threads = 1
         self.session = ort.InferenceSession(str(model), sess_options=options, providers=["CPUExecutionProvider"])
+        self.reset()
+
+    def reset(self):
         self.state = np.zeros((2, 1, 128), dtype=np.float32)
         self.context = np.zeros(64, dtype=np.float32)
 
@@ -53,13 +57,15 @@ class SpeechDetector:
         return float(score[0, 0])
 
 
-def capture_turn(source: str, vad: SpeechDetector, channels: int, channel: int):
+def capture_turn(source: str, vad: SpeechDetector, channels: int, channel: int, *, after_playback=False):
     command = [
         "parec", "--raw", "--device", source, "--format=s16le", f"--rate={RATE}",
         f"--channels={channels}", "--latency-msec=35",
     ]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as capture:
         try:
+            vad.reset()
+            rearm = PlaybackRearm() if after_playback else None
             lead = deque(maxlen=10)
             speech = []
             voiced = quiet = 0
@@ -70,6 +76,11 @@ def capture_turn(source: str, vad: SpeechDetector, channels: int, channel: int):
                 mono = np.frombuffer(raw, dtype="<i2").reshape(FRAME, channels)[:, channel]
                 audio = mono.astype(np.float32) / 32768
                 probability = vad.probability(audio)
+                if rearm is not None:
+                    if rearm.advance(probability):
+                        log(event="microphone_rearmed", delay_ms=rearm.frames_seen * FRAME * 1000 // RATE)
+                        rearm = None
+                    continue
                 if not speech:
                     lead.append(audio)
                     voiced = voiced + 1 if probability >= 0.6 else 0
@@ -276,9 +287,11 @@ def start(args):
         sink = args.sink or subprocess.check_output(["pactl", "get-default-sink"], text=True).strip()
         vad = SpeechDetector(args.vad)
         history = deque(maxlen=6)
+        after_playback = False
         log(event="listening", source=source, sink=sink)
         while True:
-            audio = capture_turn(source, vad, args.channels, args.channel)
+            audio = capture_turn(source, vad, args.channels, args.channel, after_playback=after_playback)
+            after_playback = True
             try:
                 conduct_turn(audio, history, profile, runtime, embed, tools, sink=sink)
             except (RuntimeError, OSError, ValueError, ValidationError) as error:

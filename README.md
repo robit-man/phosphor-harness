@@ -48,7 +48,7 @@ sophon-harness --token-file runtime/state/portal.token --reviews runtime/state/r
   --memory-mib 16384 --orin --channels 6
 ```
 
-Speak into the microphone and pause for a response. The harness retains six turns in process memory and uses turn-based microphone capture and playback. Add `--probe /path/to/input.wav --probe-only` for an offline audio replay.
+Speak into the microphone and pause for a response. The harness retains six turns in process memory and uses turn-based microphone capture and playback. Capture rearms after a short quiet interval following playback to reject the speaker's tail. Add `--probe /path/to/input.wav --probe-only` for an offline audio replay.
 
 ## Inspect tools and review an action
 
