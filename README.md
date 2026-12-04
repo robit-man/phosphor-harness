@@ -4,11 +4,11 @@ A Linux microphone and speaker harness with interchangeable Ornith 1.5 9B and na
 
 ## Capabilities
 
-The pinned adapter exposes 47 tools in 20 families. The harness adds a headlines tool. The model starts with clock, system information, arithmetic, session memory, web access, and typed tool discovery. Discovery adds the selected family's exact schemas to the next model round. Ask for the latest news to get dated headlines from BBC News, or supply a topic for Bing News discovery. The full catalog includes web search and fetch, documents and OCR, notes and tasks, MCP connections, file delivery, browser and desktop operations, camera requests, and device tools.
+The pinned adapter exposes 47 tools in 20 families. The harness adds a headlines tool. The model starts with clock, approximate current location, system information, arithmetic, session memory, web access, and typed tool discovery. Discovery makes the complete catalog available by family and retains each selected family's exact schemas throughout the turn. The catalog includes shell execution, dedicated terminal sessions, workspace files, web, documents, notes and tasks, MCP, file delivery, browser, desktop, camera, and peripheral tools.
 
 The harness preserves typed argument validation, native tool-result messages, and tool execution after the microphone turn commits. Host-changing and sensitive commands go through a local review of the exact call arguments. The tool server listens on loopback and stores its bearer token in a private file.
 
-Both profiles accept microphone audio. Camera and desktop tools can return observations and artifact receipts. This microphone session consumes their text receipts. Connector credentials, camera services, an authorized desktop session, an archive, and background or helper workers are deployment prerequisites for the corresponding tools.
+Both profiles accept microphone audio. Ornith also accepts an operator-selected JPEG or PNG alongside the spoken request. Camera and desktop tools can return observations and artifact receipts. The microphone session consumes their text receipts. Connector credentials, camera services, an authorized desktop session, an archive, and background or helper workers are deployment prerequisites for the corresponding tools.
 
 ## Prepare the shared runtime
 
@@ -85,6 +85,8 @@ sophon-harness --token-file runtime/state/portal.token --reviews runtime/state/r
 
 Speak into the microphone and pause for a response. Capture rearms after a short quiet interval following playback to reject the speaker's tail. Add `--probe /path/to/input.wav --probe-only` for an offline audio replay. Repeat `--probe` with `--probe-history` to replay a multi-turn conversation.
 
+With the 9B profile, add `--image /path/to/image.png` to attach the current contents of a JPEG or PNG file at commit. The vision projector receives the image pixels alongside the transcribed request. The backplane carries the resulting visual evidence through that turn's structured tool calls. Keep the image at or below 8 MiB.
+
 ## Inspect tools and review an action
 
 ```bash
@@ -94,7 +96,13 @@ sophon-harness --token-file runtime/state/portal.token --reviews runtime/state/r
 
 To authorize one pending action, inspect its exact arguments, run the same command with `approve REVIEW_ID`, and repeat the request within five minutes. An approval is single-use. The adapter's independent configuration, ownership checks, and platform requirements still apply.
 
-Use `attach /path/to/document.pdf` with the same CLI options to index an operator-selected document in the current voice session. Then ask the model to find information in the attachment. The document remains in the adapter's session store.
+Use `attach /path/to/document.pdf` with the same CLI options to index an operator-selected document in the current voice session. Attach an audio or video file the same way to use the adapter's media inspection tools. These tools report observed media metadata. Native image input uses `voice --image`.
+
+Use `location --file /path/to/location.json` with the same CLI options to provide approximate location to the current session. A location object can contain a city, region, and country. Use `location --clear` to remove it. The tool reports unavailable when the session has no location.
+
+Tool failures retain the executor's reason, exit code, or approved alternatives. The model can correct invalid arguments or choose an indicated capability. A transient read can repeat the exact request once. A rejected schema is repaired before dispatch. Sensitive calls, including corrections to an already reviewed shell command, require their own exact one-shot approval.
+
+The voice profile accepts `tool_timeout_s` for longer calls. A transport timeout may leave the outcome unknown, so verify command effects before requesting another execution.
 
 ## Verification on Jetson AGX Orin
 

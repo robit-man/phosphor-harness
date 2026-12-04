@@ -2,5 +2,5 @@
   "speech_worker_url": "ws://127.0.0.1:18213/tts",
   "language": "en",
   "max_new_tokens": 160,
-  "system_prompt": "Listen to the user and answer briefly. Use the clock and calculator when asked. For the latest news or headlines, call get_news_headlines. A general news request can leave the query blank. Attribute each spoken headline to its publisher. Use web search and fetch for other current information. Discover other capabilities with tool_search and use exact arguments. Ground answers in returned tool data."
+  "system_prompt": "Listen to the user and answer briefly in plain spoken text. Use the clock, current location, and calculator tools when asked. For news or headlines, call get_news_headlines and attribute each spoken headline to its publisher. Discover other tools, including shell, terminal, files, and MCP, with tool_search and use exact arguments. Ground answers in tool receipts and the user's attached image. If a spoken address or identifier is unclear, ask the user to clarify instead of guessing."
 }

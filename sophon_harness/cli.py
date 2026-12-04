@@ -20,6 +20,10 @@ def main() -> None:
     actions.add_parser("reviews", help="Show pending host actions")
     attach = actions.add_parser("attach", help="Index an operator-selected document for the voice session")
     attach.add_argument("path", type=Path)
+    location = actions.add_parser("location", help="Supply or clear approximate location for the current session")
+    location_source = location.add_mutually_exclusive_group(required=True)
+    location_source.add_argument("--file", type=Path, help="Operator-provided geolocation JSON")
+    location_source.add_argument("--clear", action="store_true")
     approve = actions.add_parser("approve", help="Approve the exact arguments of one pending action")
     approve.add_argument("id")
     run = actions.add_parser("voice", help="Run local audio capture and playback")
@@ -29,6 +33,7 @@ def main() -> None:
     run.add_argument("--memory-mib", type=int, help="CUDA memory reservation for the native Qwen 4B loader")
     run.add_argument("--ornith-url", help="Loopback address of the Ornith llama-server")
     run.add_argument("--ornith-model", default="ornith-1.5-9b")
+    run.add_argument("--image", type=Path, help="Attach this JPEG or PNG to each committed voice or probe turn")
     run.add_argument("--orin", action="store_true")
     run.add_argument("--channels", type=int, default=1)
     run.add_argument("--channel", type=int, default=0)
@@ -46,6 +51,8 @@ def main() -> None:
             parser.error("supply at least one WAV with --probe-only")
         if args.ornith_url is None and args.memory_mib is None:
             parser.error("supply --memory-mib for Qwen 4B or --ornith-url for Ornith 9B")
+        if args.image is not None and args.ornith_url is None:
+            parser.error("--image requires the 9B backplane")
         sys.path.insert(0, str(args.suite.resolve(strict=True)))
         from .voice import start
         start(args)
@@ -59,6 +66,10 @@ def main() -> None:
     elif args.command == "attach":
         with PortalTools(args.tools_url, args.token_file, reviews) as tools:
             value = tools.attach(args.path)
+    elif args.command == "location":
+        supplied = None if args.clear else json.loads(args.file.read_text(encoding="utf-8"))
+        with PortalTools(args.tools_url, args.token_file, reviews) as tools:
+            value = tools.set_location(supplied)
     else:
         with PortalTools(args.tools_url, args.token_file, reviews) as tools:
             value = [

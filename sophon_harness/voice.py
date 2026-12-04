@@ -245,12 +245,18 @@ def conduct_turn(audio, history, profile, runtime, embed, tools, *, sink=None, f
 
 def start(args):
     if args.ornith_url:
-        from .ornith import AudioTurn, OrnithBackplane
+        from .ornith import AudioTurn, OrnithBackplane, image_part
 
         profile = json.loads(args.profile.read_text(encoding="utf-8"))
+
+        def embed(pcm, _cancel):
+            return AudioTurn(pcm, image=image_part(args.image) if args.image is not None else None)
+
         with OrnithBackplane(args.ornith_url, args.ornith_model) as backplane:
-            run_voice(args, profile, backplane, lambda pcm, cancel: AudioTurn(pcm),
-                      {"backplane": args.ornith_model, "audio_path": "trained_transcript_bridge"})
+            run_voice(args, profile, backplane, embed, {
+                "backplane": args.ornith_model, "audio_path": "trained_transcript_bridge",
+                "image_attached": args.image is not None,
+            })
         return
     if args.orin:
         native_server.configure_scoped_cuda = configure_orin
@@ -267,7 +273,8 @@ def start(args):
 def run_voice(args, profile, backplane, embed, metadata):
     runtime = NativeTurnRuntime(backplane, SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice")))
     replay_history = deque(maxlen=6)
-    with PortalTools(args.tools_url, args.token_file, ReviewQueue(args.reviews)) as tools:
+    with PortalTools(args.tools_url, args.token_file, ReviewQueue(args.reviews),
+                     tool_timeout_s=profile.get("tool_timeout_s", 20)) as tools:
         log(event="voice_ready", catalog_size=len(tools.definitions), **metadata)
         for path in args.probe:
             try:

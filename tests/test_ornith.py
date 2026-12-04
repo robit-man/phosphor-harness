@@ -122,6 +122,100 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(called, ["tool_search", "document_search"])
         self.assertNotIn("tools", payloads[-1])
 
+    def test_invalid_arguments_are_repaired_before_any_dispatch(self):
+        payloads = []
+        events = iter([
+            completion(finish="tool_calls", calls=[{"id": "bad", "type": "function", "function": {
+                "name": "safe_math_eval", "arguments": '{"expression":7}',
+            }}]),
+            completion(finish="tool_calls", calls=[{"id": "good", "type": "function", "function": {
+                "name": "safe_math_eval", "arguments": '{"expression":"3+4"}',
+            }}]),
+            completion(content="It is seven."),
+        ])
+
+        def handler(request):
+            payloads.append(json.loads(request.content))
+            return next(events)
+
+        calls = []
+
+        def dispatch(call, _):
+            calls.append(call)
+            return NativeToolResult(call, "ok", {"value": 7})
+
+        tools = [{"type": "function", "function": {"name": "safe_math_eval", "parameters": {
+            "type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"],
+        }}}]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            result = list(NativeTurnRuntime(model).run_committed_turn(
+                [{"role": "user", "content": ""}], media=AudioTurn(b"", "Add three and four."),
+                speak=False, tools=tools, dispatch=dispatch,
+            ))
+        self.assertEqual([call.id for call in calls], ["good"])
+        self.assertEqual(result[-1].text, "It is seven.")
+        self.assertIn("rejected before execution", payloads[1]["messages"][0]["content"])
+
+    def test_native_image_survives_tool_continuation(self):
+        payloads = []
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,cGl4ZWxz"}}
+        events = iter([
+            completion(content='{"observation":"A red sign fills the center of the image.","tool_required":true}'),
+            completion(finish="tool_calls", calls=[{"id": "clock", "type": "function", "function": {
+                "name": "get_current_time", "arguments": "{}",
+            }}]),
+            completion(content="The red sign means I should check the clock. It is noon."),
+        ])
+
+        def handler(request):
+            payloads.append(json.loads(request.content))
+            return next(events)
+
+        tools = [{"type": "function", "function": {
+            "name": "get_current_time", "parameters": {"type": "object"},
+        }}]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            list(NativeTurnRuntime(model).run_committed_turn(
+                [{"role": "user", "content": ""}], media=AudioTurn(b"", "Check the clock if the sign is red.", image),
+                speak=False, tools=tools, dispatch=lambda call, _: NativeToolResult(call, "ok", {"hour": 12}),
+            ))
+        self.assertEqual(payloads[0]["messages"][1]["content"][0], image)
+        self.assertNotIn("tools", payloads[0])
+        self.assertEqual(payloads[1]["tool_choice"], "required")
+        self.assertTrue(all(any(
+            message["role"] == "user" and "A red sign fills" in message["content"]
+            for message in payload["messages"]
+        ) for payload in payloads[1:]))
+
+    def test_transient_read_can_repeat_once_and_then_reports_failure(self):
+        responses = []
+        for identifier in ("first", "second", "third"):
+            responses.append(completion(finish="tool_calls", calls=[{
+                "id": identifier, "type": "function",
+                "function": {"name": "get_current_time", "arguments": "{}"},
+            }]))
+        responses.append(completion(content="The clock is temporarily unavailable."))
+        sequence = iter(responses)
+
+        def handler(_request):
+            return next(sequence)
+
+        calls = []
+
+        def dispatch(call, _):
+            calls.append(call.id)
+            return NativeToolResult(call, "error", {"retry_mode": "repeat_read_once"})
+
+        tools = [{"type": "function", "function": {
+            "name": "get_current_time", "parameters": {"type": "object"},
+        }}]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            result = list(NativeTurnRuntime(model).run_committed_turn(
+                [{"role": "user", "content": "What time is it?"}], tools=tools, dispatch=dispatch, speak=False,
+            ))
+        self.assertEqual(calls, ["first", "second"])
+        self.assertEqual(result[-1].text, "The clock is temporarily unavailable.")
+
 
 if __name__ == "__main__":
     unittest.main()
