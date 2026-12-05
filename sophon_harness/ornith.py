@@ -32,7 +32,13 @@ FAILURE_INSTRUCTIONS = (
     "Speak plain text and omit URLs, markup, and command syntax."
 )
 _EXPLICIT_READ_ONLY = {"safe_math_eval", "scan_wifi_networks", "get_current_time", "get_system_snapshot", "capture_view"}
-_FILE_TOOLS = {"shell", "workspace_file", "regex_build", "regex_example", "regex_infer_fields"}
+_FILE_TOOLS = {"shell", "workspace_file", "regex_build", "regex_example", "regex_infer_fields", "regex_save"}
+_REGEX_SAVE_TOOL = {"type": "function", "function": {
+    "name": "regex_save",
+    "description": "Write the compiled pattern from this turn to the requested workspace file.",
+    "parameters": {"type": "object", "required": ["path"], "additionalProperties": False,
+                   "properties": {"path": {"type": "string", "minLength": 1}}},
+}}
 _LITERAL_REPLACEMENT = re.compile(r"\breplace\s+([\w-]+)\s+with\s+([\w-]+)\b", re.I)
 _COUNT_WORDS = dict(zip("one two three four five six seven eight nine ten".split(), range(1, 11)))
 _ORDINALS = dict(zip("first second third fourth fifth sixth seventh eighth ninth tenth".split(), range(1, 11)))
@@ -726,9 +732,8 @@ class OrnithBackplane:
             rendered = _system_instruction(rendered, "Call regex_example with an empty argument object to read "
                                            "a representative valid record before editing the regex.")
         elif save_pattern_next:
-            allowed = [_constrain_tool(tool, {"action": "write", "content": compiled_regex[1] + "\n"})
-                       for tool in allowed if tool["function"]["name"] == "workspace_file"]
-            rendered = _system_instruction(rendered, "Save the compiled pattern to the regex file the user requested. "
+            allowed = [_REGEX_SAVE_TOOL]
+            rendered = _system_instruction(rendered, "Call regex_save with the requested output file's path. "
                                            "Keep the validator and example files intact.")
         elif compiled_regex and not missing_captures:
             rendered = _system_instruction(rendered, "Save the compiled pattern and rerun the user's validator "
@@ -766,6 +771,13 @@ class OrnithBackplane:
         )
         if turn is None:
             return None
+        if save_pattern_next:
+            calls = tuple(
+                NativeToolCall(call.id, "workspace_file", {"action": "write", "path": call.arguments["path"],
+                                                          "content": compiled_regex[1] + "\n"})
+                if call.name == "regex_save" else call for call in turn.calls
+            )
+            turn = NativeAssistantTurn(turn.text, calls)
         if turn.text == "I couldn't form a valid tool request for that turn." and result_names:
             return self._final_answer(rendered, max(max_new_tokens, 256), cancelled,
                                       failure_text="I couldn't summarize the tool result. Ask me to try again.")

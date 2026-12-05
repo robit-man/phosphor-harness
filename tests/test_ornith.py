@@ -127,6 +127,32 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(shape["expected_occurrences"], {"const": 3})
         self.assertEqual(requests[3]["tool_choice"], "auto")
 
+    def test_compiled_pattern_is_written_verbatim_through_the_workspace_tool(self):
+        from training_suite.models.native_turn import NativeToolCall
+
+        pattern = r'\A"(?:[^"\\]|\\["\\])*"\Z'
+        compile_call = NativeToolCall("compile", "regex_infer_fields", {})
+        compiled = NativeToolResult(compile_call, "ok", {"pattern": pattern, "example_matched": True})
+
+        def handler(request):
+            tool = json.loads(request.content)["tools"][0]["function"]
+            self.assertEqual(tool["name"], "regex_save")
+            self.assertEqual(list(tool["parameters"]["properties"]), ["path"])
+            return completion(finish="tool_calls", calls=[{
+                "id": "save", "type": "function",
+                "function": {"name": "regex_save", "arguments": '{"path":"rule.txt"}'},
+            }])
+
+        tool = {"type": "function", "function": {"name": "workspace_file", "parameters": {"type": "object"}}}
+        messages = [{"role": "user", "content": "Use workspace_file to write the repaired regex to rule.txt."},
+                    {"role": "assistant", "tool_calls": [compile_call.as_message_call()]}, compiled.as_message()]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model.complete_turn(messages, tools=[tool], max_new_tokens=100, cancelled=Event())
+
+        self.assertEqual(turn.calls, (NativeToolCall("save", "workspace_file", {
+            "action": "write", "path": "rule.txt", "content": pattern + "\n",
+        }),))
+
     def test_transcript_is_reused_for_tool_reinjection_and_history(self):
         payloads = []
         responses = iter([
