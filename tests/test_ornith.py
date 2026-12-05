@@ -26,6 +26,14 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
+    def test_spoken_checksum_extension_keeps_the_algorithm_and_explicit_spelling(self):
+        from sophon_harness.ornith import _spoken_extensions
+
+        self.assertEqual(_spoken_extensions("Use SHA-256 and save report dot SHA-256."),
+                         "Use SHA-256 and save report dot sha256.")
+        self.assertEqual(_spoken_extensions("Use the uppercase extension report.SHA-256."),
+                         "Use the uppercase extension report.SHA-256.")
+
     def test_configured_transcriber_receives_audio_and_failure_is_visible(self):
         from sophon_harness.ornith import InvalidAcousticEvidence
 

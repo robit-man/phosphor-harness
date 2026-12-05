@@ -116,6 +116,12 @@ def _audio_part(pcm: bytes) -> dict:
     return {"type": "input_audio", "input_audio": {"data": base64.b64encode(_wave_bytes(pcm)).decode("ascii")}}
 
 
+def _spoken_extensions(text):
+    if re.search(r"\b(?:upper\s*case|case[- ]sensitive|including the hyphen|verbatim)\b", text, re.I):
+        return text
+    return re.sub(r"(\bdot\s+|\.)sha-256\b", r"\g<1>sha256", text, flags=re.I)
+
+
 def _arguments(raw: str) -> dict:
     if not isinstance(raw, str) or len(raw) > 16_384:
         raise ValueError("invalid Ornith tool arguments")
@@ -376,11 +382,11 @@ class OrnithBackplane:
                 raise InvalidAcousticEvidence("invalid transcript from configured endpoint")
             if not text.strip():
                 raise NoIntelligibleSpeech("no intelligible speech from configured endpoint")
-            turn.user_text = text.strip()
+            turn.user_text = _spoken_extensions(text.strip())
             turn.pcm = b""
             return
         evidence = self._recognize(turn.pcm)
-        turn.user_text = evidence["speech_transcript"]
+        turn.user_text = _spoken_extensions(evidence["speech_transcript"])
         if observation := evidence["audio_observation"]:
             turn.user_text += f"\n\nBackground sounds: {observation}"
         turn.pcm = b""
