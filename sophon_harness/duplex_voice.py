@@ -15,7 +15,7 @@ from training_suite.sophon_acoustic_session import (
     INPUT_FRAME_BYTES, AcousticTurnCancelled, AcousticTurnDone, AcousticTurnSession,
 )
 from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame, NativeToolResult
-from training_suite.sophon_vad import SileroSpeechProbability, SophonVoiceBoundaries
+from training_suite.sophon_vad import SophonVoiceBoundaries
 
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
@@ -306,14 +306,14 @@ class DuplexVoice:
             self.turn = None
 
 
-def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed, tools,
+def run_microphone(source, sink, channels, channel, probabilities, profile, runtime, embed, tools,
                    player, password_reply, log, ready, *, with_aec=True):
     with _stop_on_signal(), echo_cancel(source, sink, with_aec) as (source, sink):
         if with_aec:
             channels, channel = 1, 0
         command = ["parec", "--raw", "--device", source, "--format=s16le", "--rate=16000",
                    f"--channels={channels}", "--latency-msec=35"]
-        detector = SophonVoiceBoundaries(SileroSpeechProbability(vad), start_ms=128)
+        detector = SophonVoiceBoundaries(probabilities, start_ms=128)
         loop = DuplexVoice(profile, runtime, embed, tools, detector, lambda: player(sink), password_reply, log)
         try:
             with subprocess.Popen(command, stdout=subprocess.PIPE) as capture:

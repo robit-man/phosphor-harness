@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+import hashlib
 import inspect
 import json
 from pathlib import Path
@@ -31,6 +32,7 @@ from .tools import VOICE_TOOL_ROUNDS, PortalTools, active_tools
 
 RATE = 16_000
 FRAME = 512
+SOPHON_VAD_SHA256 = "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3"
 _MARKER = re.compile(r"\ufdd0([0-9]+)\ufdd1")
 
 
@@ -48,6 +50,7 @@ class SpeechDetector:
     def reset(self):
         self.state = np.zeros((2, 1, 128), dtype=np.float32)
         self.context = np.zeros(64, dtype=np.float32)
+        self.pending = bytearray()
 
     def probability(self, audio) -> float:
         signal = np.concatenate((self.context, audio))[None, :]
@@ -56,6 +59,15 @@ class SpeechDetector:
         })
         self.context = audio[-64:].copy()
         return float(score[0, 0])
+
+    def stream_probabilities(self, pcm: bytes) -> list[float]:
+        self.pending.extend(pcm)
+        values = []
+        while len(self.pending) >= FRAME * 2:
+            frame = np.frombuffer(self.pending[:FRAME * 2], dtype="<i2").astype(np.float32) / 32768
+            del self.pending[:FRAME * 2]
+            values.append(self.probability(frame))
+        return values
 
 
 def capture_turn(source: str, vad: SpeechDetector, channels: int, channel: int, *, after_playback=False,
@@ -361,7 +373,10 @@ def run_voice(args, profile, backplane, embed, metadata):
         if args.ornith_url and (args.duplex or profile.get("duplex", False)):
             from .duplex_voice import run_microphone
 
-            run_microphone(source, sink, args.channels, args.channel, args.vad, profile, runtime, embed, tools,
+            if hashlib.sha256(args.vad.read_bytes()).hexdigest() != SOPHON_VAD_SHA256:
+                raise ValueError("duplex capture requires the pinned Sophon Silero model")
+            vad = SpeechDetector(args.vad)
+            run_microphone(source, sink, args.channels, args.channel, vad.stream_probabilities, profile, runtime, embed, tools,
                            start_player, lambda pcm, pending: password_status(pcm, pending, runtime, tools),
                            log, listening, with_aec=not args.echo_cancelled_input)
             return
