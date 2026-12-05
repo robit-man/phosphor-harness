@@ -11,7 +11,7 @@ import time
 
 TOOL_NAME = "speak-thinking"
 REASONING_PITCH_SEMITONES = -4.5
-REASONING_GAIN_DB = -14
+REASONING_GAIN_DB = -12
 SPEAK_THINKING_TOOL = {"type": "function", "function": {
     "name": TOOL_NAME,
     "description": "Control whether the device speaks its live reasoning aloud in a lower-pitched voice. "
