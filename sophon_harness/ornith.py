@@ -58,6 +58,9 @@ _REQUESTED_OCCURRENCES = re.compile(
 )
 _OCCURRENCE_ERROR = re.compile(r"old_text occurrence mismatch: expected \d+, found (\d+)\Z")
 _REGEX_REQUEST = re.compile(r"\b(?:regex|regular expression)\b", re.I)
+_RERUN_VERIFICATION = re.compile(r"\b(?:re[- ]?run|repeat)\b[^.!?\n]{0,160}"
+                                 r"\b(?:validat\w*|verif\w*|check\w*|test\w*)\b", re.I)
+_SHELL_STDIN_REQUEST = re.compile(r"\bstdin\s+(?:argument|field|parameter)\b", re.I)
 _CAPTURE_REQUIREMENT = re.compile(
     r"\b(?:named\s+group|capture\b[^.?!\n]{0,90}?\bgroup)\s+[`'\"]?([A-Za-z_][A-Za-z0-9_]{0,39})", re.I,
 )
@@ -607,7 +610,9 @@ class OrnithBackplane:
         empty_results = Counter()
         result_names = set()
         failed_calls = {}
-        failed_verifications = {}
+        verifications = {}
+        shell_arguments = {call["id"]: call["function"]["arguments"] for calls in rounds for call in calls
+                           if call["function"]["name"] == "shell"}
         last_file_change = -1
         password_prompts = set()
         discovery_succeeded = False
@@ -629,15 +634,19 @@ class OrnithBackplane:
                     handle = data.get("terminal_password_prompt")
                     if isinstance(handle, str) and TERMINAL_HANDLE.fullmatch(handle):
                         password_prompts.add(handle)
+                arguments = shell_arguments.get(entry["tool_call_id"])
+                if arguments and arguments.get("intent") == "verify" and isinstance(data, dict):
+                    key = json.dumps(arguments, sort_keys=True)
+                    if envelope.get("status") == "ok":
+                        verifications.pop(key, None)
+                    elif data.get("intent") == "verify" and data.get("error") == "shell_exit_nonzero":
+                        verifications[key] = (index, arguments)
                 if envelope.get("status") == "error" and isinstance(data, dict):
                     failed_calls[entry["tool_call_id"]] = data.get("retry_mode")
                     if entry["name"] == "shell" and data.get("error") == "shell_exit_nonzero":
                         regex_check_failed = True
                     if entry["name"] == named and data.get("retry_mode") == "change_capability":
                         recovery_tools.update(data.get("alternative_tools", ()))
-                    if (entry["name"] == "shell" and data.get("intent") == "verify"
-                            and data.get("error") == "shell_exit_nonzero"):
-                        failed_verifications[entry["tool_call_id"]] = index
                 elif envelope.get("status") == "ok" and isinstance(data, dict):
                     if entry["name"] == "workspace_file" and data.get("action") == "read":
                         workspace_read = True
@@ -704,7 +713,22 @@ class OrnithBackplane:
         save_pattern_next = bool(compiled_regex and not missing_captures and compiled_regex[2]
                                  and compiled_regex[0] > last_file_change
                                  and any(tool["function"]["name"] == "workspace_file" for tool in allowed))
-        if compile_next:
+        pending = [item for item in verifications.values() if item[0] < last_file_change]
+        verify_next = bool(pending and request and _RERUN_VERIFICATION.search(request) and not recovery_tools
+                           and replacement is None
+                           and any(tool["function"]["name"] == "shell" for tool in allowed))
+        stdin_next = False
+        if verify_next:
+            _, arguments = max(pending, key=lambda item: item[0])
+            tool = next(tool for tool in allowed if tool["function"]["name"] == "shell")
+            function = tool["function"]
+            allowed = [{**tool, "function": {**function, "parameters": {
+                "type": "object", "additionalProperties": False, "required": list(arguments),
+                "properties": {key: {"const": value} for key, value in arguments.items()},
+            }}}]
+            rendered = _system_instruction(rendered, "The requested check failed before the latest verified file edit. "
+                                           "Rerun that exact shell verification now using the supplied arguments.")
+        elif compile_next:
             structured = (example and len(re.findall(r"\b[A-Za-z_][\w.-]*=", example)) > 1
                           and any(tool["function"]["name"] == "regex_infer_fields" for tool in allowed))
             tool_name = "regex_infer_fields" if structured else "regex_build"
@@ -739,6 +763,17 @@ class OrnithBackplane:
             rendered = _system_instruction(rendered, "Save the compiled pattern and rerun the user's validator "
                                            "if either step remains. Preserve the validator and its inputs. Report a "
                                            "completed check once the saved pattern passes.")
+        elif request and _SHELL_STDIN_REQUEST.search(request) and "shell" not in result_names and not recovery_tools:
+            for tool in allowed:
+                function = tool["function"]
+                parameters = function["parameters"]
+                if function["name"] == "shell" and "stdin" in parameters.get("properties", {}):
+                    required = list(dict.fromkeys([*parameters.get("required", ()), "stdin"]))
+                    allowed = [{**tool, "function": {**function, "parameters": {**parameters, "required": required}}}]
+                    rendered = _system_instruction(rendered, "Put the requested input in the shell call's stdin field. "
+                                                   "Read standard input in the command and keep the data out of the command string.")
+                    stdin_next = True
+                    break
         if named_read:
             allowed = [tool for tool in allowed if tool["function"]["name"] == named]
         elif recovery_tools:
@@ -759,19 +794,25 @@ class OrnithBackplane:
                                            "For ordinary words dictated as standalone file lines, write lowercase "
                                            "unless the speaker expressly asks for capitalization. Preserve explicit "
                                            "spelling, filename case, and line breaks.")
+            if request and re.search(r"\bcopy\b[\s\S]*\b(?:rename|move)\b", request, re.I):
+                rendered = _system_instruction(rendered, "For a copy followed by a rename, resolve spoken references "
+                                               "like 'the latter' or 'that copy' to the preceding copy. If the apparent "
+                                               "source is absent, check whether it was a spoken reference and use the "
+                                               "actual paths from the copy and directory receipts before retrying.")
             if dictated_content is not None:
                 rendered = _system_instruction(rendered, "Use workspace_file to write the dictated lines with "
                                                f"this exact content, including line breaks: {dictated_content!r}.")
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
-            require_tool=(compile_next or read_example_next or save_pattern_next or replace_next or named_read
+            require_tool=(verify_next or stdin_next or compile_next or read_example_next or save_pattern_next
+                          or replace_next or named_read
                           or (media is not None and media.visual_requires_tool and not rounds)),
             replacement=replacement,
             dictated_content=dictated_content,
         )
         if turn is None:
             return None
-        if save_pattern_next:
+        if save_pattern_next and not verify_next:
             calls = tuple(
                 NativeToolCall(call.id, "workspace_file", {"action": "write", "path": call.arguments["path"],
                                                           "content": compiled_regex[1] + "\n"})
@@ -790,12 +831,9 @@ class OrnithBackplane:
                         if entry["function"] == {"name": call.name, "arguments": call.arguments}]
             if not matching:
                 novel.append(call)
-            elif len(matching) == 1:
-                identifier = matching[0]["id"]
-                if (failed_calls.get(identifier) == "repeat_read_once"
-                        or call.name == "shell" and call.arguments.get("intent") == "verify"
-                        and failed_verifications.get(identifier, last_file_change) < last_file_change):
-                    novel.append(call)
+            elif (call.name == "shell" and any(call.arguments == arguments for _, arguments in pending)
+                  or len(matching) == 1 and failed_calls.get(matching[0]["id"]) == "repeat_read_once"):
+                novel.append(call)
         if turn.calls and not novel:
             return self._final_answer(rendered, max_new_tokens, cancelled,
                                       failure_text="The tool couldn't complete that request with the available information.")

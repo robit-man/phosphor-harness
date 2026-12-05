@@ -400,12 +400,14 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(calls, ["first", "second"])
         self.assertEqual(result[-1].text, "The clock is temporarily unavailable.")
 
-    def test_explicit_file_repair_can_rerun_failed_verification_once(self):
+    def test_failed_verifier_can_run_after_each_verified_edit(self):
         verification = {"command": "python3 check_pattern.py", "intent": "verify"}
         write = {"action": "write", "path": "rule.txt", "content": "fixed"}
         planned = iter((
             ("shell", "first", verification), ("workspace_file", "repair", write),
-            ("shell", "rerun", verification), ("shell", "duplicate", verification),
+            ("shell", "rerun", verification),
+            ("workspace_file", "repair_again", {**write, "content": "fixed again"}),
+            ("shell", "rerun_again", verification), ("shell", "duplicate", verification),
         ))
         dispatched = []
 
@@ -413,19 +415,25 @@ class OrnithTests(unittest.TestCase):
             payload = json.loads(request.content)
             if "tools" not in payload:
                 return completion(content="The check passed after the repair.")
-            self.assertEqual({schema["function"]["name"] for schema in payload["tools"]},
-                             {"shell", "workspace_file"})
             name, identifier, arguments = next(planned)
+            schemas = {schema["function"]["name"]: schema["function"]["parameters"] for schema in payload["tools"]}
+            if identifier in {"rerun", "rerun_again"}:
+                self.assertEqual(set(schemas), {"shell"})
+                self.assertEqual(payload["tool_choice"], "required")
+                self.assertEqual(schemas["shell"]["properties"], {key: {"const": value}
+                                                                for key, value in verification.items()})
+            else:
+                self.assertEqual(set(schemas), {"shell", "workspace_file"})
             return completion(finish="tool_calls", calls=[{"id": identifier, "type": "function", "function": {
                 "name": name, "arguments": json.dumps(arguments),
             }}])
 
         def dispatch(call, _):
             dispatched.append(call.id)
-            if call.id == "first":
+            if call.id in {"first", "rerun"}:
                 return NativeToolResult(call, "error", {"intent": "verify", "error": "shell_exit_nonzero",
                                                        "retry_mode": "correct_arguments", "exit_code": 2})
-            if call.id == "repair":
+            if call.id in {"repair", "repair_again"}:
                 return NativeToolResult(call, "ok", {"task_progress": True})
             return NativeToolResult(call, "ok", {"exit_code": 0})
 
@@ -437,8 +445,31 @@ class OrnithTests(unittest.TestCase):
                  "repair the pattern, then use the shell to rerun the check."}],
                 tools=tools, dispatch=dispatch, speak=False, max_tool_rounds=6,
             ))
-        self.assertEqual(dispatched, ["first", "repair", "rerun"])
+        self.assertEqual(dispatched, ["first", "repair", "rerun", "repair_again", "rerun_again"])
         self.assertEqual(result[-1].text, "The check passed after the repair.")
+
+    def test_explicit_shell_stdin_field_stays_required(self):
+        arguments = {"command": "sort", "stdin": "z\na\n"}
+
+        def handler(request):
+            payload = json.loads(request.content)
+            schema = payload["tools"][0]["function"]["parameters"]
+            self.assertEqual(schema["required"], ["command", "stdin"])
+            self.assertEqual(payload["tool_choice"], "required")
+            return completion(finish="tool_calls", calls=[{
+                "id": "sort", "type": "function",
+                "function": {"name": "shell", "arguments": json.dumps(arguments)},
+            }])
+
+        tool = {"type": "function", "function": {"name": "shell", "parameters": {
+            "type": "object", "required": ["command"],
+            "properties": {"command": {"type": "string"}, "stdin": {"type": "string"}},
+        }}}
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model.complete_turn([
+                {"role": "user", "content": "Use the shell to sort z and a. Supply the lines in the stdin field."},
+            ], tools=[tool], max_new_tokens=100, cancelled=Event())
+        self.assertEqual(turn.calls[0].arguments, arguments)
 
     def test_context_recovery_retains_current_turn_receipts(self):
         requests = []
