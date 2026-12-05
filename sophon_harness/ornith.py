@@ -695,6 +695,11 @@ class OrnithBackplane:
                 rendered = _system_instruction(rendered, "The occurrence check failed and the requested file "
                                                "read completed. Retry the same replacement now using the observed "
                                                f"expected_occurrences {replacement.expected_count}.")
+        if media is not None and any(tool["function"]["name"] in _FILE_TOOLS for tool in allowed):
+            rendered = _system_instruction(rendered, "Transcript capitalization can come from the recognizer. "
+                                           "For ordinary words dictated as standalone file lines, write lowercase "
+                                           "unless the speaker expressly asks for capitalization. Preserve explicit "
+                                           "spelling, filename case, and line breaks.")
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
             require_tool=(compile_next or read_example_next or save_pattern_next or replace_next or named_read
