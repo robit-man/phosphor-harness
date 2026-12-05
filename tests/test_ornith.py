@@ -156,6 +156,28 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(result[-1].text, "It is seven.")
         self.assertIn("rejected before execution", payloads[1]["messages"][0]["content"])
 
+    def test_truncated_tool_request_gets_a_larger_retry_before_dispatch(self):
+        budgets = []
+        responses = iter([
+            completion(finish="length"),
+            completion(finish="tool_calls", calls=[{"id": "complete", "type": "function", "function": {
+                "name": "get_current_time", "arguments": "{}",
+            }}]),
+        ])
+
+        def handler(request):
+            budgets.append(json.loads(request.content)["max_tokens"])
+            return next(responses)
+
+        tools = [{"type": "function", "function": {
+            "name": "get_current_time", "parameters": {"type": "object", "additionalProperties": False},
+        }}]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model._structured_generation([{"role": "user", "content": "What time is it?"}],
+                                                tools, 160, Event())
+        self.assertEqual(budgets, [160, 320])
+        self.assertEqual([call.id for call in turn.calls], ["complete"])
+
     def test_native_image_survives_tool_continuation(self):
         payloads = []
         image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,cGl4ZWxz"}}

@@ -26,7 +26,8 @@ from training_suite.sophon_speech import SophonSpeech
 from training_suite.training.omni_encoder_bridge import PackedLanguageInputs
 
 from .playback_rearm import PlaybackRearm
-from .tools import VOICE_TOOL_ROUNDS, PortalTools, ReviewQueue, active_tools
+from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE, spoken_password
+from .tools import VOICE_TOOL_ROUNDS, PortalTools, active_tools
 
 RATE = 16_000
 FRAME = 512
@@ -57,7 +58,8 @@ class SpeechDetector:
         return float(score[0, 0])
 
 
-def capture_turn(source: str, vad: SpeechDetector, channels: int, channel: int, *, after_playback=False):
+def capture_turn(source: str, vad: SpeechDetector, channels: int, channel: int, *, after_playback=False,
+                 ready=None):
     command = [
         "parec", "--raw", "--device", source, "--format=s16le", f"--rate={RATE}",
         f"--channels={channels}", "--latency-msec=35",
@@ -73,6 +75,9 @@ def capture_turn(source: str, vad: SpeechDetector, channels: int, channel: int, 
             while raw := capture.stdout.read(frame_size):
                 if len(raw) != frame_size:
                     break
+                if ready is not None:
+                    ready()
+                    ready = None
                 mono = np.frombuffer(raw, dtype="<i2").reshape(FRAME, channels)[:, channel]
                 audio = mono.astype(np.float32) / 32768
                 probability = vad.probability(audio)
@@ -182,10 +187,47 @@ def read_wave(path: Path):
     return resample_poly(audio, RATE, rate).astype(np.float32)
 
 
+def pcm16(audio):
+    return (np.clip(audio, -1, 32767 / 32768) * 32768).astype("<i2").tobytes()
+
+
+def start_player(sink):
+    return subprocess.Popen(
+        ["pacat", "--raw", "--playback", "--device", sink, "--format=s16le",
+         "--rate=24000", "--channels=1", "--latency-msec=65", "--client-name=Sophon standalone"],
+        stdin=subprocess.PIPE,
+    )
+
+
+def respond_to_password(audio, pending, runtime, tools, language, sink):
+    handle, deadline = pending
+    if time.monotonic() > deadline:
+        status = "The password input expired. Ask me to check the terminal again."
+    else:
+        try:
+            password = spoken_password(runtime.backplane.recognize_password(pcm16(audio)))
+            if password is None:
+                status = "Password entry cancelled."
+            elif tools.submit_password(handle, password):
+                status = "I sent the password to the terminal. Ask me to check what happened next."
+            else:
+                status = "I couldn't confirm password submission. Ask me to check the terminal."
+        except (RuntimeError, OSError, ValueError):
+            status = "I couldn't transcribe the password. Ask me to check the terminal again."
+    player = start_player(sink)
+    try:
+        for frame in runtime.speech.frames(status, language):
+            player.stdin.write(frame)
+    finally:
+        player.stdin.close()
+        if player.wait(timeout=12) != 0:
+            raise RuntimeError("speaker playback failed")
+
+
 def conduct_turn(audio, history, profile, runtime, embed, tools, *, sink=None, fixture=None):
     start = time.monotonic()
     cancel = Event()
-    media = embed((np.clip(audio, -1, 32767 / 32768) * 32768).astype("<i2").tobytes(), cancel)
+    media = embed(pcm16(audio), cancel)
     messages = [{"role": "system", "content": profile["system_prompt"]}]
     prior_audio = []
     for earlier_audio, earlier_messages in history:
@@ -198,6 +240,8 @@ def conduct_turn(audio, history, profile, runtime, embed, tools, *, sink=None, f
     first = player = None
     reply = ""
     results = []
+    password_prompts = set()
+    tools.password_request = None
     try:
         for event in tools.run_committed_turn(
             runtime, messages, media=media, cancelled=cancel,
@@ -211,9 +255,17 @@ def conduct_turn(audio, history, profile, runtime, embed, tools, *, sink=None, f
                 else:
                     reply = event.text
             elif isinstance(event, NativeToolResult):
+                if event.call.name == "terminal_session" and event.status == "ok" and isinstance(event.data, dict):
+                    handle = event.data.get("terminal_password_prompt")
+                    if isinstance(handle, str) and TERMINAL_HANDLE.fullmatch(handle):
+                        password_prompts.add(handle)
                 transcript.append(event.as_message())
                 results.append({"name": event.call.name, "status": event.status})
-                log(event="tool_result", name=event.call.name, status=event.status, fixture=fixture)
+                error_code = event.data.get("error") if event.status == "error" and isinstance(event.data, dict) else None
+                fields = {"error_code": error_code} if isinstance(error_code, str) and re.fullmatch(
+                    r"[A-Za-z_]{1,64}", error_code,
+                ) else {}
+                log(event="tool_result", name=event.call.name, status=event.status, fixture=fixture, **fields)
             elif isinstance(event, NativeSpeechFailure):
                 raise RuntimeError(event.message)
             elif isinstance(event, NativeSpeechFrame):
@@ -224,11 +276,7 @@ def conduct_turn(audio, history, profile, runtime, embed, tools, *, sink=None, f
                         speaker_stream=bool(sink), fixture=fixture)
                 if sink:
                     if player is None:
-                        player = subprocess.Popen(
-                            ["pacat", "--raw", "--playback", "--device", sink, "--format=s16le",
-                             "--rate=24000", "--channels=1", "--latency-msec=65",
-                             "--client-name=Sophon standalone"], stdin=subprocess.PIPE,
-                        )
+                        player = start_player(sink)
                     player.stdin.write(payload)
     finally:
         cancel.set()
@@ -239,6 +287,8 @@ def conduct_turn(audio, history, profile, runtime, embed, tools, *, sink=None, f
                 raise RuntimeError("speaker playback failed")
     if not reply.strip() or first is None:
         raise RuntimeError("turn produced no audible final response")
+    if reply == PASSWORD_REQUEST and len(password_prompts) == 1:
+        tools.password_request = next(iter(password_prompts)), time.monotonic() + 75
     history.append((media, transcript))
     return reply, results
 
@@ -273,8 +323,7 @@ def start(args):
 def run_voice(args, profile, backplane, embed, metadata):
     runtime = NativeTurnRuntime(backplane, SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice")))
     replay_history = deque(maxlen=6)
-    with PortalTools(args.tools_url, args.token_file, ReviewQueue(args.reviews),
-                     tool_timeout_s=profile.get("tool_timeout_s", 20)) as tools:
+    with PortalTools(args.tools_url, args.token_file, tool_timeout_s=profile.get("tool_timeout_s", 20)) as tools:
         log(event="voice_ready", catalog_size=len(tools.definitions), **metadata)
         for path in args.probe:
             try:
@@ -292,11 +341,29 @@ def run_voice(args, profile, backplane, embed, metadata):
         vad = SpeechDetector(args.vad)
         history = deque(maxlen=6)
         after_playback = False
-        log(event="listening", source=source, sink=sink)
+        ready_file = getattr(args, "ready_file", None)
+        if ready_file is not None:
+            with start_player(sink) as player:
+                player.communicate(input=bytes(960), timeout=10)
+                if player.returncode:
+                    raise RuntimeError("speaker playback could not start")
+
+        def listening():
+            log(event="listening", source=source, sink=sink)
+            if ready_file is not None:
+                ready_file.touch()
+
+        first_capture = listening
         while True:
-            audio = capture_turn(source, vad, args.channels, args.channel, after_playback=after_playback)
+            audio = capture_turn(source, vad, args.channels, args.channel, after_playback=after_playback,
+                                 ready=first_capture)
+            first_capture = None
             after_playback = True
             try:
+                if tools.password_request is not None:
+                    pending, tools.password_request = tools.password_request, None
+                    respond_to_password(audio, pending, runtime, tools, profile["language"], sink)
+                    continue
                 conduct_turn(audio, history, profile, runtime, embed, tools, sink=sink)
             except (RuntimeError, OSError, ValueError, ValidationError) as error:
                 log(event="turn_failed", error_type=type(error).__name__)

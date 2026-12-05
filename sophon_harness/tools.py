@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import tempfile
 from threading import Event
-import time
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -18,19 +16,11 @@ from .news import NEWS_TOOL, get_headlines
 from .portal_server import read_token
 
 CORE_TOOLS = (
-    "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "safe_math_eval",
-    "memory_write", "memory_read", "memory_search", "get_news_headlines", "web_search", "web_fetch",
+    "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
+    "safe_math_eval",
+    "memory_write", "memory_read", "memory_search", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
 )
 VOICE_TOOL_ROUNDS = 6
-# These operations can change or inspect an operator's environment outside the
-# conversation. The user reviews the exact call outside model-generated speech.
-REVIEW_TOOLS = frozenset({
-    "background_task", "bluetooth_io", "browser_interact", "camera_qr",
-    "capture_view", "computer_use", "file_deliver", "gui_interact", "mcp_call",
-    "mcp_connections", "mcp_resource", "native_ui", "network_io",
-    "request_camera_view", "serial_io", "shell", "subagent_delegate",
-    "subagent_forget", "terminal_session", "workspace_file",
-})
 REPEATABLE_READS = frozenset({
     "get_current_time", "get_system_snapshot", "get_user_location", "get_portal_capabilities",
     "safe_math_eval", "memory_read", "memory_search", "document_search", "session_search",
@@ -38,7 +28,6 @@ REPEATABLE_READS = frozenset({
 })
 MAX_RESPONSE = 24 * 1024 * 1024
 MAX_RECEIPT = 12_000
-APPROVAL_TTL = 300
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 
 
@@ -67,73 +56,13 @@ def active_tools(definitions, messages, audio_index):
                 chosen.update(name for name in data.get("available_tools", []) if isinstance(name, str))
             if envelope.get("status") == "error" and data.get("retry_mode") == "change_capability":
                 chosen.update(name for name in data.get("alternative_tools", []) if isinstance(name, str))
+            if message.get("name") == "peripheral_inventory" and envelope.get("status") == "ok":
+                chosen.update(("serial_io", "bluetooth_io", "network_io"))
     return [item for item in definitions if item["function"]["name"] in chosen]
-
-
-_ID = re.compile(r"[a-f0-9]{24}\Z")
 
 
 def _json(value) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
-
-
-class ReviewQueue:
-    """Bind a one-shot local approval to the exact normalized tool request."""
-
-    def __init__(self, directory: Path):
-        self.directory = directory
-        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-
-    def _write(self, path: Path, value: dict) -> None:
-        with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, delete=False) as output:
-            output.write(_json(value) + "\n")
-            filename = output.name
-        os.replace(filename, path)
-
-    def _proposal(self, identifier: str) -> tuple[Path, dict]:
-        if not _ID.fullmatch(identifier):
-            raise ValueError("invalid review ID")
-        path = self.directory / f"{identifier}.json"
-        value = json.loads(path.read_text())
-        if time.time() - value["created"] > APPROVAL_TTL:
-            raise ValueError("this tool proposal expired")
-        return path, value
-
-    def approve(self, identifier: str) -> dict:
-        _, record = self._proposal(identifier)
-        self._write(self.directory / f"{identifier}.approved", record)
-        return record
-
-    def pending(self) -> list[dict]:
-        results = []
-        for path in sorted(self.directory.glob("*.json")):
-            try:
-                _, record = self._proposal(path.stem)
-            except (FileNotFoundError, ValueError):
-                continue
-            results.append(record)
-        return results
-
-    def check(self, session: str, name: str, arguments: dict) -> dict | None:
-        identity = {"session": session, "tool": name, "arguments": arguments}
-        identifier = hashlib.sha256(_json(identity).encode()).hexdigest()[:24]
-        approved = self.directory / f"{identifier}.approved"
-        proposal = self.directory / f"{identifier}.json"
-        try:
-            _, record = self._proposal(identifier)
-        except (FileNotFoundError, ValueError):
-            self._write(proposal, {**identity, "id": identifier, "created": time.time()})
-        else:
-            try:
-                signed = json.loads(approved.read_text())
-                if signed == record:
-                    approved.unlink()
-                    proposal.unlink(missing_ok=True)
-                    return None
-            except FileNotFoundError:
-                pass
-        return {"ok": False, "error": "operator_approval_required", "review_id": identifier,
-                "next_action": "The person at the device can review and approve this exact call."}
 
 
 def _text_receipt(value, token: str):
@@ -154,7 +83,7 @@ def _text_receipt(value, token: str):
 class PortalTools:
     """Use the authenticated tool API, independent of its language endpoint."""
 
-    def __init__(self, url: str, token_file: Path, reviews: ReviewQueue, *,
+    def __init__(self, url: str, token_file: Path, *,
                  transport: httpx.BaseTransport | None = None, tool_timeout_s: float = 20):
         origin = urlsplit(url)
         if (origin.scheme != "http" or origin.hostname not in {"127.0.0.1", "::1", "localhost"}
@@ -165,8 +94,8 @@ class PortalTools:
         if not 0 < tool_timeout_s <= 295:
             raise ValueError("tool_timeout_s must be between 0 and 295 seconds")
         self.tool_timeout_s = tool_timeout_s
-        self.reviews = reviews
         self.session = hashlib.sha256(b"omni-voice-session\0" + self.token.encode()).hexdigest()
+        self.password_request: tuple[str, float] | None = None
         self.client = httpx.Client(
             base_url=url, headers={"Authorization": f"Bearer {self.token}"},
             cookies={"omni_portal_session": self.session},
@@ -226,15 +155,57 @@ class PortalTools:
             return self._request("DELETE", "/api/harness/location")
         return self._request("POST", "/api/harness/location", json=location)
 
+    def submit_password(self, handle: str, password: str) -> bool:
+        try:
+            value = self._request("POST", "/api/harness/terminal-password",
+                                  json={"handle": handle, "password": password})
+        except (httpx.HTTPError, ValueError):
+            return False
+        return value.get("submitted") is True
+
+    def _camera_result(self, call, observe, question, cancelled):
+        from training_suite.sophon_runtime import NativeToolResult
+
+        if cancelled.is_set():
+            return NativeToolResult(call, "cancelled", None)
+        mode = call.arguments.get("mode", "still")
+        if observe is None:
+            result = self.invoke(call.name, call.arguments)
+        else:
+            try:
+                capture = self._request("POST", "/api/harness/camera", json={"mode": mode})
+                if cancelled.is_set():
+                    return NativeToolResult(call, "cancelled", None)
+                if capture.get("ok") is False:
+                    result = capture
+                else:
+                    frame = capture["frame"]
+                    encoded = frame["data"]
+                    if frame["mime_type"] != "image/jpeg" or not isinstance(encoded, str):
+                        raise ValueError("invalid camera MIME type")
+                    raw = base64.b64decode(encoded, validate=True)
+                    if not raw.startswith(b"\xff\xd8\xff") or len(raw) > 8 * 1024 * 1024:
+                        raise ValueError("invalid camera frame")
+                    image = {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}}
+                    evidence = observe(image, question())
+                    if cancelled.is_set():
+                        return NativeToolResult(call, "cancelled", None)
+                    result = {"ok": True, "source": "live_local_camera", "camera_count": capture["camera_count"],
+                              "visual_observation": evidence}
+            except (httpx.HTTPError, RuntimeError, KeyError, TypeError, ValueError):
+                result = {"ok": False, "error": "camera_view_failed",
+                          "message": "A live camera image could not be inspected for this request."}
+        failure = self.failure_receipt(call.name, result)
+        return NativeToolResult(call, "error", failure) if failure else NativeToolResult(call, "ok", result)
+
     def invoke(self, name: str, arguments: dict) -> dict:
         if name not in self._definitions:
             return {"ok": False, "error": "unknown_tool"}
         if name == "get_news_headlines":
             return get_headlines(arguments)
-        if name in REVIEW_TOOLS:
-            pending = self.reviews.check(self.session, name, arguments)
-            if pending is not None:
-                return pending
+        if name == "request_camera_view":
+            return {"ok": False, "error": "camera_requires_visual_session",
+                    "message": "This camera request needs an active backplane with image input."}
         try:
             value = self._request("POST", f"/api/tools/{quote(name, safe='')}/call",
                                   json={"arguments": arguments})["result"]
@@ -277,9 +248,7 @@ class PortalTools:
             alternatives = []
         result["alternative_tools"] = [tool for tool in alternatives
                                        if isinstance(tool, str) and tool in self._definitions]
-        if error == "operator_approval_required":
-            mode = "needs_approval"
-        elif error == "location_unavailable":
+        if error == "location_unavailable":
             mode = "needs_location"
         elif result["alternative_tools"] and result.get("disposition") == "change_capability":
             mode = "change_capability"
@@ -304,6 +273,16 @@ class PortalTools:
 
     def run_committed_turn(self, runtime, messages, **options):
         options.setdefault("tool_timeout_s", self.tool_timeout_s + 2)
+        observe = getattr(runtime.backplane, "observe_camera", None)
+        media = options.get("media")
+
+        def dispatch(call, cancelled):
+            if call.name == "request_camera_view":
+                return self._camera_result(
+                    call, observe, lambda: getattr(media, "user_text", None) or messages[-1]["content"], cancelled,
+                )
+            return self.dispatch(call, cancelled)
+
         yield from runtime.run_committed_turn(
-            messages, tools=self.definitions, dispatch=self.dispatch, **options,
+            messages, tools=self.definitions, dispatch=dispatch, **options,
         )

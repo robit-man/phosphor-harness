@@ -1,0 +1,305 @@
+#!/usr/bin/env bash
+# Prepare Phosphor in the current Linux user's session and run it as a user service.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+root="${XDG_DATA_HOME:-$HOME/.local/share}/phosphor-harness"
+inspect=no
+prepare=no
+manual=no
+camera=(--camera)
+usage() {
+    cat <<'USAGE'
+Usage: phosphor [--doctor | --prepare-only] [--manual OPTIONS]
+       phosphor {status|logs|stop}
+
+Without options, install dependencies and the verified model, select the default
+microphone and speaker, and start the Phosphor user service.
+
+--doctor        Show detected hardware and audio devices without installing.
+--prepare-only  Prepare the runtime and download weights without starting it.
+--manual        Allow explicit overrides.
+  --root DIR --microphone NAME --speaker NAME --channels COUNT --channel INDEX
+  --gpu UUID --python PATH --voice-python PATH --talker-python PATH
+  --tools-python PATH --llama-server PATH --weights DIR --profile FILE
+  --camera-device /dev/videoN (repeatable) --no-camera --context TOKENS
+USAGE
+}
+fail() { printf 'Phosphor: %s\n' "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1; }
+
+case "${1:-}" in
+    status|stop|logs)
+        [[ $# -eq 1 ]] || fail "use phosphor $1 without extra options"
+        case "$1" in
+            status) exec systemctl --user status phosphor.service ;;
+            stop) exec systemctl --user disable --now phosphor.service ;;
+            logs) exec journalctl --user-unit phosphor.service -f ;;
+        esac ;;
+esac
+
+python=python3
+voice_python='' talker_python='' tools_python='' llama='' weights='' profile=''
+microphone='' speaker='' channels='' channel=0 gpu='' context=8192
+overrides=no
+while (($#)); do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --doctor) inspect=yes ;;
+        --prepare-only) prepare=yes ;;
+        --manual) manual=yes ;;
+        --no-camera) overrides=yes; camera=() ;;
+        --root|--microphone|--speaker|--channels|--channel|--gpu|--python|--voice-python|--talker-python|--tools-python|--llama-server|--weights|--profile|--camera-device|--context)
+            (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || fail "$1 requires a value"
+            overrides=yes
+            case "$1" in
+                --root) root=$2 ;; --microphone) microphone=$2 ;; --speaker) speaker=$2 ;;
+                --channels) channels=$2 ;; --channel) channel=$2 ;; --gpu) gpu=$2 ;;
+                --python) python=$2 ;; --voice-python) voice_python=$2 ;;
+                --talker-python) talker_python=$2 ;; --tools-python) tools_python=$2 ;;
+                --llama-server) llama=$2 ;; --weights) weights=$2 ;; --profile) profile=$2 ;;
+                --camera-device) [[ ${#camera[@]} -gt 0 ]] || camera=(--camera); camera+=(--camera-device "$2") ;;
+                --context) context=$2 ;;
+            esac
+            shift ;;
+        *) fail "unknown option $1. Run phosphor --help." ;;
+    esac
+    shift
+done
+[[ "$overrides" == no || "$manual" == yes ]] || fail "explicit overrides require --manual"
+[[ $(uname -s) == Linux ]] || fail "Linux is required"
+case $(uname -m) in x86_64|aarch64) ;; *) fail "unsupported CPU architecture $(uname -m)" ;; esac
+[[ $EUID -ne 0 ]] || [[ "$inspect" == yes ]] || fail "run as the desktop user so Phosphor can use its audio session"
+ram_mib=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+jetson_args=()
+if [[ -r /etc/nv_tegra_release ]]; then
+    [[ -r /proc/device-tree/compatible ]] && grep -aq tegra234 /proc/device-tree/compatible ||
+        fail "the Jetson profile requires an Orin"
+    jetson_args=(--orin)
+    l4t=$(sed -nE 's/^# R([0-9]+).*REVISION: ([0-9]+).*/\1.\2/p' /etc/nv_tegra_release)
+fi
+gpu_rows=""
+if [[ ${#jetson_args[@]} -eq 0 ]] && need nvidia-smi; then
+    gpu_rows=$(nvidia-smi --query-gpu=uuid,memory.total,compute_cap --format=csv,noheader,nounits 2>/dev/null || :)
+fi
+printf 'Linux %s · %s CPU threads · %s MiB RAM\n' "$(uname -m)" "$(nproc)" "$ram_mib"
+if [[ ${#jetson_args[@]} -gt 0 ]]; then printf 'Jetson Orin · L4T %s · unified memory\n' "$l4t"; fi
+if [[ -n "$gpu_rows" ]]; then printf '%s\n' "$gpu_rows"; fi
+if [[ "$inspect" == yes ]]; then
+    if need pactl; then
+        printf 'Microphone: '; pactl get-default-source || :
+        printf 'Speaker: '; pactl get-default-sink || :
+    else
+        printf 'PulseAudio utilities are not installed.\n'
+    fi
+    exit 0
+fi
+[[ "$context" =~ ^[1-9][0-9]{3,5}$ ]] || fail "provide a context size from 1000 to 999999 tokens"
+if [[ ${#jetson_args[@]} -gt 0 ]]; then
+    ((ram_mib >= 22528)) || fail "the Orin profile needs at least 24 GB of unified memory"
+    gpu=${gpu:-0}
+    [[ "$gpu" == 0 ]] || fail "Orin has one integrated GPU"
+else
+    selected=$(awk -F ', *' -v wanted="$gpu" '$1 ~ /^GPU-/ && $2 >= 16000 && $3 >= 8 && (wanted == "" || $1 == wanted) {print $1, $3; exit}' <<< "$gpu_rows")
+    [[ -n "$selected" ]] || fail "one NVIDIA Ampere or newer GPU with at least 16 GB is required"
+    read -r gpu capability <<< "$selected"
+    export OMNI_CUDA_ARCHITECTURES=${capability/./}
+fi
+
+use_broker=no
+if need docker && docker gpu --help >/dev/null 2>&1; then
+    docker gpu discover
+    [[ "$gpu" == GPU-* ]] || fail "the GPU broker requires a physical GPU UUID"
+    use_broker=yes
+elif [[ -d /usr/local/share/ollama-unify ]]; then
+    fail "this host requires docker gpu and its broker"
+fi
+
+packages=()
+for requirement in git:git curl:curl cmake:cmake g++:build-essential pkg-config:pkg-config \
+    ffmpeg:ffmpeg pactl:pulseaudio-utils v4l2-ctl:v4l-utils tmux:tmux flock:util-linux; do
+    need "${requirement%%:*}" || packages+=("${requirement#*:}")
+done
+check_python() { "$1" -c 'import sys, venv, ensurepip; assert (3,10) <= sys.version_info[:2] <= (3,12)'; }
+if ! check_python "$python" 2>/dev/null; then
+    if [[ "$python" == python3 ]]; then
+        for candidate in python3.12 python3.11 python3.10; do
+            if check_python "$candidate" 2>/dev/null; then python=$candidate; break; fi
+        done
+    fi
+fi
+if ! check_python "$python" 2>/dev/null; then
+    [[ "$python" == python3 ]] || fail "provide Python 3.10–3.12 with venv"
+    packages+=(python3 python3-venv)
+fi
+if ! pkg-config --exists libssl 2>/dev/null; then packages+=(libssl-dev); fi
+if (( ${#packages[@]} )); then
+    need apt-get && need sudo || fail "install missing system packages: ${packages[*]}"
+    sudo apt-get update
+    sudo apt-get install -y "${packages[@]}"
+fi
+check_python "$python" || fail "Python 3.10–3.12 with venv is required"
+
+if [[ "$prepare" == no ]]; then
+    systemctl --user list-units --no-legend >/dev/null || fail "log in to a Linux session with a systemd user manager"
+    microphone=${microphone:-$(pactl get-default-source)}
+    speaker=${speaker:-$(pactl get-default-sink)}
+    [[ -n "$microphone" && "$microphone" != *.monitor && -n "$speaker" ]] ||
+        fail "choose a microphone and speaker in system audio settings, or specify them with --manual"
+    if [[ -z "$channels" ]]; then
+        channels=$(pactl -f json list sources | "$python" -c '
+import json, sys
+for source in json.load(sys.stdin):
+    if source["name"] == sys.argv[1]:
+        print(len(source["channel_map"].split(",")))
+        break
+' "$microphone")
+    fi
+    [[ "$channels" =~ ^[1-9][0-9]?$ && "$channel" =~ ^(0|[1-9][0-9]?)$ ]] &&
+        (( channels <= 32 && channel < channels )) || fail "could not determine an input channel for $microphone"
+    printf 'Using microphone %s, channel %s of %s, and speaker %s\n' "$microphone" "$channel" "$channels" "$speaker"
+fi
+
+mkdir -p "$root"
+root=$(realpath "$root")
+exec 9>"$root/setup.lock"
+flock -n 9 || fail "another setup is already running for $root"
+sources=$root/sources
+state=$root/state
+runtime_version=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$here/package.json")
+code=$root/releases/$runtime_version
+mkdir -p "$code/sophon_harness" "$code/scripts" "$state"
+cp "$here"/sophon_harness/*.py "$code/sophon_harness/"
+cp "$here/scripts/run_service.sh" "$code/scripts/"
+cp "$here/ornith-profile.example.json" "$code/"
+profile=$(realpath "${profile:-$code/ornith-profile.example.json}")
+[[ -f "$profile" ]] || fail "profile file is missing"
+"$python" "$here/scripts/fetch_sources.py" "$sources"
+
+if [[ -z "$tools_python" ]]; then
+    [[ -x "$root/tools/bin/python" ]] || "$python" -m venv "$root/tools"
+    tools_python=$root/tools/bin/python
+    if [[ ! -f "$root/tools/.ready-$runtime_version" ]]; then
+        "$tools_python" -m pip install "huggingface-hub==0.36.0" "$sources/qwen_omni_adapters[pdf]"
+        touch "$root/tools/.ready-$runtime_version"
+    fi
+fi
+tools_python=$(command -v "$tools_python") || fail "tool Python is missing"
+if [[ -n "$weights" ]]; then
+    weights=$(realpath "$weights")
+    "$tools_python" "$here/scripts/fetch_phosphor.py" "$weights" --verify-only
+else
+    weights=$root/weights
+    "$tools_python" "$here/scripts/fetch_phosphor.py" "$weights"
+fi
+
+if [[ -z "$voice_python" ]]; then
+    voice_python=$root/voice/bin/python
+    if [[ ! -x "$voice_python" ]]; then
+        "$python" -m venv --system-site-packages "$root/voice"
+    fi
+    if [[ ! -f "$root/voice/.ready-$runtime_version" ]]; then
+        "$voice_python" -m pip install -r "$here/requirements-orin-voice.txt" \
+            'aiohttp==3.12.15' 'librosa==0.11.0' 'x-transformers==2.31.7' 'einops==0.8.1'
+        if ! "$voice_python" -c 'import torch; assert torch.version.cuda' 2>/dev/null; then
+            if [[ ${#jetson_args[@]} -eq 0 ]]; then
+                torch_version=2.7.1
+                torch_index=https://download.pytorch.org/whl/cu126
+                if (( ${capability%%.*} >= 10 )); then torch_index=https://download.pytorch.org/whl/cu128; fi
+                "$voice_python" -m pip install --index-url "$torch_index" "torch==$torch_version" "torchaudio==$torch_version"
+            else
+                case "$l4t" in
+                    36.3*) jetpack=v60; torch_wheel='torch-2.4.0a0+07cecf4168.nv24.05.14710581-cp310-cp310-linux_aarch64.whl' ;;
+                    36.4*) jetpack=v61; torch_wheel='torch-2.5.0a0+872d972e41.nv24.08.17622132-cp310-cp310-linux_aarch64.whl' ;;
+                    *) fail "install NVIDIA CUDA PyTorch for L4T $l4t and use --manual --voice-python" ;;
+                esac
+                "$voice_python" -m pip install "https://developer.download.nvidia.com/compute/redist/jp/$jetpack/pytorch/$torch_wheel"
+            fi
+        fi
+        if [[ -z "$talker_python" ]] && ! "$voice_python" -c 'import torchaudio' 2>/dev/null; then
+            torch_version=$("$voice_python" -c 'import re,torch; print(re.match(r"\d+\.\d+\.\d+",torch.__version__)[0])')
+            if [[ ${#jetson_args[@]} -gt 0 ]]; then
+                "$voice_python" -m pip install 'wheel==0.45.1' 'ninja==1.11.1.4'
+                USE_CUDA=0 USE_FFMPEG=0 USE_SOX=0 BUILD_SOX=0 MAX_JOBS=2 \
+                    "$voice_python" -m pip install --no-build-isolation --no-deps "git+https://github.com/pytorch/audio.git@v$torch_version"
+            else
+                "$voice_python" -m pip install --index-url https://download.pytorch.org/whl/cu126 --no-deps "torchaudio==$torch_version"
+            fi
+        fi
+        touch "$root/voice/.ready-$runtime_version"
+    fi
+fi
+voice_python=$(command -v "$voice_python") || fail "voice Python is missing"
+talker_python=$(command -v "${talker_python:-$voice_python}") || fail "Talker Python is missing"
+"$voice_python" -c 'import torch, onnxruntime, soundfile, scipy; assert torch.version.cuda' ||
+    fail "the voice Python needs CUDA PyTorch and the pinned audio dependencies"
+"$talker_python" -c 'import torch, torchaudio, aiohttp, librosa, x_transformers, einops, transformers; assert torch.version.cuda' ||
+    fail "the Talker Python needs CUDA PyTorch and matching torchaudio"
+
+if [[ -z "$llama" ]]; then
+    llama=$sources/llama_cpp/build/bin/llama-server
+    if [[ ! -x "$llama" ]]; then
+        jobs=$(nproc)
+        if (( jobs > 4 )); then jobs=4; fi
+        OMNI_MODEL='' LLAMA_CPP_BUILD_DIR="$sources/llama_cpp/build" LLAMA_CPP_BUILD_JOBS="$jobs" \
+            bash "$sources/qwen_omni_adapters/scripts/build_llama_cpp.sh" "$sources/llama_cpp"
+    fi
+fi
+llama=$(command -v "$llama") || fail "llama-server is missing"
+if [[ "$prepare" == yes ]]; then
+    printf 'Phosphor is prepared at %s\n' "$root"
+    exit 0
+fi
+
+config=$root/service.env
+unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+unit=$unit_dir/phosphor.service
+mkdir -p "$unit_dir"
+generated=$(mktemp "$root/service.env.XXXXXX")
+for key in code sources state profile microphone speaker channels channel context gpu use_broker \
+    llama tools_python voice_python talker_python weights; do
+    printf '%s=%q\n' "$key" "${!key}"
+done > "$generated"
+declare -p jetson_args camera >> "$generated"
+changed=no
+if ! cmp -s "$generated" "$config"; then mv -T "$generated" "$config"; changed=yes
+else unlink "$generated"; fi
+systemd_arg() {
+    local value=${1//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//%/%%}
+    value=${value//\$/\$\$}
+    printf '"%s"' "$value"
+}
+generated=$(mktemp "$unit_dir/.phosphor.XXXXXX")
+cat > "$generated" <<UNIT
+[Unit]
+Description=Phosphor voice and tool harness
+After=pipewire-pulse.service pulseaudio.service
+
+[Service]
+Type=exec
+ExecStart=/bin/bash $(systemd_arg "$code/scripts/run_service.sh") $(systemd_arg "$config")
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+UNIT
+if ! cmp -s "$generated" "$unit"; then mv -T "$generated" "$unit"; changed=yes
+else unlink "$generated"; fi
+systemctl --user daemon-reload
+if [[ "$changed" == yes ]] && systemctl --user is-active --quiet phosphor.service; then
+    systemctl --user restart phosphor.service
+fi
+systemctl --user enable --now phosphor.service
+for ((attempt=0; attempt<780; attempt++)); do
+    if [[ -f "$state/voice.ready" ]] && systemctl --user is-active --quiet phosphor.service; then
+        printf 'Phosphor is listening. Speak into your microphone. Run phosphor logs to watch the service.\n'
+        exit 0
+    fi
+    if systemctl --user is-failed --quiet phosphor.service; then break; fi
+    sleep 1
+done
+journalctl --user-unit phosphor.service -n 30 --no-pager >&2
+fail "the voice service did not reach microphone readiness. Run phosphor logs for details."

@@ -1,4 +1,4 @@
-"""Operate the standalone Sophon harness and its local tool reviews."""
+"""Operate the standalone Sophon harness and local tools."""
 
 from __future__ import annotations
 
@@ -7,25 +7,22 @@ import json
 from pathlib import Path
 import sys
 
-from .tools import CORE_TOOLS, REVIEW_TOOLS, PortalTools, ReviewQueue
+from .tools import CORE_TOOLS, PortalTools
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tools-url", default="http://127.0.0.1:18214")
     parser.add_argument("--token-file", type=Path, required=True)
-    parser.add_argument("--reviews", type=Path, required=True)
+    parser.add_argument("--reviews", type=Path, help=argparse.SUPPRESS)
     actions = parser.add_subparsers(dest="command", required=True)
     actions.add_parser("tools", help="List the exact tool catalog")
-    actions.add_parser("reviews", help="Show pending host actions")
     attach = actions.add_parser("attach", help="Index an operator-selected document for the voice session")
     attach.add_argument("path", type=Path)
     location = actions.add_parser("location", help="Supply or clear approximate location for the current session")
     location_source = location.add_mutually_exclusive_group(required=True)
     location_source.add_argument("--file", type=Path, help="Operator-provided geolocation JSON")
     location_source.add_argument("--clear", action="store_true")
-    approve = actions.add_parser("approve", help="Approve the exact arguments of one pending action")
-    approve.add_argument("id")
     run = actions.add_parser("voice", help="Run local audio capture and playback")
     run.add_argument("--suite", type=Path, required=True, help="Pinned Fine-Tuning Suite source checkout")
     run.add_argument("--profile", type=Path, required=True)
@@ -39,6 +36,7 @@ def main() -> None:
     run.add_argument("--channel", type=int, default=0)
     run.add_argument("--source")
     run.add_argument("--sink")
+    run.add_argument("--ready-file", type=Path, help=argparse.SUPPRESS)
     run.add_argument("--probe", type=Path, action="append", default=[])
     run.add_argument("--probe-only", action="store_true")
     run.add_argument("--probe-history", action="store_true", help="Retain conversation state across WAV replays")
@@ -58,23 +56,17 @@ def main() -> None:
         start(args)
         return
 
-    reviews = ReviewQueue(args.reviews)
-    if args.command == "approve":
-        value = reviews.approve(args.id)
-    elif args.command == "reviews":
-        value = reviews.pending()
-    elif args.command == "attach":
-        with PortalTools(args.tools_url, args.token_file, reviews) as tools:
+    if args.command == "attach":
+        with PortalTools(args.tools_url, args.token_file) as tools:
             value = tools.attach(args.path)
     elif args.command == "location":
         supplied = None if args.clear else json.loads(args.file.read_text(encoding="utf-8"))
-        with PortalTools(args.tools_url, args.token_file, reviews) as tools:
+        with PortalTools(args.tools_url, args.token_file) as tools:
             value = tools.set_location(supplied)
     else:
-        with PortalTools(args.tools_url, args.token_file, reviews) as tools:
+        with PortalTools(args.tools_url, args.token_file) as tools:
             value = [
-                {**item, "shown_initially": item["function"]["name"] in CORE_TOOLS,
-                 "needs_review": item["function"]["name"] in REVIEW_TOOLS}
+                {**item, "shown_initially": item["function"]["name"] in CORE_TOOLS}
                 for item in tools.definitions
             ]
     print(json.dumps(value, ensure_ascii=False, indent=2))

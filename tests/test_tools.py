@@ -5,7 +5,7 @@ import unittest
 
 import httpx
 
-from sophon_harness.tools import PortalTools, ReviewQueue
+from sophon_harness.tools import PortalTools, active_tools
 
 
 def definition(name):
@@ -16,13 +16,12 @@ def definition(name):
 
 
 class ToolTests(unittest.TestCase):
-    def test_catalog_read_only_call_and_exact_one_shot_review(self):
+    def test_catalog_dispatches_registered_shell_directly(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             token = root / "token"
             token.write_text("a" * 32)
             token.chmod(0o600)
-            reviews = ReviewQueue(root / "review")
             dispatched = []
 
             def handler(request):
@@ -35,19 +34,12 @@ class ToolTests(unittest.TestCase):
                 dispatched.append(json.loads(request.content)["arguments"])
                 return httpx.Response(200, json={"result": {"value": 323}})
 
-            with PortalTools("http://127.0.0.1:18214", token, reviews,
+            with PortalTools("http://127.0.0.1:18214", token,
                              transport=httpx.MockTransport(handler)) as tools:
                 self.assertEqual(len(tools.definitions), 4)
                 self.assertEqual(tools.invoke("get_current_time", {}), {"value": 323})
                 original = {"command": "printf fixture", "intent": "inspect"}
-                pending = tools.invoke("shell", original)
-                self.assertEqual(pending["error"], "operator_approval_required")
-                self.assertEqual(dispatched, [{}])
-                reviews.approve(pending["review_id"])
-                other = tools.invoke("shell", {**original, "command": "printf different"})
-                self.assertEqual(other["error"], "operator_approval_required")
                 self.assertEqual(tools.invoke("shell", original), {"value": 323})
-                self.assertEqual(tools.invoke("shell", original)["error"], "operator_approval_required")
                 self.assertEqual(dispatched, [{}, original])
 
     def test_images_and_portal_token_do_not_enter_text_context(self):
@@ -65,11 +57,21 @@ class ToolTests(unittest.TestCase):
                     "screenshot": {"encoding": "base64", "data": "text that represents pixels"},
                 }})
 
-            with PortalTools("http://127.0.0.1:18214", token, ReviewQueue(root / "reviews"),
+            with PortalTools("http://127.0.0.1:18214", token,
                              transport=httpx.MockTransport(handler)) as tools:
                 result = tools.invoke("tool_search", {"family": "documents"})
                 self.assertEqual(result["note"], "[private token]")
                 self.assertEqual(result["screenshot"]["data"], "[binary artifact]")
+
+    def test_peripheral_inventory_reveals_the_device_tools(self):
+        catalog = [definition(name) for name in (
+            "peripheral_inventory", "serial_io", "network_io", "bluetooth_io", "shell",
+        )]
+        messages = [{"role": "user", "content": "Find the serial ports."}]
+        self.assertEqual(active_tools(catalog, messages, None), catalog[:1])
+        messages.append({"role": "tool", "name": "peripheral_inventory",
+                         "content": '{"status":"ok","data":{"serial":[]}}'})
+        self.assertEqual(active_tools(catalog, messages, None), catalog[:4])
 
 
 if __name__ == "__main__":

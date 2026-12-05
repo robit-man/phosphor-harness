@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+source "$1"
+if [[ ${2:-} != --scoped ]]; then
+    if [[ "$use_broker" == yes ]]; then
+        docker gpu discover
+        exec docker gpu run --owner "phosphor-$(id -un)" --justification "Phosphor voice service" \
+            --gpu "$gpu" --ready-command 'curl -fsS http://127.0.0.1:18215/health >/dev/null && curl -fsS http://127.0.0.1:18213/health >/dev/null' \
+            -- bash "$0" "$1" --scoped
+    fi
+    export CUDA_VISIBLE_DEVICES="$gpu"
+fi
+
+export PYTHONPATH="$code${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONUNBUFFERED=1
+pids=()
+cleanup() {
+    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || :; done
+    wait || :
+}
+trap cleanup EXIT
+trap 'exit 0' TERM INT HUP
+
+start() {
+    "$@" &
+    pids+=("$!")
+}
+ready() {
+    local url=$1 pid=$2
+    for ((attempt=0; attempt<360; attempt++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        if [[ $(curl --max-time 2 -s -o /dev/null -w '%{http_code}' "$url") == "${3:-200}" ]]; then return 0; fi
+        sleep 1
+    done
+    printf 'Phosphor worker failed to become ready at %s\n' "$url" >&2
+    return 1
+}
+
+"$voice_python" - <<'PY'
+import socket
+from contextlib import ExitStack
+with ExitStack() as stack:
+    for port in (18213, 18214, 18215):
+        probe = stack.enter_context(socket.socket())
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError as error:
+            raise SystemExit(f"Phosphor needs free loopback port {port}: {error}")
+PY
+mkdir -p "$state/workspace"
+unlink "$state/voice.ready" 2>/dev/null || :
+start "$tools_python" -m sophon_harness.portal_server \
+    --adapters "$sources/qwen_omni_adapters" --state "$state" --workspace "$state/workspace" "${camera[@]}"
+ready http://127.0.0.1:18214/api/status "${pids[-1]}" 401
+if (( ${#jetson_args[@]} )); then export GGML_CUDA_DISABLE_GRAPHS=1; fi
+start "$llama" --model "$weights/backplane/model-q4_k_m.gguf" --mmproj "$weights/backplane/mmproj-bf16.gguf" \
+    --alias phosphor --host 127.0.0.1 --port 18215 --no-webui --jinja \
+    --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
+    --device CUDA0 --mmproj-device CUDA0 --gpu-layers 99 --fit off --ctx-size "$context" \
+    --parallel 1 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on
+ready http://127.0.0.1:18215/health "${pids[-1]}"
+start "$talker_python" -m sophon_harness.talker --source "$sources/sophon_realtime" \
+    --speech-weights "$weights/speech" "${jetson_args[@]}"
+ready http://127.0.0.1:18213/health "${pids[-1]}"
+start "$voice_python" -m sophon_harness.cli --token-file "$state/portal.token" \
+    voice --suite "$sources/fine_tuning_suite" --profile "$profile" --ornith-url http://127.0.0.1:18215 \
+    --ornith-model phosphor --vad "$sources/sophon_realtime/e2e/config/silero_vad.onnx" \
+    --source "$microphone" --sink "$speaker" --channels "$channels" --channel "$channel" --ready-file "$state/voice.ready"
+wait -n
+# A worker exiting normally is also a service failure when it was meant to stay up.
+exit 1

@@ -1,0 +1,18 @@
+{
+  "name": "phosphor-harness",
+  "version": "0.4.0",
+  "description": "Local multimodal voice, vision and tool harness for Phosphor",
+  "license": "Apache-2.0",
+  "repository": {"type": "git", "url": "git+https://github.com/robit-man/phosphor-harness.git"},
+  "homepage": "https://github.com/robit-man/phosphor-harness",
+  "bin": {"phosphor": "./bin/phosphor.cjs"},
+  "engines": {"node": ">=18"},
+  "os": ["linux"],
+  "cpu": ["x64", "arm64"],
+  "files": [
+    "bin/phosphor.cjs", "quickstart.sh", "scripts/*.sh", "scripts/*.py", "scripts/phosphor-weights.sha256",
+    "sophon_harness/*.py", "pyproject.toml", "sources.lock.json", "requirements-orin-voice.txt",
+    "ornith-profile.example.json", "profile.example.json"
+  ],
+  "publishConfig": {"access": "public", "registry": "https://registry.npmjs.org/"}
+}
