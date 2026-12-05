@@ -401,6 +401,8 @@ class DuplexVoice:
                     detail["action"] = action
                 if type(data.get("matching_count")) is int:
                     detail["matching_count"] = data["matching_count"]
+                if data.get("skill_effect_verified") is True:
+                    detail["skill_effect_verified"] = True
             self.log(event="tool_result", name=event.call.name, status=event.status, generation=turn.generation, **detail)
             if event.call.name == THINKING_TOOL and event.status == "ok" and isinstance(event.data, dict):
                 self.progress_enabled = event.data.get("enabled") is True

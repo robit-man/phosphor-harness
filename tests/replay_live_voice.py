@@ -82,6 +82,8 @@ def received_case(case, before, timeout):
             called = Counter(name for row in selected if row.get("event") == "tool_call" for name in row["names"])
             errors = {row["name"] for row in selected
                       if row.get("event") == "tool_result" and row["status"] == "error"}
+            verified = {row["name"] for row in selected
+                        if row.get("event") == "tool_result" and row.get("skill_effect_verified")}
             expected = set(case.get("expected", ()))
             one_of = set(case.get("one_of", ()))
             reply = " ".join(row["text"] for row in selected if row.get("event") == "voice_reply_prepared").casefold()
@@ -95,6 +97,7 @@ def received_case(case, before, timeout):
                           and not set(called).intersection(case.get("forbidden", ()))
                           and all(count <= called[tool] for tool, count in case.get("minimum_calls", {}).items())
                           and set(case.get("expected_errors", ())) <= errors
+                          and set(case.get("expected_verified", ())) <= verified
                           and set(case.get("workflows", ())) <= workflows
                           and all(value.casefold() in reply for value in case.get("reply_includes", ()))
                           and (not reply_alternatives or any(value.casefold() in reply for value in reply_alternatives)),

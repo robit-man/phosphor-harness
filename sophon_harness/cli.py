@@ -17,6 +17,7 @@ def main() -> None:
     parser.add_argument("--reviews", type=Path, help=argparse.SUPPRESS)
     actions = parser.add_subparsers(dest="command", required=True)
     actions.add_parser("tools", help="List the exact tool catalog")
+    actions.add_parser("skills", help="Inspect the local learned-skill evidence and activation status")
     attach = actions.add_parser("attach", help="Index an operator-selected document for the voice session")
     attach.add_argument("path", type=Path)
     location = actions.add_parser("location", help="Supply or clear approximate location for the current session")
@@ -67,6 +68,9 @@ def main() -> None:
         supplied = None if args.clear else json.loads(args.file.read_text(encoding="utf-8"))
         with PortalTools(args.tools_url, args.token_file) as tools:
             value = tools.set_location(supplied)
+    elif args.command == "skills":
+        with PortalTools(args.tools_url, args.token_file) as tools:
+            value = tools.skills.status()
     else:
         with PortalTools(args.tools_url, args.token_file) as tools:
             value = [

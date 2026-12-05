@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import json
 
+from .learned_skills import FOLLOW_LINK
 from .tools import CORE_TOOLS
 
 
@@ -27,7 +28,7 @@ WORKFLOWS = (
         "Stop after the requested observation or verified effect and report any remaining blocker."
     )),
     ToolWorkflow("browser_navigation", frozenset({
-        "browser_interact", "web_search", "web_fetch", "web_crawl",
+        "browser_interact", "web_search", "web_fetch", "web_crawl", FOLLOW_LINK,
     }), (
         "Use the user's URL or a search result to navigate. Use an element ID from the current rendered "
         "snapshot to act. Report a missing link or control if the current snapshot lacks it. "
@@ -73,6 +74,8 @@ def workflow_context(turn, allowed, requested):
                     step["result_status" if field == "status" else field] = value
             if type(result.get("matching_count")) is int:
                 step["matching_count"] = result["matching_count"]
+            if result.get("skill_effect_verified") is True:
+                step["skill_effect_verified"] = True
             if call["name"] == "browser_interact" and result.get("rendered") is True:
                 step["rendered"] = True
                 if isinstance(elements := result.get("elements"), list):

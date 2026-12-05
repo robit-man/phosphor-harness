@@ -11,7 +11,7 @@ camera=(--camera)
 usage() {
     cat <<'USAGE'
 Usage: phosphor [--doctor | --prepare-only] [--manual OPTIONS]
-       phosphor {status|logs|stop}
+       phosphor {status|logs|stop|skills}
 
 Without options, install dependencies and the verified model, select the default
 microphone and speaker, and start the Phosphor user service.
@@ -29,12 +29,17 @@ fail() { printf 'Phosphor: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1; }
 
 case "${1:-}" in
-    status|stop|logs)
+    status|stop|logs|skills)
         [[ $# -eq 1 ]] || fail "use phosphor $1 without extra options"
         case "$1" in
             status) exec systemctl --user status phosphor.service ;;
             stop) exec systemctl --user disable --now phosphor.service ;;
             logs) exec journalctl --user-unit phosphor.service -f ;;
+            skills)
+                [[ -r "$root/service.env" ]] || fail "run phosphor to start the service and initialize local state"
+                source "$root/service.env"
+                PYTHONPATH="$code${PYTHONPATH:+:$PYTHONPATH}" exec "$tools_python" -m sophon_harness.cli \
+                    --token-file "$state/portal.token" skills ;;
         esac ;;
 esac
 

@@ -32,6 +32,12 @@ Both profiles accept microphone audio. Ornith also accepts an operator-selected 
 
 Ornith loads workflow guidance when a committed turn invokes or discovers relevant device or browser tools. Current progress comes from receipt statuses tied to the model's native call IDs. Later rounds see those outcomes alongside the observed device addresses or page state. Bluetooth name filters apply to the fresh advertising results before compaction and report how many devices matched. Browse and device steps remain ordinary tool calls and follow the voice turn's cancellation rules.
 
+### Learned browser skills
+
+Phosphor can learn a procedure for following a named link on the current Chrome page. A demonstration must inspect the page, click a link observed in that inspection, and reach the stated same-site destination. Phosphor takes a second browser snapshot to verify the destination independently. Two settled turns with distinct source and destination pages activate the procedure as a native tool. Later turns can use it with one model tool call.
+
+The owner-local skill store keeps fingerprints of the verified pages and records replay outcomes. A missing or ambiguous link stops the procedure before clicking. An attempted click whose destination cannot be verified retires the procedure. Fresh verified demonstrations can activate it again. Use `phosphor skills` to inspect its status, supporting evidence, and replay counters.
+
 ## Prepare the shared runtime
 
 The source and weight pins are in [sources.lock.json](sources.lock.json). Install PyTorch for the target CUDA platform and keep the adapter tool environment separate from the model environment. On Orin, use the NVIDIA build matched to JetPack.

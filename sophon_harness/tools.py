@@ -7,12 +7,13 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from threading import Event
+from threading import Event, RLock
 from urllib.parse import quote, urlsplit
 
 import httpx
 
 from .bluetooth import BLUETOOTH_SCAN_TOOL, bluetooth_observation
+from .learned_skills import BrowserLearningTurn, FOLLOW_LINK, FOLLOW_LINK_SCHEMA, SkillStore, follow_link
 from .speak_thinking import SPEAK_THINKING_TOOL, TOOL_NAME as THINKING_TOOL
 from .news import NEWS_TOOL, get_headlines
 from .portal_server import read_token
@@ -22,7 +23,7 @@ from .wifi import WIFI_SCAN_TOOL, wifi_observation
 CORE_TOOLS = (
     "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
     "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
-    "browser_interact", "scan_bluetooth_devices",
+    "browser_interact", "scan_bluetooth_devices", FOLLOW_LINK,
     THINKING_TOOL,
 )
 VOICE_TOOL_ROUNDS = 6
@@ -147,6 +148,8 @@ class PortalTools:
             raise ValueError("tool_timeout_s must be between 0 and 295 seconds")
         self.tool_timeout_s = tool_timeout_s
         self.session = hashlib.sha256(b"omni-voice-session\0" + self.token.encode()).hexdigest()
+        self.skills = SkillStore(token_file.parent / "learned-skills.sqlite3", self.session)
+        self.browser_lock = RLock()
         self.password_request: tuple[str, float] | None = None
         self.client = httpx.Client(
             base_url=url, headers={"Authorization": f"Bearer {self.token}"},
@@ -201,7 +204,20 @@ class PortalTools:
 
     @property
     def definitions(self) -> list[dict]:
-        return list(self._definitions.values())
+        definitions = list(self._definitions.values())
+        if "browser_interact" in self._definitions and self.skills.status()["promoted"]:
+            definitions.append(FOLLOW_LINK_SCHEMA)
+        return definitions
+
+    def _adapter_result(self, name, arguments):
+        value = self._request("POST", f"/api/tools/{quote(name, safe='')}/call",
+                              json={"arguments": arguments})["result"]
+        if not isinstance(value, dict):
+            raise ValueError("expected an object tool receipt")
+        return value
+
+    def _browser(self, arguments):
+        return self._adapter_result("browser_interact", arguments)
 
     def attach(self, path: Path) -> dict:
         import mimetypes
@@ -268,7 +284,7 @@ class PortalTools:
         failure = self.failure_receipt(call.name, result)
         return NativeToolResult(call, "error", failure) if failure else NativeToolResult(call, "ok", result)
 
-    def invoke(self, name: str, arguments: dict) -> dict:
+    def invoke(self, name: str, arguments: dict, *, browser_receipt=None) -> dict:
         if name not in self._definitions:
             return {"ok": False, "error": "unknown_tool"}
         if name == "get_news_headlines":
@@ -300,10 +316,9 @@ class PortalTools:
             adapter_name = "bluetooth_io"
             adapter_arguments = {"action": "scan", "timeout_s": 5}
         try:
-            value = self._request("POST", f"/api/tools/{quote(adapter_name, safe='')}/call",
-                                  json={"arguments": adapter_arguments})["result"]
-            if not isinstance(value, dict):
-                raise ValueError("expected an object tool receipt")
+            value = self._adapter_result(adapter_name, adapter_arguments)
+            if browser_receipt is not None and name == "browser_interact":
+                browser_receipt(arguments, value)
             if standalone_wifi:
                 value = wifi_observation(value)
             if standalone_bluetooth:
@@ -316,7 +331,7 @@ class PortalTools:
                 # Keep executor status and routing information even when output is large.
                 bounded = {key: receipt[key] for key in (
                     "ok", "error", "message", "exit_code", "timed_out", "available",
-                    "retryable", "disposition", "alternative_tools", "failure_scope",
+                    "retryable", "disposition", "alternative_tools", "failure_scope", "skill_effect_verified",
                 ) if key in receipt}
                 if name == "peripheral_inventory":
                     bounded["observed_device_categories"] = sorted(_DEVICE_TOOLS.keys() & receipt.keys())
@@ -365,27 +380,53 @@ class PortalTools:
         result["retry_mode"] = mode
         return result
 
-    def dispatch(self, call, cancelled: Event):
+    def dispatch(self, call, cancelled: Event, *, learning=None):
         from training_suite.sophon_runtime import NativeToolResult
 
         if cancelled.is_set():
             return NativeToolResult(call, "cancelled", None)
-        result = self.invoke(call.name, call.arguments)
+        if call.name in {"browser_interact", FOLLOW_LINK}:
+            with self.browser_lock:
+                if cancelled.is_set():
+                    return NativeToolResult(call, "cancelled", None)
+                if call.name == FOLLOW_LINK and "browser_interact" in self._definitions:
+                    result = _text_receipt(follow_link(call.arguments, self.skills, self._browser, cancelled), self.token)
+                    if learning is not None:
+                        learning.links = {}
+                else:
+                    result = self.invoke(call.name, call.arguments, browser_receipt=(
+                        (lambda arguments, receipt: learning.observe(arguments, receipt, cancelled))
+                        if learning is not None else None
+                    ))
+        else:
+            result = self.invoke(call.name, call.arguments)
         failure = self.failure_receipt(call.name, result)
+        if failure and learning is not None and call.name == "browser_interact":
+            learning.links = {}
         return NativeToolResult(call, "error", failure) if failure else NativeToolResult(call, "ok", result)
 
     def run_committed_turn(self, runtime, messages, **options):
+        from training_suite.models.native_turn import NativeAssistantTurn
+
         options.setdefault("tool_timeout_s", self.tool_timeout_s + 2)
         observe = getattr(runtime.backplane, "observe_camera", None)
         media = options.get("media")
+        cancelled = options.get("cancelled")
+        browser_learning = BrowserLearningTurn(self._browser, self.skills)
 
         def dispatch(call, cancelled):
             if call.name == "request_camera_view":
                 return self._camera_result(
                     call, observe, lambda: getattr(media, "user_text", None) or messages[-1]["content"], cancelled,
                 )
-            return self.dispatch(call, cancelled)
+            return self.dispatch(call, cancelled, learning=browser_learning)
 
-        yield from runtime.run_committed_turn(
+        settled = False
+        for event in runtime.run_committed_turn(
             messages, tools=self.definitions, dispatch=dispatch, **options,
-        )
+        ):
+            if isinstance(event, NativeAssistantTurn) and event.text and not event.calls:
+                settled = True
+            yield event
+        if settled and (cancelled is None or not cancelled.is_set()):
+            browser_learning.settle()
