@@ -245,7 +245,8 @@ class OrnithTests(unittest.TestCase):
             self.assertEqual((recording.getframerate(), recording.getsampwidth(), recording.getnframes()), (16000, 2, 512))
         self.assertEqual(payloads[2]["messages"][-1]["tool_call_id"], "call_clock")
         self.assertEqual(payloads[2]["messages"][-2]["tool_calls"][0]["function"]["arguments"], "{}")
-        self.assertEqual(payloads[4]["messages"][0]["content"], "What time is it?")
+        self.assertEqual([message["content"] for message in payloads[4]["messages"] if message["role"] == "user"],
+                         ["What time is it?", "Repeat that time."])
         self.assertEqual(payloads[4]["messages"][-1]["content"], "Repeat that time.")
         self.assertNotIn("Private reasoning", json.dumps(payloads))
 

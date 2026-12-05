@@ -24,11 +24,13 @@ phosphor --manual --microphone alsa_input.example --speaker alsa_output.example 
 
 ## Capabilities
 
-The pinned adapter exposes 47 tools in 20 families. The harness adds headlines, direct Wi-Fi scanning, and regex compilation. The model starts with clock, approximate current location, system information, arithmetic, web access, and typed tool discovery. Discovery makes the adapter's catalog available by family and retains each selected family's exact schemas throughout the turn. The catalog includes session memory, shell execution, dedicated terminal sessions, workspace files, web, documents, notes and tasks, MCP, file delivery, browser, desktop, camera, and peripheral tools.
+The pinned adapter exposes 47 tools in 20 families. The harness adds headlines, live Wi-Fi and Bluetooth scans, and regex compilation. The model starts with clock, approximate current location, system information, arithmetic, web access, and typed tool discovery. Discovery makes the adapter's catalog available by family and retains each selected family's exact schemas throughout the turn. The catalog includes session memory, shell execution, dedicated terminal sessions, workspace files, web, documents, notes and tasks, MCP, file delivery, browser, desktop, camera, and peripheral tools.
 
 The harness preserves typed argument validation, native tool-result messages, and tool execution after the microphone turn commits. The tool server executes under the service user account, listens on loopback, and stores its bearer token in a private file.
 
 Both profiles accept microphone audio. Ornith also accepts an operator-selected JPEG or PNG alongside the spoken request. Ask Phosphor to look to capture a still from the locally available cameras and inspect it with the visual projector. The camera stays idle during unrelated turns. Device discovery can list serial, USB, Bluetooth, and network hardware and pass exact device identifiers into the device tools. Desktop tools, configured connectors, archives, and background workers use the services available in the current session.
+
+Ornith loads workflow guidance when a committed turn invokes or discovers relevant device or browser tools. Current progress comes from receipt statuses tied to the model's native call IDs. Later rounds see those outcomes alongside the observed device addresses or page state. Bluetooth name filters apply to the fresh advertising results before compaction and report how many devices matched. Browse and device steps remain ordinary tool calls and follow the voice turn's cancellation rules.
 
 ## Prepare the shared runtime
 

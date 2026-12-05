@@ -1,6 +1,7 @@
 """Feed a frozen audio corpus into the running Egg voice service and read its receipts."""
 
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 import socket
@@ -78,16 +79,23 @@ def received_case(case, before, timeout):
             selected = [row for row in rows if row.get("generation") == generation]
             completed = {row["name"] for row in selected
                          if row.get("event") == "tool_result" and row["status"] == "ok"}
-            called = {name for row in selected if row.get("event") == "tool_call" for name in row["names"]}
+            called = Counter(name for row in selected if row.get("event") == "tool_call" for name in row["names"])
+            errors = {row["name"] for row in selected
+                      if row.get("event") == "tool_result" and row["status"] == "error"}
             expected = set(case.get("expected", ()))
             one_of = set(case.get("one_of", ()))
             reply = " ".join(row["text"] for row in selected if row.get("event") == "voice_reply_prepared").casefold()
             reply_alternatives = case.get("reply_includes_one_of", ())
+            workflows = {name for row in selected if row.get("event") == "voice_model_request"
+                         for name in row.get("workflows", ())}
             return {
                 "case": case["id"], "expected": sorted(expected), "successful_tools": sorted(completed),
                 "passed": final["event"] == "turn_complete" and expected <= completed
                           and (not one_of or bool(one_of & completed))
-                          and not called.intersection(case.get("forbidden", ()))
+                          and not set(called).intersection(case.get("forbidden", ()))
+                          and all(count <= called[tool] for tool, count in case.get("minimum_calls", {}).items())
+                          and set(case.get("expected_errors", ())) <= errors
+                          and set(case.get("workflows", ())) <= workflows
                           and all(value.casefold() in reply for value in case.get("reply_includes", ()))
                           and (not reply_alternatives or any(value.casefold() in reply for value in reply_alternatives)),
                 "generation": generation, "events": selected,
@@ -104,7 +112,13 @@ def main():
     args = parser.parse_args()
     profile = json.loads(args.profile.read_text())
     cases = json.loads(args.cases.read_text())
-    live = events("-n", "2", "--grep", '"event": "voice_validation_ready"')[-1]
+    invocation = subprocess.check_output(
+        ["systemctl", "--user", "show", SERVICE, "--property=InvocationID", "--value"], text=True,
+    ).strip()
+    ready_events = events(f"_SYSTEMD_INVOCATION_ID={invocation}", "--grep", '"event": "voice_validation_ready"')
+    if not ready_events:
+        raise RuntimeError("no fixture audio endpoint reported by the current voice service")
+    live = ready_events[-1]
     if not Path(live["socket"]).is_socket():
         raise RuntimeError("no fixture audio socket on the running voice service")
     talker = SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice"))

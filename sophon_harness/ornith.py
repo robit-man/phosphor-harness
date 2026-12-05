@@ -27,6 +27,7 @@ from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MED
 
 from .regex_tools import tighten_quoted_escapes
 from .speak_thinking import ProgressChatStream, TOOL_NAME as THINKING_TOOL
+from .tool_workflows import workflow_context
 from .tools import FILE_TOOL_ROUNDS, VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
@@ -51,13 +52,6 @@ _REASONING_SETTING_GUIDANCE = (
     "Requests to make that stream audible or available are requests about a supported device setting. "
     "Use the speak-thinking tool to change or check that setting and acknowledge its result. The runtime handles "
     "the audio stream. When the user wants an explanation of an answer, give the explanation in ordinary speech."
-)
-_BROWSER_GUIDANCE = (
-    "For work in the visible browser, use browser_interact to navigate or inspect the current page. "
-    "Use a URL supplied by the user or obtained from a search result. Choose controls using the returned page "
-    "snapshot or element IDs, and inspect the browser receipt after acting. Use web search or fetch for "
-    "reference facts and current conditions, then verify the relevant result at its source. Use the headlines "
-    "tool for news coverage."
 )
 _EXPLICIT_READ_ONLY = {"safe_math_eval", "scan_wifi_networks", "get_current_time", "get_system_snapshot", "capture_view"}
 _FILE_TOOLS = {"shell", "workspace_file", "regex_build", "regex_example", "regex_infer_fields", "regex_save"}
@@ -500,7 +494,7 @@ class OrnithBackplane:
 
         return asyncio.run(decode())
 
-    def _chat(self, messages, *, max_tokens, narrate_progress=False, **options):
+    def _chat(self, messages, *, max_tokens, narrate_progress=False, workflow=(), **options):
         progress = self._progress.get() if narrate_progress else None
         diagnostics = self._diagnostics.get() if narrate_progress else None
         if progress is not None:
@@ -514,7 +508,8 @@ class OrnithBackplane:
                 }
                 if diagnostics is not None:
                     diagnostics(tools=[tool["function"]["name"] for tool in payload.get("tools", ())],
-                                tool_choice=payload.get("tool_choice"), streaming=progress is not None)
+                                tool_choice=payload.get("tool_choice"), streaming=progress is not None,
+                                workflows=list(workflow))
                 response = (self._stream_chat(payload, progress) if progress is not None else
                             self._post("/v1/chat/completions", json=payload))
                 if not _context_rejected(response):
@@ -661,13 +656,11 @@ class OrnithBackplane:
         return NativeAssistantTurn(failure_text, ())
 
     def _structured_generation(self, rendered, tools, max_new_tokens, cancelled, *, require_tool=False,
-                               replacement=None, dictated_content=None, require_stdin=False):
+                               replacement=None, dictated_content=None, require_stdin=False, workflow=()):
         options = {"tools": tools, "tool_choice": "required" if require_tool else "auto"} if tools else {}
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
         if THINKING_TOOL in schemas:
             rendered = _system_instruction(rendered, _REASONING_SETTING_GUIDANCE)
-        if "browser_interact" in schemas:
-            rendered = _system_instruction(rendered, _BROWSER_GUIDANCE)
         file_work = bool(_FILE_TOOLS.intersection(schemas))
         if file_work:
             rendered = _system_instruction(rendered, _FILE_TOOL_INSTRUCTIONS)
@@ -686,7 +679,8 @@ class OrnithBackplane:
             if cancelled.is_set():
                 return None
             try:
-                message = self._chat(rendered, max_tokens=max_new_tokens, narrate_progress=True, **options)
+                message = self._chat(rendered, max_tokens=max_new_tokens, narrate_progress=True,
+                                     workflow=workflow, **options)
                 if cancelled.is_set():
                     return None
                 turn = validate_visible_turn(self._decode(message, tools))
@@ -1022,6 +1016,15 @@ class OrnithBackplane:
             if dictated_content is not None:
                 rendered = _system_instruction(rendered, "Use workspace_file to write the dictated lines with "
                                                f"this exact content, including line breaks: {dictated_content!r}.")
+        workflows, steps = workflow_context(current, allowed, named_tools)
+        if workflows:
+            instructions = " ".join(workflow.guidance for workflow in workflows)
+            if steps:
+                instructions += (" The committed turn's tool outcomes in order are " + json.dumps(steps) +
+                                 ". Use the most recent evidence for the requested action. "
+                                 "A discovery result can satisfy a discovery request. "
+                                 "An execution error can require a different observed input or a clear blocker.")
+            rendered = _system_instruction(rendered, instructions)
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
             require_tool=(verify_next or stdin_next or inspect_source_next or compile_next or read_example_next or save_pattern_next
@@ -1030,6 +1033,7 @@ class OrnithBackplane:
             replacement=replacement,
             dictated_content=dictated_content,
             require_stdin=stdin_next,
+            workflow=tuple(workflow.name for workflow in workflows),
         )
         if turn is None:
             return None

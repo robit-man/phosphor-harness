@@ -12,6 +12,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from .bluetooth import BLUETOOTH_SCAN_TOOL, bluetooth_observation
 from .speak_thinking import SPEAK_THINKING_TOOL, TOOL_NAME as THINKING_TOOL
 from .news import NEWS_TOOL, get_headlines
 from .portal_server import read_token
@@ -21,7 +22,7 @@ from .wifi import WIFI_SCAN_TOOL, wifi_observation
 CORE_TOOLS = (
     "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
     "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
-    "browser_interact",
+    "browser_interact", "scan_bluetooth_devices",
     THINKING_TOOL,
 )
 VOICE_TOOL_ROUNDS = 6
@@ -30,6 +31,7 @@ REPEATABLE_READS = frozenset({
     "get_current_time", "get_system_snapshot", "get_user_location", "get_portal_capabilities",
     "safe_math_eval", "memory_read", "memory_search", "document_search", "session_search",
     "tool_search", "web_search", "web_fetch", "get_news_headlines", "peripheral_inventory", "scan_wifi_networks",
+    "scan_bluetooth_devices",
 })
 MAX_RESPONSE = 24 * 1024 * 1024
 MAX_RECEIPT = 12_000
@@ -87,6 +89,9 @@ def active_tools(definitions, messages, audio_index, *, explicitly_requested=())
             if message.get("name") == "peripheral_inventory" and envelope.get("status") == "ok":
                 observed = data.get("observed_device_categories", [])
                 chosen.update(tool for key, tool in _DEVICE_TOOLS.items() if key in data or key in observed)
+            if (message.get("name") == "scan_bluetooth_devices" and envelope.get("status") == "ok"
+                    and data.get("devices")):
+                chosen.add("bluetooth_io")
             if (message.get("name") == "subagent_delegate" and envelope.get("status") == "ok"
                     and data.get("status") == "completed" and isinstance(data.get("task_id"), str)):
                 chosen.update(("subagent_result", "subagent_forget"))
@@ -190,6 +195,8 @@ class PortalTools:
             tools.setdefault("regex_infer_fields", REGEX_FIELDS_TOOL)
         if "network_io" in tools:
             tools.setdefault("scan_wifi_networks", WIFI_SCAN_TOOL)
+        if "bluetooth_io" in tools:
+            tools.setdefault("scan_bluetooth_devices", BLUETOOTH_SCAN_TOOL)
         return tools
 
     @property
@@ -285,6 +292,13 @@ class PortalTools:
             return {"ok": False, "error": "ToolInputError", "message": "Call the Wi-Fi scan with an empty object."}
         adapter_name = "network_io" if standalone_wifi else name
         adapter_arguments = {"action": "wifi_scan"} if standalone_wifi else arguments
+        standalone_bluetooth = name == "scan_bluetooth_devices"
+        if standalone_bluetooth:
+            name_filter = arguments.get("name_contains", "")
+            if arguments.keys() - {"name_contains"} or not isinstance(name_filter, str) or len(name_filter) > 64:
+                return {"ok": False, "error": "ToolInputError", "message": "Supply an optional advertised name fragment."}
+            adapter_name = "bluetooth_io"
+            adapter_arguments = {"action": "scan", "timeout_s": 5}
         try:
             value = self._request("POST", f"/api/tools/{quote(adapter_name, safe='')}/call",
                                   json={"arguments": adapter_arguments})["result"]
@@ -292,6 +306,8 @@ class PortalTools:
                 raise ValueError("expected an object tool receipt")
             if standalone_wifi:
                 value = wifi_observation(value)
+            if standalone_bluetooth:
+                value = bluetooth_observation(value, name_filter.strip())
             receipt = _text_receipt(value, self.token)
             if name == "episodic_search":
                 receipt = _compact_episodic_receipt(receipt)

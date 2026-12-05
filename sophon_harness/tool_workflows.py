@@ -1,0 +1,85 @@
+"""Select procedural guidance and reconstruct progress from native tool evidence."""
+
+from dataclasses import dataclass
+import json
+
+from .tools import CORE_TOOLS
+
+
+@dataclass(frozen=True)
+class ToolWorkflow:
+    name: str
+    tools: frozenset[str]
+    guidance: str
+
+
+WORKFLOWS = (
+    ToolWorkflow("device_discovery", frozenset({
+        "peripheral_inventory", "serial_io", "bluetooth_io", "scan_bluetooth_devices",
+    }), (
+        "For nearby Bluetooth devices, use scan_bluetooth_devices for a fresh observation. "
+        "Peripheral inventory describes the host and its known devices. Report the exact advertised label, "
+        "which may be customized. Use a matching observed address "
+        "for Bluetooth service discovery and an observed UUID for a read. An advertisement establishes "
+        "presence only. Use the serial inventory scope for Linux device paths. For serial I/O, use the "
+        "observed device path and a baud rate established by device "
+        "evidence. A busy or disconnected receipt leaves the requested device operation unverified. "
+        "Stop after the requested observation or verified effect and report any remaining blocker."
+    )),
+    ToolWorkflow("browser_navigation", frozenset({
+        "browser_interact", "web_search", "web_fetch", "web_crawl",
+    }), (
+        "Use the user's URL or a search result to navigate. Use an element ID from the current rendered "
+        "snapshot to act. Report a missing link or control if the current snapshot lacks it. "
+        "Confirm the destination from the post-action URL and title. A rendered screenshot confirms the "
+        "captured page. Verify reference facts and current conditions at a source. Use the headlines tool for news coverage."
+    )),
+)
+
+
+def _label(value):
+    return value if isinstance(value, str) and len(value) <= 48 and value.isascii() and value.isidentifier() else None
+
+
+def workflow_context(turn, allowed, requested):
+    """Return guidance and completed actions from the committed turn's verified tool messages."""
+    available = {definition["function"]["name"] for definition in allowed}
+    relevant = (available - set(CORE_TOOLS)) | requested
+    calls = {}
+    outcomes = []
+    for message in turn:
+        if message["role"] == "assistant":
+            calls.update({call["id"]: call["function"] for call in message.get("tool_calls", ())})
+        if message["role"] != "tool":
+            continue
+        call = calls.get(message.get("tool_call_id"))
+        if call is None or call["name"] != message.get("name"):
+            continue
+        try:
+            envelope = json.loads(message["content"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(envelope, dict) or envelope.get("status") not in ("ok", "error", "cancelled"):
+            continue
+        relevant.add(call["name"])
+        result = envelope.get("data")
+        step = {"tool": call["name"], "status": envelope["status"]}
+        arguments = call.get("arguments")
+        if isinstance(arguments, dict) and (action := _label(arguments.get("action") or arguments.get("scope"))):
+            step["action"] = action
+        if isinstance(result, dict):
+            for field in ("error", "retry_mode", "status"):
+                if value := _label(result.get(field)):
+                    step["result_status" if field == "status" else field] = value
+            if type(result.get("matching_count")) is int:
+                step["matching_count"] = result["matching_count"]
+            if call["name"] == "browser_interact" and result.get("rendered") is True:
+                step["rendered"] = True
+                if isinstance(elements := result.get("elements"), list):
+                    step["observed_controls"] = len(elements)
+                if isinstance(receipt := result.get("action_receipt"), dict):
+                    if actual_action := _label(receipt.get("action")):
+                        step["observed_action"] = actual_action
+        outcomes.append(step)
+    workflows = tuple(workflow for workflow in WORKFLOWS if workflow.tools & relevant & available)
+    return workflows, outcomes[-8:] if workflows else []

@@ -391,8 +391,16 @@ class DuplexVoice:
         elif isinstance(event, NativeToolResult):
             turn.segment_complete = True
             turn.messages.append(event.as_message())
-            error = event.data.get("error") if event.status == "error" and isinstance(event.data, dict) else None
-            detail = {"error_code": error} if isinstance(error, str) and error.isascii() and error.isidentifier() else {}
+            data = event.data if isinstance(event.data, dict) else {}
+            detail = {}
+            if event.status == "error" and isinstance(error := data.get("error"), str) and error.isascii() and error.isidentifier():
+                detail["error_code"] = error
+            if self.log_voice_diagnostics:
+                action = event.call.arguments.get("action")
+                if isinstance(action, str) and len(action) <= 48 and action.isascii() and action.isidentifier():
+                    detail["action"] = action
+                if type(data.get("matching_count")) is int:
+                    detail["matching_count"] = data["matching_count"]
             self.log(event="tool_result", name=event.call.name, status=event.status, generation=turn.generation, **detail)
             if event.call.name == THINKING_TOOL and event.status == "ok" and isinstance(event.data, dict):
                 self.progress_enabled = event.data.get("enabled") is True
