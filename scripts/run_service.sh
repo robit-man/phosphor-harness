@@ -15,6 +15,14 @@ fi
 
 export PYTHONPATH="$code${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUNBUFFERED=1
+if [[ "$context" == auto ]]; then
+    if (( ${#jetson_args[@]} )); then
+        context=$("$voice_python" "$(dirname "$0")/context_size.py")
+    else
+        context=8192
+    fi
+fi
+printf 'Phosphor context size: %s tokens\n' "$context"
 pids=()
 cleanup() {
     unlink "$state/voice.ready" 2>/dev/null || :

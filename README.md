@@ -135,6 +135,8 @@ Explicit requests naming registered tools expose those schemas for the current t
 
 Direct requests for today's date use the local clock tool and speak the calendar date from its receipt.
 
+The automatic installer chooses an Orin context budget from available unified memory before loading the voice models. `--manual --context TOKENS` sets a fixed window. Other platforms default to 8,192 tokens unless a size is supplied.
+
 The voice profile accepts `tool_timeout_s` for longer calls. A transport timeout may leave the outcome unknown, so verify command effects before requesting another execution.
 
 If the model server rejects a request at the context limit, the 9B backplane retries with a shorter conversation history. It keeps the system prompt, current request, and current tool receipts. Older tool transcripts are removed before older messages.

@@ -22,7 +22,7 @@ microphone and speaker, and start the Phosphor user service.
   --root DIR --microphone NAME --speaker NAME --channels COUNT --channel INDEX
   --gpu UUID --python PATH --voice-python PATH --talker-python PATH
   --tools-python PATH --llama-server PATH --weights DIR --profile FILE
-  --camera-device /dev/videoN (repeatable) --no-camera --context TOKENS
+  --camera-device /dev/videoN (repeatable) --no-camera --context auto|TOKENS
 USAGE
 }
 fail() { printf 'Phosphor: %s\n' "$*" >&2; exit 1; }
@@ -40,7 +40,7 @@ esac
 
 python=python3
 voice_python='' talker_python='' tools_python='' llama='' weights='' profile=''
-microphone='' speaker='' channels='' channel=0 gpu='' context=8192
+microphone='' speaker='' channels='' channel=0 gpu='' context=auto
 overrides=no
 while (($#)); do
     case "$1" in
@@ -94,7 +94,7 @@ if [[ "$inspect" == yes ]]; then
     fi
     exit 0
 fi
-[[ "$context" =~ ^[1-9][0-9]{3,5}$ ]] || fail "provide a context size from 1000 to 999999 tokens"
+[[ "$context" == auto || "$context" =~ ^[1-9][0-9]{3,5}$ ]] || fail "provide auto or a context size from 1000 to 999999 tokens"
 if [[ ${#jetson_args[@]} -gt 0 ]]; then
     ((ram_mib >= 22528)) || fail "the Orin profile needs at least 24 GB of unified memory"
     gpu=${gpu:-0}
