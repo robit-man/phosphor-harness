@@ -35,6 +35,17 @@ _EXPLICIT_READ_ONLY = {"safe_math_eval", "scan_wifi_networks", "get_current_time
 _FILE_TOOLS = {"shell", "workspace_file", "regex_build", "regex_example", "regex_infer_fields"}
 _LITERAL_REPLACEMENT = re.compile(r"\breplace\s+([\w-]+)\s+with\s+([\w-]+)\b", re.I)
 _COUNT_WORDS = dict(zip("one two three four five six seven eight nine ten".split(), range(1, 11)))
+_ORDINALS = dict(zip("first second third fourth fifth sixth seventh eighth ninth tenth".split(), range(1, 11)))
+_DICTATED_LINES = re.compile(
+    r"\b(\d{1,2}|" + "|".join(_COUNT_WORDS) + r")\s+(?:(?:newline[- ]|newly )terminated\s+)?lines\s*[:.]\s*"
+    r"([A-Za-z-]+(?:\s*,\s*[A-Za-z-]+)+)\s*[.!?]", re.I,
+)
+_DICTATED_REPEAT = re.compile(
+    r"\bthe first\s+(\d{1,2}|" + "|".join(_COUNT_WORDS) + r")\s+say\s+([A-Za-z-]+)[.?!]", re.I,
+)
+_DICTATED_ORDINAL = re.compile(
+    r"\bthe\s+(" + "|".join(_ORDINALS) + r")\s+says?\s+([A-Za-z-]+)[.?!]", re.I,
+)
 _REQUESTED_OCCURRENCES = re.compile(
     r"\b(?:expected\s+count(?:\s+of)?|requiring(?:\s+a\s+count\s+of)?|with\s+exactly|count\s+of)"
     r"\s+(?:exactly\s+)?(\d{1,4}|" + "|".join(_COUNT_WORDS) + r")\b", re.I,
@@ -121,6 +132,29 @@ def _spoken_extensions(text):
     if re.search(r"\b(?:upper\s*case|case[- ]sensitive|including the hyphen|verbatim)\b", text, re.I):
         return text
     return re.sub(r"(\bdot\s+|\.)sha-256\b", r"\g<1>sha256", text, flags=re.I)
+
+
+def _dictated_lines(text):
+    if (not text or not re.search(r"\b(?:write|create|text file)\b", text, re.I)
+            or not re.search(r"\b(?:newline|new line|terminate|terminated)\b", text, re.I)
+            or re.search(r"\b(?:upper\s*case|capitalize|case[- ]sensitive|verbatim)\b", text, re.I)):
+        return None
+    if listed := _DICTATED_LINES.search(text):
+        count = int(listed[1]) if listed[1].isdecimal() else _COUNT_WORDS[listed[1].lower()]
+        items = [item.strip().lower() for item in listed[2].split(",")]
+        if len(items) == count:
+            return "\n".join(items) + "\n"
+    if repeated := _DICTATED_REPEAT.search(text):
+        count = int(repeated[1]) if repeated[1].isdecimal() else _COUNT_WORDS[repeated[1].lower()]
+        positions = {index: repeated[2].lower() for index in range(1, count + 1)}
+        for ordinal, word in _DICTATED_ORDINAL.findall(text):
+            index = _ORDINALS[ordinal.lower()]
+            if index in positions:
+                return None
+            positions[index] = word.lower()
+        if len(positions) > count and set(positions) == set(range(1, len(positions) + 1)):
+            return "\n".join(positions[index] for index in range(1, len(positions) + 1)) + "\n"
+    return None
 
 
 def _arguments(raw: str) -> dict:
@@ -450,7 +484,7 @@ class OrnithBackplane:
         return NativeAssistantTurn(failure_text, ())
 
     def _structured_generation(self, rendered, tools, max_new_tokens, cancelled, *, require_tool=False,
-                               replacement=None):
+                               replacement=None, dictated_content=None):
         options = {"tools": tools, "tool_choice": "required" if require_tool else "auto"} if tools else {}
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
         file_work = bool(_FILE_TOOLS.intersection(schemas))
@@ -488,6 +522,10 @@ class OrnithBackplane:
                         raise ValueError(f"{call.name} failed its {error.validator} schema rule")
                     if replacement is not None:
                         replacement.validate(call)
+                    if (dictated_content is not None and call.name == "workspace_file"
+                            and call.arguments.get("action") == "write"
+                            and call.arguments.get("content") != dictated_content):
+                        raise ValueError(f"write the dictated lines with this exact content: {dictated_content!r}")
                 return turn
             except ValueError as error:
                 if cancelled.is_set():
@@ -708,16 +746,21 @@ class OrnithBackplane:
                 rendered = _system_instruction(rendered, "The occurrence check failed and the requested file "
                                                "read completed. Retry the same replacement now using the observed "
                                                f"expected_occurrences {replacement.expected_count}.")
+        dictated_content = _dictated_lines(request) if media is not None else None
         if media is not None and any(tool["function"]["name"] in _FILE_TOOLS for tool in allowed):
             rendered = _system_instruction(rendered, "Transcript capitalization can come from the recognizer. "
                                            "For ordinary words dictated as standalone file lines, write lowercase "
                                            "unless the speaker expressly asks for capitalization. Preserve explicit "
                                            "spelling, filename case, and line breaks.")
+            if dictated_content is not None:
+                rendered = _system_instruction(rendered, "Use workspace_file to write the dictated lines with "
+                                               f"this exact content, including line breaks: {dictated_content!r}.")
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
             require_tool=(compile_next or read_example_next or save_pattern_next or replace_next or named_read
                           or (media is not None and media.visual_requires_tool and not rounds)),
             replacement=replacement,
+            dictated_content=dictated_content,
         )
         if turn is None:
             return None

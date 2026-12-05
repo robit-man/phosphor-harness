@@ -26,6 +26,16 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
+    def test_dictated_lines_distinguish_editorial_capitalization_from_explicit_case(self):
+        from sophon_harness.ornith import _dictated_lines
+
+        self.assertEqual(_dictated_lines("Write a text file with exactly three lines. START, Start, finish. "
+                                         "End each line with a newline."), "start\nstart\nfinish\n")
+        self.assertEqual(_dictated_lines("Create a text file containing three newline-terminated lines. "
+                                         "The first two say OPEN. The third says CLOSED."), "open\nopen\nclosed\n")
+        self.assertIsNone(_dictated_lines("Write a case-sensitive text file with three lines. A, B, C. "
+                                          "End each line with a newline."))
+
     def test_spoken_checksum_extension_keeps_the_algorithm_and_explicit_spelling(self):
         from sophon_harness.ornith import _spoken_extensions
 
