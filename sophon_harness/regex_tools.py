@@ -17,6 +17,20 @@ REGEX_EXAMPLE_TOOL = {
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     },
 }
+REGEX_FIELDS_TOOL = {
+    "type": "function", "function": {
+        "name": "regex_infer_fields",
+        "description": ("Infer a regex for structured key=value records from positive workspace examples. "
+                        "Supply the actual field keys and requested capture names. Use number for digits before a unit."),
+        "parameters": {"type": "object", "additionalProperties": False, "required": ["captures"], "properties": {
+            "captures": {"type": "array", "maxItems": 16, "items": {
+                "type": "object", "additionalProperties": False, "required": ["field", "name", "part"],
+                "properties": {"field": {"type": "string"}, "name": {"type": "string"},
+                               "part": {"type": "string", "enum": ["value", "number"]}},
+            }},
+        }},
+    },
+}
 REGEX_BUILD_TOOL = {
     "type": "function",
     "function": {
@@ -49,6 +63,10 @@ REGEX_BUILD_TOOL = {
 }
 _SHAPE = {"A": "[A-Z]", "a": "[a-z]", "0": "[0-9]"}
 _DATE = {"Y": r"[0-9]{4}", **dict.fromkeys("mdHMS", r"[0-9]{2}"), "%": "%"}
+_UTC = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
+_UINT = r"(?:0|[1-9][0-9]*)"
+_NUMBER = re.compile(r"(0|[1-9][0-9]*)([A-Za-z%]{0,12})\Z")
+_FIELD = re.compile(r'(?:(?P<key>[A-Za-z_][\w.-]*)=)?(?P<value>"(?:[^"\\\r\n]|\\["\\])*"|[^\s"]+)(?P<gap> +|$)')
 
 
 def read_regex_example(invoke):
@@ -76,10 +94,87 @@ def read_regex_example(invoke):
     if not isinstance(source, str) or PurePath(source).parent != PurePath(root):
         return {"available": False, "reason": "the listed example did not resolve inside the workspace"}
     content = selected.get("content", "")
-    for line in content.splitlines() if isinstance(content, str) else ():
-        if line.strip() and len(line) <= 512:
-            return {"available": True, "example": line, "source": path}
+    lines = [line for line in content.splitlines() if line.strip() and len(line) <= 512] if isinstance(content, str) else []
+    if selected.get("truncated") and lines:
+        lines.pop()
+    if lines:
+        return {"available": True, "example": lines[0], "examples": lines[:16], "source": path}
     return {"available": False, "reason": "no complete example line within the preview"}
+
+
+def _split_fields(line):
+    result = []
+    cursor = 0
+    for match in _FIELD.finditer(line):
+        if cursor != match.start():
+            raise ValueError("records must contain space-separated fields with consistent quoting")
+        result.append((match["key"], match["value"], match["gap"]))
+        cursor = match.end()
+    if cursor != len(line) or not result:
+        raise ValueError("a record could not be tokenized")
+    return result
+
+
+def _shape_of(value):
+    return "".join("A" if "A" <= c <= "Z" else "a" if "a" <= c <= "z" else "0" if "0" <= c <= "9" else c
+                   for c in value)
+
+
+def _infer_value(values, capture):
+    name, part = capture or (None, "value")
+    if all(re.fullmatch(_UTC, value) for value in values):
+        expression = _UTC
+    elif all(value.startswith('"') and value.endswith('"') for value in values):
+        expression = _component({"kind": "quoted_text", "value": '"'})
+    else:
+        numbers = [_NUMBER.fullmatch(value) for value in values]
+        if all(numbers) and len({match[2] for match in numbers}) == 1 and (part == "number" or len(set(values)) > 1):
+            suffix = re.escape(numbers[0][2])
+            if part == "number":
+                return f"(?P<{name}>{_UINT})" + suffix
+            expression = _UINT + suffix
+        elif part == "number":
+            raise ValueError("a number capture needs canonical integer prefixes and a shared literal suffix")
+        elif (len({_shape_of(value) for value in values}) == 1 and len(set(values)) > 1
+              and all(re.search(r"[A-Za-z]", value) and re.search(r"[0-9]", value) for value in values)):
+            expression = _component({"kind": "shape", "value": _shape_of(values[0])})
+        else:
+            options = sorted(set(values))
+            expression = re.escape(options[0]) if len(options) == 1 else "(?:" + "|".join(map(re.escape, options)) + ")"
+    return expression if name is None else f"(?P<{name}>{expression})"
+
+
+def infer_field_regex(arguments, source):
+    try:
+        examples = source.get("examples", [])
+        if not 2 <= len(examples) <= 16:
+            raise ValueError("provide at least two positive records")
+        records = [_split_fields(line) for line in examples]
+        layout = [(key, gap) for key, _, gap in records[0]]
+        if any([(key, gap) for key, _, gap in record] != layout for record in records[1:]):
+            raise ValueError("positive records must share the same field order and spacing")
+        captures = {}
+        names = set()
+        fields = {key for key, _ in layout if key is not None}
+        for item in arguments["captures"]:
+            field, name, part = item["field"], item["name"], item["part"]
+            if (field not in fields or field in captures or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,39}", name)
+                    or name in names or part not in {"value", "number"}):
+                raise ValueError("captures must name unique known fields and unique group names")
+            captures[field] = (name, part)
+            names.add(name)
+        parts = []
+        for index, (key, gap) in enumerate(layout):
+            prefix = "" if key is None else re.escape(f"{key}=")
+            parts.append(prefix + _infer_value([record[index][1] for record in records], captures.get(key)) + re.escape(gap))
+        pattern = r"\A" + "".join(parts) + r"\Z"
+        rule = re.compile(pattern)
+        if not all(rule.fullmatch(example) for example in examples):
+            raise ValueError("the inferred pattern did not match all positive records")
+        return {"pattern": pattern, "flavor": "python-re", "captures": sorted(names),
+                "example_matched": True, "examples_checked": len(examples), "source": source.get("source")}
+    except (KeyError, TypeError, ValueError, re.error) as error:
+        return {"ok": False, "error": "ToolInputError", "message": str(error)}
 
 
 def _date_format(value):

@@ -14,7 +14,7 @@ import httpx
 
 from .news import NEWS_TOOL, get_headlines
 from .portal_server import read_token
-from .regex_tools import REGEX_BUILD_TOOL, REGEX_EXAMPLE_TOOL, build_regex, read_regex_example
+from .regex_tools import REGEX_BUILD_TOOL, REGEX_EXAMPLE_TOOL, REGEX_FIELDS_TOOL, build_regex, infer_field_regex, read_regex_example
 from .wifi import WIFI_SCAN_TOOL, wifi_observation
 
 CORE_TOOLS = (
@@ -168,6 +168,7 @@ class PortalTools:
         tools.setdefault("regex_build", REGEX_BUILD_TOOL)
         if "workspace_file" in tools:
             tools.setdefault("regex_example", REGEX_EXAMPLE_TOOL)
+            tools.setdefault("regex_infer_fields", REGEX_FIELDS_TOOL)
         if "network_io" in tools:
             tools.setdefault("scan_wifi_networks", WIFI_SCAN_TOOL)
         return tools
@@ -241,6 +242,8 @@ class PortalTools:
             return build_regex(arguments)
         if name == "regex_example":
             return read_regex_example(self.invoke)
+        if name == "regex_infer_fields":
+            return infer_field_regex(arguments, read_regex_example(self.invoke))
         if name == "request_camera_view":
             return {"ok": False, "error": "camera_requires_visual_session",
                     "message": "This camera request needs an active backplane with image input."}

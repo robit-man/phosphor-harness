@@ -1,7 +1,7 @@
 import re
 import unittest
 
-from sophon_harness.regex_tools import build_regex, read_regex_example
+from sophon_harness.regex_tools import build_regex, infer_field_regex, read_regex_example
 
 
 class RegexToolsTests(unittest.TestCase):
@@ -53,6 +53,21 @@ class RegexToolsTests(unittest.TestCase):
             return {"path": "/work/session/observations-valid.log", "content": "\nRecord 123\nRecord 456\n"}
 
         self.assertEqual(read_regex_example(invoke), {"available": True, "example": "Record 123",
+                                                      "examples": ["Record 123", "Record 456"],
                                                       "source": "observations-valid.log"})
         self.assertEqual(calls[-1], ("workspace_file", {"action": "read", "path": "observations-valid.log",
                                                         "max_chars": 2048}))
+
+    def test_structured_records_infer_fields_and_numeric_capture(self):
+        result = infer_field_regex({"captures": [
+            {"field": "code", "name": "reference", "part": "value"},
+            {"field": "volume", "name": "amount", "part": "number"},
+        ]}, {"examples": [
+            'row code=XR-120 tier=red volume=0KB comment="note"',
+            'row code=NN-009 tier=blue volume=14KB comment="more text"',
+        ]})
+        rule = re.compile(result["pattern"])
+        match = rule.fullmatch('row code=HJ-208 tier=blue volume=7KB comment="hello \\"world\\""')
+        self.assertEqual(match.groupdict(), {"reference": "HJ-208", "amount": "7"})
+        self.assertIsNone(rule.fullmatch('row code=HJ-208 tier=yellow volume=7KB comment=""'))
+        self.assertIsNone(rule.fullmatch('row code=HJ-208 tier=blue volume=07KB comment=""'))

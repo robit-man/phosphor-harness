@@ -32,7 +32,7 @@ FAILURE_INSTRUCTIONS = (
     "Speak plain text and omit URLs, markup, and command syntax."
 )
 _EXPLICIT_READ_ONLY = {"safe_math_eval", "scan_wifi_networks", "get_current_time", "get_system_snapshot", "capture_view"}
-_FILE_TOOLS = {"shell", "workspace_file", "regex_build", "regex_example"}
+_FILE_TOOLS = {"shell", "workspace_file", "regex_build", "regex_example", "regex_infer_fields"}
 _LITERAL_REPLACEMENT = re.compile(r"\breplace\s+([\w-]+)\s+with\s+([\w-]+)\b", re.I)
 _COUNT_WORDS = dict(zip("one two three four five six seven eight nine ten".split(), range(1, 11)))
 _REQUESTED_OCCURRENCES = re.compile(
@@ -64,7 +64,8 @@ _FILE_TOOL_INSTRUCTIONS = (
     "For a regex, construct it in the order of the input fields. Use the requested capture names only on the "
     "corresponding fields and check a valid and invalid example before reporting success. "
     "When available, use regex_build for typed components and quoted-text escaping, then save the returned pattern. "
-    "Use the verify intent for a shell check. A checksum must be verified against the saved manifest. "
+    "Use the verify intent for a shell check. A standard checksum manifest includes both the digest and filename. "
+    "When checking a saved SHA-256 manifest, pass that file to sha256sum -c in a separate call. "
     "Keep source files intact unless the user asks to modify them. Report what the final receipt actually shows."
 )
 
@@ -459,6 +460,10 @@ class OrnithBackplane:
                 options["reasoning_budget_tokens"] = 384
                 options["chat_template_kwargs"] = {"enable_thinking": True}
                 max_new_tokens = max(max_new_tokens, 1536)
+            elif schemas.keys() == {"regex_infer_fields"}:
+                options["reasoning_budget_tokens"] = 128
+                options["chat_template_kwargs"] = {"enable_thinking": True}
+                max_new_tokens = max(max_new_tokens, 640)
             else:
                 options["reasoning_budget_tokens"] = 96
                 max_new_tokens = max(max_new_tokens, 640)
@@ -547,7 +552,7 @@ class OrnithBackplane:
                                and _REGEX_REQUEST.search(earlier_request))
         regex_request = bool(request and (_REGEX_REQUEST.search(request) or continues_regex))
         if regex_request:
-            named_tools.update({"regex_build", "regex_example"})
+            named_tools.update({"regex_build", "regex_example", "regex_infer_fields"})
             if continues_regex:
                 named_tools.update({"shell", "workspace_file"})
         allowed = active_tools(tools or [], messages, audio_index, explicitly_requested=named_tools)
@@ -573,7 +578,7 @@ class OrnithBackplane:
             if entry["role"] == "tool":
                 envelope = json.loads(entry["content"])
                 data = envelope.get("data")
-                if entry["name"] == "regex_build":
+                if entry["name"] in {"regex_build", "regex_infer_fields"}:
                     compile_attempts += 1
                 if (entry["name"] == "terminal_session" and envelope.get("status") == "ok"
                         and isinstance(data, dict)):
@@ -596,7 +601,7 @@ class OrnithBackplane:
                             required_captures.update(_CAPTURE_REQUIREMENT.findall(data["content"]))
                     if entry["name"] == "regex_example" and isinstance(data.get("example"), str):
                         example = data["example"]
-                    if entry["name"] == "regex_build" and isinstance(data.get("pattern"), str):
+                    if entry["name"] in {"regex_build", "regex_infer_fields"} and isinstance(data.get("pattern"), str):
                         compiled_regex = (index, data["pattern"], data.get("example_matched") is True,
                                           set(data.get("captures", ())))
                     if entry["name"] == "workspace_file" and data.get("task_progress") is True:
@@ -656,8 +661,16 @@ class OrnithBackplane:
                                  and compiled_regex[0] > last_file_change
                                  and any(tool["function"]["name"] == "workspace_file" for tool in allowed))
         if compile_next:
-            allowed = [tool for tool in allowed if tool["function"]["name"] == "regex_build"]
-            if example:
+            structured = (example and len(re.findall(r"\b[A-Za-z_][\w.-]*=", example)) > 1
+                          and any(tool["function"]["name"] == "regex_infer_fields" for tool in allowed))
+            tool_name = "regex_infer_fields" if structured else "regex_build"
+            allowed = [tool for tool in allowed if tool["function"]["name"] == tool_name]
+            if structured:
+                rendered = _system_instruction(rendered, "The observed valid records contain structured key=value fields. "
+                                               "Use regex_infer_fields. Only supply a mapping from the actual observed "
+                                               "field keys to the group names requested in the spec. Set part to number "
+                                               "for a capture of integer digits before a unit, or value for a whole field.")
+            elif example:
                 allowed = [_require_regex_example(tool, example) for tool in allowed]
                 rendered = _system_instruction(rendered, "Use regex_build with the observed valid line as example. "
                                                f"Copy the example exactly: {example!r}. {_SPAN_GUIDANCE}")
@@ -667,7 +680,7 @@ class OrnithBackplane:
             if required_captures:
                 rendered = _system_instruction(rendered, "The specification requires these exact capture names: "
                                                + ", ".join(sorted(required_captures)) + ". Attach each name to the "
-                                               "span of the complete field it is meant to capture.")
+                                               "field it is meant to capture. Use the keys visible in the actual example.")
         elif read_example_next:
             allowed = [tool for tool in allowed if tool["function"]["name"] == "regex_example"]
             rendered = _system_instruction(rendered, "Call regex_example with an empty argument object to read "
