@@ -58,6 +58,30 @@ class OrnithTests(unittest.TestCase):
         self.assertNotIn("tools", calls[1])
         self.assertEqual(calls[1]["response_format"]["json_schema"]["name"], "spoken_tool_result")
 
+    def test_model_requested_terminal_browser_result_uses_spoken_reply_generation(self):
+        from sophon_harness.learned_skills import FOLLOW_LINK, FOLLOW_LINK_SCHEMA
+        from training_suite.models.native_turn import NativeToolCall
+
+        click = NativeToolCall("verified-final", FOLLOW_LINK, {"label": "Plan", "final_action": True})
+        receipt = NativeToolResult(click, "ok", {
+            "title": "Garden Plan", "skill_effect_verified": True, "final_action": True,
+        })
+
+        def handler(request):
+            payload = json.loads(request.content)
+            self.assertNotIn("tools", payload)
+            self.assertEqual(payload["response_format"]["json_schema"]["name"], "spoken_tool_result")
+            return completion(content='{"reply":"Garden Plan."}')
+
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model.complete_turn([
+                {"role": "user", "content": "Follow the Plan link and read its title."},
+                {"role": "assistant", "content": "", "tool_calls": [click.as_message_call()]},
+                receipt.as_message(),
+            ], tools=[FOLLOW_LINK_SCHEMA], max_new_tokens=100, cancelled=Event())
+        self.assertEqual(turn.text, "Garden Plan.")
+        self.assertEqual(turn.calls, ())
+
     def test_current_date_is_spoken_from_the_clock_receipt(self):
         schema = {"type": "function", "function": {"name": "get_current_time", "parameters": {"type": "object"}}}
         calls = []

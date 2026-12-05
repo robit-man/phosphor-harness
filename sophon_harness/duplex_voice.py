@@ -214,8 +214,10 @@ class DuplexVoice:
                                 speech.thread.join(timeout=0.10)
                             if self.log_voice_diagnostics and not event.calls:
                                 log_transcript()
+                                ready = (round(time.monotonic() - turn.committed_at, 3)
+                                         if turn.committed_at is not None else None)
                                 self.log(event="voice_reply_prepared", generation=turn.generation,
-                                         text=event.text[:4096])
+                                         text=event.text[:4096], after_turn_commit_s=ready)
                         if event.calls:
                             turn.launched_tools = True
                     yield event
@@ -403,6 +405,10 @@ class DuplexVoice:
                     detail["matching_count"] = data["matching_count"]
                 if data.get("skill_effect_verified") is True:
                     detail["skill_effect_verified"] = True
+                    if data.get("final_action") is True:
+                        detail["final_action"] = True
+                if type(data.get("http_status")) is int:
+                    detail["http_status"] = data["http_status"]
             self.log(event="tool_result", name=event.call.name, status=event.status, generation=turn.generation, **detail)
             if event.call.name == THINKING_TOOL and event.status == "ok" and isinstance(event.data, dict):
                 self.progress_enabled = event.data.get("enabled") is True

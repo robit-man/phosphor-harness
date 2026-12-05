@@ -31,7 +31,11 @@ WORKFLOWS = (
         "browser_interact", "web_search", "web_fetch", "web_crawl", FOLLOW_LINK,
     }), (
         "Use the user's URL or a search result to navigate. Use an element ID from the current rendered "
-        "snapshot to act. Report a missing link or control if the current snapshot lacks it. "
+        "snapshot to act. A snapshot or a visible hyperlink does not by itself establish navigation. "
+        "For a requested current-page link, follow it before reporting its destination. If a failed URL "
+        "attempt left the requested page, return to the previous page and inspect its links. "
+        "When a spoken label is unclear, ask the speaker to confirm an observed label before clicking. "
+        "Report a missing link or control if the current snapshot lacks it. "
         "For an ordinary click, confirm the destination from the post-action URL and title. When the receipt already "
         "verified a link effect independently, use its title and move on to any remaining user request. A rendered "
         "screenshot confirms the captured page. Verify reference facts and current conditions at a source. "
@@ -76,10 +80,15 @@ def workflow_context(turn, allowed, requested):
                     step["result_status" if field == "status" else field] = value
             if type(result.get("matching_count")) is int:
                 step["matching_count"] = result["matching_count"]
-            if result.get("skill_effect_verified") is True:
+            if envelope["status"] == "ok" and result.get("skill_effect_verified") is True:
                 step["skill_effect_verified"] = True
+                if (call["name"] == FOLLOW_LINK and result.get("final_action") is True
+                        and isinstance(arguments, dict) and arguments.get("final_action") is True):
+                    step["final_action"] = True
             if call["name"] == "browser_interact" and result.get("rendered") is True:
                 step["rendered"] = True
+                if type(result.get("http_status")) is int:
+                    step["http_status"] = result["http_status"]
                 if isinstance(elements := result.get("elements"), list):
                     step["observed_controls"] = len(elements)
                 if isinstance(receipt := result.get("action_receipt"), dict):

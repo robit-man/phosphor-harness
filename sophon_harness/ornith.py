@@ -25,6 +25,7 @@ from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCal
 from training_suite.sophon_speech import validate_speech_text
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
+from .learned_skills import FOLLOW_LINK
 from .regex_tools import tighten_quoted_escapes
 from .speak_thinking import ProgressChatStream, TOOL_NAME as THINKING_TOOL
 from .tool_workflows import workflow_context
@@ -679,6 +680,13 @@ class OrnithBackplane:
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
         if THINKING_TOOL in schemas:
             rendered = _system_instruction(rendered, _REASONING_SETTING_GUIDANCE)
+        if FOLLOW_LINK in schemas and "browser_navigation" not in workflow:
+            rendered = _system_instruction(
+                rendered, "For a named link on the currently open browser page, use "
+                "follow_verified_browser_link. It inspects the page, clicks the matching link, "
+                "and verifies where it went. Use direct URL navigation for an address supplied "
+                "by the user or grounded in an observation. A snapshot only observes the page.",
+            )
         file_work = bool(_FILE_TOOLS.intersection(schemas))
         if file_work:
             rendered = _system_instruction(rendered, _FILE_TOOL_INSTRUCTIONS)
@@ -1044,6 +1052,9 @@ class OrnithBackplane:
                                  "A discovery result can satisfy a discovery request. "
                                  "An execution error can require a different observed input or a clear blocker.")
             rendered = _system_instruction(rendered, instructions)
+        if steps and steps[-1].get("final_action") is True:
+            return self._final_answer(rendered, max_new_tokens, cancelled, verified_browser=True,
+                                      failure_text="The browser verified the page, but I couldn't read its title.")
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
             require_tool=(verify_next or stdin_next or inspect_source_next or compile_next or read_example_next or save_pattern_next

@@ -5,7 +5,7 @@
   },
   "qwen_omni_adapters": {
     "repository": "https://github.com/robit-man/qwen-omni-adapters",
-    "commit": "3c84f89822666a81d67094ddf105fcf589658dbd"
+    "commit": "0278f0eafd375ae129d40344206c33be68956668"
   },
   "sophon_realtime": {
     "repository": "https://github.com/adventists-ai/sophon-realtime",

@@ -25,6 +25,10 @@ FOLLOW_LINK_SCHEMA = {
                        "For one requested link, start here. A verified result completes that hop.",
         "parameters": {"type": "object", "properties": {
             "label": {"type": "string", "minLength": 1, "maxLength": 160},
+            "final_action": {
+                "type": "boolean",
+                "description": "Set true if this is the last requested tool action and only a spoken report remains.",
+            },
         }, "required": ["label"], "additionalProperties": False},
     },
 }
@@ -216,7 +220,8 @@ class BrowserLearningTurn:
 
 def follow_link(arguments, store, browser, cancelled):
     label = arguments.get("label")
-    if set(arguments) != {"label"} or not isinstance(label, str) or not _label(label) or len(label) > 160:
+    if (set(arguments) - {"label", "final_action"} or type(arguments.get("final_action", False)) is not bool
+            or not isinstance(label, str) or not _label(label) or len(label) > 160):
         return {"ok": False, "error": "ToolInputError", "message": "Supply the visible link label."}
     if not store.status()["promoted"]:
         return {"ok": False, "error": "skill_unavailable", "message": "No verified link workflow is active."}
@@ -254,4 +259,4 @@ def follow_link(arguments, store, browser, cancelled):
         return {"ok": False, "error": "skill_destination_unverified",
                 "message": "The browser could not independently confirm the observed destination."}
     return {"ok": True, "skill_effect_verified": True, "title": verified["title"], "url": verified["url"],
-            "verified_steps": list(PLAN)}
+            "verified_steps": list(PLAN), "final_action": arguments.get("final_action", False)}
