@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+from unicodedata import normalize
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -19,8 +20,9 @@ FOLLOW_LINK = "follow_verified_browser_link"
 FOLLOW_LINK_SCHEMA = {
     "type": "function", "function": {
         "name": FOLLOW_LINK,
-        "description": "Follow a named link on the browser page currently open and verify the destination. "
-                       "Use this learned procedure for requests to follow a visible same-site link by label.",
+        "description": "Open a visible same-site browser link by its exact label. This call handles inspection, "
+                       "clicking, and independent verification and returns the verified page title. "
+                       "For one requested link, start here. A verified result completes that hop.",
         "parameters": {"type": "object", "properties": {
             "label": {"type": "string", "minLength": 1, "maxLength": 160},
         }, "required": ["label"], "additionalProperties": False},
@@ -52,7 +54,7 @@ def _page(receipt):
 
 
 def _label(value):
-    return " ".join(value.split()).casefold() if isinstance(value, str) else ""
+    return normalize("NFC", " ".join(value.split())).casefold() if isinstance(value, str) else ""
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,7 @@ class LinkEvidence:
     source: str
     destination: str
     element_id: str
+    label: str = ""
 
 
 def _links(receipt):
@@ -76,9 +79,10 @@ def _links(receipt):
         element = row.get("id")
         if not target or urlsplit(target)[:2] != origin or target == source or not isinstance(element, str) or not element:
             continue
-        names = {_label(row.get(key)) for key in ("label", "text", "name")}
-        if names - {""}:
-            found[element] = (names - {""}, LinkEvidence(source, target, element))
+        labels = [row.get(key) for key in ("text", "label", "name") if _label(row.get(key))]
+        if labels:
+            names = {_label(label) for label in labels}
+            found[element] = (names, LinkEvidence(source, target, element, labels[0]))
     return found
 
 
@@ -114,11 +118,16 @@ class SkillStore:
         if self.suspended:
             self.replay(False)
         with closing(self._open()) as db, db:
-            db.executemany(
-                "INSERT OR IGNORE INTO skill_effects VALUES(?,?,?,?,?,?)",
-                ((self.scope, FOLLOW_LINK, self._fingerprint(link.source),
-                  self._fingerprint(link.destination), turn_id, observed_at) for link, observed_at in evidence),
-            )
+            db.executemany("""
+                INSERT INTO skill_effects VALUES(?,?,?,?,?,?)
+                ON CONFLICT(scope, name, source, destination) DO UPDATE SET
+                    turn_id=excluded.turn_id, observed_at=excluded.observed_at
+                WHERE skill_effects.observed_at <= (
+                    SELECT coalesce(max(checked_at),0) FROM skill_replays
+                    WHERE scope=excluded.scope AND name=excluded.name AND verified=0
+                ) AND excluded.observed_at > skill_effects.observed_at
+            """, ((self.scope, FOLLOW_LINK, self._fingerprint(link.source),
+                   self._fingerprint(link.destination), turn_id, observed_at) for link, observed_at in evidence))
 
     def replay(self, verified):
         if not verified:
@@ -142,13 +151,20 @@ class SkillStore:
                            coalesce(max(CASE WHEN verified=0 THEN checked_at END),0)
                     FROM skill_replays WHERE scope=? AND name=?
                 """, (self.scope, FOLLOW_LINK)).fetchone()
-                count, sources, destinations, turns = db.execute("""
-                    SELECT count(*), count(DISTINCT source), count(DISTINCT destination), count(DISTINCT turn_id)
-                    FROM skill_effects WHERE scope=? AND name=? AND observed_at>?
+                count, pair_verified = db.execute("""
+                    WITH eligible AS (
+                        SELECT source, destination, turn_id FROM skill_effects
+                        WHERE scope=? AND name=? AND observed_at>?
+                    )
+                    SELECT (SELECT count(*) FROM eligible), EXISTS (
+                        SELECT 1 FROM eligible first JOIN eligible second
+                        ON first.source <> second.source AND first.destination <> second.destination
+                        AND first.turn_id <> second.turn_id
+                    )
                 """, (self.scope, FOLLOW_LINK, cutoff)).fetchone()
             # The first trusted case induces a candidate. Distinct pages and
             # destinations supply a prospective confirmation before exposure.
-            promoted = min(sources, destinations, turns) >= 2
+            promoted = bool(pair_verified)
             stage = "promoted" if promoted else "candidate" if count else "retired" if failed else "unobserved"
             return {**empty, "evidence": count, "promoted": promoted, "stage": stage,
                     "verified_replays": verified, "failed_verifications": failed}
@@ -211,10 +227,15 @@ def follow_link(arguments, store, browser, cancelled):
     except _BROWSER_ERRORS:
         return {"ok": False, "error": "skill_browser_unavailable", "message": "The browser did not return a usable receipt."}
     normalized = _label(label)
-    matches = [link for names, link in _links(snapshot).values() if normalized in names]
+    observed_links = _links(snapshot)
+    matches = [link for names, link in observed_links.values() if normalized in names]
     if len(matches) != 1:
+        observed_labels = list(dict.fromkeys(link.label for _, link in observed_links.values()
+                                              if len(link.label) <= 100))[:8]
         return {"ok": False, "error": "skill_link_unconfirmed", "matching_links": len(matches),
-                "message": "The page did not expose one uniquely matching same-site link."}
+                "observed_link_labels": observed_labels,
+                "message": "No click was made. Use a directly requested and uniquely matching label. "
+                           "If the spoken label is unclear or ambiguous, ask for confirmation."}
     if cancelled.is_set():
         return {"ok": False, "error": "skill_cancelled"}
     target = matches[0]

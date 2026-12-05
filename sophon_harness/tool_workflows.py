@@ -32,8 +32,10 @@ WORKFLOWS = (
     }), (
         "Use the user's URL or a search result to navigate. Use an element ID from the current rendered "
         "snapshot to act. Report a missing link or control if the current snapshot lacks it. "
-        "Confirm the destination from the post-action URL and title. A rendered screenshot confirms the "
-        "captured page. Verify reference facts and current conditions at a source. Use the headlines tool for news coverage."
+        "For an ordinary click, confirm the destination from the post-action URL and title. When the receipt already "
+        "verified a link effect independently, use its title and move on to any remaining user request. A rendered "
+        "screenshot confirms the captured page. Verify reference facts and current conditions at a source. "
+        "Use the headlines tool for news coverage."
     )),
 )
 

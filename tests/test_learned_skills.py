@@ -41,6 +41,17 @@ def test_learning_requires_separate_verified_turns_and_reloads(tmp_path):
     assert SkillStore(store.path, "other").status()["stage"] == "unobserved"
 
 
+def test_distinct_support_requires_an_independent_pair_not_only_distinct_counts(tmp_path):
+    store = SkillStore(tmp_path / "skills.sqlite3", "owner")
+    store.observe(observed(LinkEvidence("https://example.test/a", "https://example.test/x", "one")), "first")
+    store.observe(observed(
+        LinkEvidence("https://example.test/a", "https://example.test/y", "two"),
+        LinkEvidence("https://example.test/b", "https://example.test/x", "three"),
+    ), "second")
+    assert store.status()["evidence"] == 3
+    assert store.status()["stage"] == "candidate"
+
+
 def test_learner_rejects_wrong_effect_and_checks_fresh_destination(tmp_path):
     store = SkillStore(tmp_path / "skills.sqlite3", "owner")
     browser, calls = browser_for(page("/next", "Target"))
@@ -67,6 +78,7 @@ def test_learned_command_verifies_replay_and_retires_unverified_effect(tmp_path)
     browser, calls = browser_for(start)
     absent = follow_link({"label": "Tickets"}, store, browser, Event())
     assert absent["error"] == "skill_link_unconfirmed"
+    assert absent["observed_link_labels"] == ["Studio"]
     assert calls == [{"action": "snapshot"}]
     assert store.status()["promoted"]
 
@@ -87,3 +99,37 @@ def test_learned_command_verifies_replay_and_retires_unverified_effect(tmp_path)
     assert store.status()["stage"] == "candidate"
     store.observe(observed(LinkEvidence("https://example.test/i", "https://example.test/j", "fresh")), "new-b")
     assert store.status()["stage"] == "promoted"
+
+
+def test_retired_skill_requires_fresh_distinct_turns_even_when_pages_are_reused(tmp_path):
+    store = SkillStore(tmp_path / "skills.sqlite3", "owner")
+    links = (
+        LinkEvidence("https://example.test/a", "https://example.test/b", "first"),
+        LinkEvidence("https://example.test/c", "https://example.test/d", "second"),
+    )
+    store.observe(observed(links[0]), "original-a")
+    stale = observed(links[1])
+    store.observe(stale, "original-b")
+    assert store.status()["promoted"]
+    store.replay(False)
+    store.observe(stale, "late-settlement")
+    assert store.status()["stage"] == "retired"
+    store.observe(observed(links[0]), "fresh-a")
+    store.observe(observed(links[0]), "repeat")
+    assert store.status()["stage"] == "candidate"
+    store.observe(observed(links[1]), "fresh-b")
+    assert store.status()["promoted"]
+
+
+def test_ambiguous_label_never_clicks_even_when_unicode_spelling_differs(tmp_path):
+    store = SkillStore(tmp_path / "skills.sqlite3", "owner")
+    store.observe(observed(LinkEvidence("https://example.test/a", "https://example.test/b", "first")), "a")
+    store.observe(observed(LinkEvidence("https://example.test/c", "https://example.test/d", "second")), "b")
+    start = page("/start", "Entry", [
+        ("first", "Café", "/east"), ("second", "Cafe\u0301", "/west"),
+    ])
+    browser, calls = browser_for(start)
+    result = follow_link({"label": "Café"}, store, browser, Event())
+    assert result["error"] == "skill_link_unconfirmed" and result["matching_links"] == 2
+    assert calls == [{"action": "snapshot"}]
+    assert store.status()["promoted"]

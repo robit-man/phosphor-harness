@@ -206,7 +206,16 @@ class PortalTools:
     def definitions(self) -> list[dict]:
         definitions = list(self._definitions.values())
         if "browser_interact" in self._definitions and self.skills.status()["promoted"]:
-            definitions.append(FOLLOW_LINK_SCHEMA)
+            index = list(self._definitions).index("browser_interact")
+            browser = definitions[index]
+            function = browser["function"]
+            definitions[index:index + 1] = [FOLLOW_LINK_SCHEMA, {**browser, "function": {
+                **function, "description": (
+                    "For a link named on the current page, use follow_verified_browser_link. "
+                    "Use navigate only with a URL supplied or grounded by a tool result. "
+                    + function.get("description", "")
+                ),
+            }}]
         return definitions
 
     def _adapter_result(self, name, arguments):

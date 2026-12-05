@@ -636,17 +636,35 @@ class OrnithBackplane:
         turn.visual_evidence, turn.visual_requires_tool = self._visual_observation(turn.image, turn.user_text)
         turn.image = None
 
-    def _final_answer(self, rendered, max_new_tokens, cancelled, *, failure_text):
+    def _final_answer(self, rendered, max_new_tokens, cancelled, *, failure_text, verified_browser=False):
         instruction = (
             "Use the tool results already returned for this request. "
             "Report an empty result or error accurately. Give a concise plain-text answer. "
             "Omit URLs, command syntax, and Markdown."
         )
+        options = {}
+        if verified_browser:
+            instruction += (
+                " The browser independently verified the destination. Report its title when requested. "
+                "Distinguish that completed step from any remaining steps."
+            )
+            options["response_format"] = {"type": "json_schema", "json_schema": {
+                "name": "spoken_tool_result", "strict": True, "schema": {
+                    "type": "object", "additionalProperties": False,
+                    "properties": {"reply": {"type": "string"}}, "required": ["reply"],
+                },
+            }}
         try:
-            message = self._chat(_system_instruction(rendered, instruction), max_tokens=max_new_tokens)
+            message = self._chat(_system_instruction(rendered, instruction), max_tokens=max_new_tokens, **options)
             if cancelled.is_set():
                 return None
-            answer = validate_visible_turn(self._decode(message, []))
+            answer = self._decode(message, [])
+            if verified_browser:
+                reply = _arguments(answer.text).get("reply")
+                if not isinstance(reply, str):
+                    raise ValueError("missing spoken browser result")
+                answer = NativeAssistantTurn(reply.strip(), ())
+            answer = validate_visible_turn(answer)
             if answer.text:
                 validate_speech_text(answer.text)
                 return answer
@@ -1017,6 +1035,7 @@ class OrnithBackplane:
                 rendered = _system_instruction(rendered, "Use workspace_file to write the dictated lines with "
                                                f"this exact content, including line breaks: {dictated_content!r}.")
         workflows, steps = workflow_context(current, allowed, named_tools)
+        verified_browser = any(step.get("skill_effect_verified") is True for step in steps)
         if workflows:
             instructions = " ".join(workflow.guidance for workflow in workflows)
             if steps:
@@ -1046,7 +1065,8 @@ class OrnithBackplane:
             turn = NativeAssistantTurn(turn.text, calls)
         if turn.text == "I couldn't form a valid tool request for that turn." and result_names:
             return self._final_answer(rendered, max(max_new_tokens, 256), cancelled,
-                                      failure_text="I couldn't summarize the tool result. Ask me to try again.")
+                                      failure_text="I couldn't summarize the tool result. Ask me to try again.",
+                                      verified_browser=verified_browser)
         previous = [call for calls in rounds for call in calls]
         novel = []
         for call in turn.calls:
@@ -1061,14 +1081,16 @@ class OrnithBackplane:
                 novel.append(call)
         if turn.calls and not novel:
             return self._final_answer(rendered, max_new_tokens, cancelled,
-                                      failure_text="The tool couldn't complete that request with the available information.")
+                                      failure_text="The tool couldn't complete that request with the available information.",
+                                      verified_browser=verified_browser)
         try:
             validate_speech_text(turn.text)
         except ValueError:
             if novel:
                 return NativeAssistantTurn("", tuple(novel))
             return self._final_answer(rendered, max_new_tokens, cancelled,
-                                      failure_text="I have a result, but couldn't express it as a spoken answer.")
+                                      failure_text="I have a result, but couldn't express it as a spoken answer.",
+                                      verified_browser=verified_browser)
         return NativeAssistantTurn(turn.text, tuple(novel))
 
     @staticmethod
