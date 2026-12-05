@@ -27,6 +27,7 @@ from training_suite.sophon_speech import SophonSpeech
 from training_suite.training.omni_encoder_bridge import PackedLanguageInputs
 
 from .playback_rearm import PlaybackRearm
+from .speak_thinking import start_reasoning_player
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE, spoken_password
 from .tools import VOICE_TOOL_ROUNDS, PortalTools, active_tools
 
@@ -209,19 +210,6 @@ def start_player(sink):
          "--rate=24000", "--channels=1", "--latency-msec=65", "--client-name=Sophon standalone"],
         stdin=subprocess.PIPE,
     )
-
-
-def start_reasoning_player(sink):
-    from .speak_thinking import REASONING_GAIN_DB, REASONING_PITCH_SEMITONES
-
-    sample_rate = 24_000
-    lower_rate = round(sample_rate * 2 ** (REASONING_PITCH_SEMITONES / 12))
-    filters = f"asetrate={lower_rate},aresample={sample_rate},atempo={sample_rate / lower_rate:.8f},volume={REASONING_GAIN_DB}dB"
-    return subprocess.Popen([
-        "ffmpeg", "-nostdin", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0",
-        "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0", "-af", filters,
-        "-f", "pulse", "-device", sink, "-buffer_duration", "80", "-name", "Phosphor reasoning", "reasoning",
-    ], stdin=subprocess.PIPE)
 
 
 def password_status(pcm, pending, runtime, tools):

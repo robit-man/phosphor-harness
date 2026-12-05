@@ -5,21 +5,31 @@ from contextlib import suppress
 import json
 import os
 from queue import Empty, Full, Queue
+import subprocess
 from tempfile import NamedTemporaryFile
 from threading import Thread
 import time
 
 TOOL_NAME = "speak-thinking"
-REASONING_PITCH_SEMITONES = -4.5
+REASONING_PITCH_SEMITONES = 0.0
 REASONING_GAIN_DB = -12
 SPEAK_THINKING_TOOL = {"type": "function", "function": {
     "name": TOOL_NAME,
-    "description": "Control whether the device speaks its live reasoning aloud in a lower-pitched voice. "
+    "description": "Control whether the device speaks its live reasoning aloud at a lower volume. "
                    "Use enabled true or false to change the persistent setting on the user's request. "
                    "Omit enabled to read the setting. Normal replies keep their regular voice and speed.",
     "parameters": {"type": "object", "properties": {"enabled": {"type": "boolean"}},
                    "additionalProperties": False},
 }}
+
+
+def start_reasoning_player(sink):
+    return subprocess.Popen([
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0",
+        "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "pipe:0", "-af", f"volume={REASONING_GAIN_DB}dB",
+        "-f", "pulse", "-device", sink, "-buffer_duration", "80", "-name", "Phosphor reasoning", "reasoning",
+    ], stdin=subprocess.PIPE)
+
 
 def read_setting(path):
     try:

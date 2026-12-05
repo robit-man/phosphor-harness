@@ -46,7 +46,8 @@ _VOICE_GUIDANCE = (
     "Use acoustic observations as context when they matter to the request. Keep everyday replies to one or two "
     "short sentences. Use supplied tools to carry out requested actions on this device. Treat those schemas as "
     "executable capabilities. Check the tool result before reporting an outcome, and use any failure receipt "
-    "to recover or explain the blocker."
+    "to recover or explain the blocker. For a current date, time, or time zone, use get_current_time "
+    "and answer from the device clock receipt."
 )
 _REASONING_SETTING_GUIDANCE = (
     "This voice interface can play the local model's live reasoning through a separate channel. "
