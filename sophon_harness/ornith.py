@@ -540,7 +540,8 @@ class OrnithBackplane:
                         stdin = call.arguments.get("stdin")
                         data = stdin.strip() if isinstance(stdin, str) else ""
                         command = call.arguments.get("command", "")
-                        if not data or data in command or data.replace("\n", r"\n") in command:
+                        embedded = "\n" in data and (data in command or data.replace("\n", r"\n") in command)
+                        if not data or embedded:
                             raise ValueError("put the input only in stdin and have the command read from standard input")
                     if (dictated_content is not None and call.name == "workspace_file"
                             and call.arguments.get("action") == "write"
