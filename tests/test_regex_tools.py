@@ -71,3 +71,10 @@ class RegexToolsTests(unittest.TestCase):
         self.assertEqual(match.groupdict(), {"reference": "HJ-208", "amount": "7"})
         self.assertIsNone(rule.fullmatch('row code=HJ-208 tier=yellow volume=7KB comment=""'))
         self.assertIsNone(rule.fullmatch('row code=HJ-208 tier=blue volume=07KB comment=""'))
+
+    def test_structured_records_can_read_explicit_captures_from_specification(self):
+        source = {"examples": ["ref=YT-12 bytes=4kb", "ref=JD-44 bytes=10kb"]}
+        spec = "Capture ref in the named group code. Capture the bytes digits in the group amount before the unit."
+        result = infer_field_regex({}, source, spec)
+        matched = re.fullmatch(result["pattern"], "ref=RA-70 bytes=6kb")
+        self.assertEqual(matched.groupdict(), {"code": "RA-70", "amount": "6"})

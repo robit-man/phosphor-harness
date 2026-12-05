@@ -704,10 +704,12 @@ class OrnithBackplane:
             tool_name = "regex_infer_fields" if structured else "regex_build"
             allowed = [tool for tool in allowed if tool["function"]["name"] == tool_name]
             if structured:
-                rendered = _system_instruction(rendered, "The observed valid records contain structured key=value fields. "
-                                               "Use regex_infer_fields. Only supply a mapping from the actual observed "
-                                               "field keys to the group names requested in the spec. Set part to number "
-                                               "for a capture of integer digits before a unit, or value for a whole field.")
+                tool = allowed[0]
+                allowed = [{**tool, "function": {**tool["function"], "parameters": {
+                    "type": "object", "properties": {}, "additionalProperties": False,
+                }}}]
+                rendered = _system_instruction(rendered, "Call regex_infer_fields with an empty argument object. "
+                                               "It reads the workspace specification and positive records to infer the pattern.")
             elif example:
                 allowed = [_require_regex_example(tool, example) for tool in allowed]
                 rendered = _system_instruction(rendered, "Use regex_build with the observed valid line as example. "
@@ -715,7 +717,7 @@ class OrnithBackplane:
             else:
                 rendered = _system_instruction(rendered, "Use regex_build with the observed field order and the "
                                                "capture names in the specification.")
-            if required_captures:
+            if required_captures and not structured:
                 rendered = _system_instruction(rendered, "The specification requires these exact capture names: "
                                                + ", ".join(sorted(required_captures)) + ". Attach each name to the "
                                                "field it is meant to capture. Use the keys visible in the actual example.")

@@ -21,8 +21,8 @@ REGEX_FIELDS_TOOL = {
     "type": "function", "function": {
         "name": "regex_infer_fields",
         "description": ("Infer a regex for structured key=value records from positive workspace examples. "
-                        "Supply the actual field keys and requested capture names. Use number for digits before a unit."),
-        "parameters": {"type": "object", "additionalProperties": False, "required": ["captures"], "properties": {
+                        "Omit captures to use the workspace specification. For explicit captures, use number for digits before a unit."),
+        "parameters": {"type": "object", "additionalProperties": False, "properties": {
             "captures": {"type": "array", "maxItems": 16, "items": {
                 "type": "object", "additionalProperties": False, "required": ["field", "name", "part"],
                 "properties": {"field": {"type": "string"}, "name": {"type": "string"},
@@ -67,9 +67,11 @@ _UTC = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
 _UINT = r"(?:0|[1-9][0-9]*)"
 _NUMBER = re.compile(r"(0|[1-9][0-9]*)([A-Za-z%]{0,12})\Z")
 _FIELD = re.compile(r'(?:(?P<key>[A-Za-z_][\w.-]*)=)?(?P<value>"(?:[^"\\\r\n]|\\["\\])*"|[^\s"]+)(?P<gap> +|$)')
+_DECLARED_CAPTURE = re.compile(r"\bcapture\s+(?:the\s+)?([A-Za-z_][\w.-]*)([^.?!\n]{0,150}?)"
+                               r"\bgroup\s+[`'\"]?([A-Za-z_][A-Za-z0-9_]{0,39})", re.I)
 
 
-def read_regex_example(invoke):
+def _read_workspace_fixture(invoke, specifications=False):
     listing = invoke("workspace_file", {"action": "list", "path": ".", "depth": 1})
     root = listing.get("path")
     if not isinstance(root, str):
@@ -82,23 +84,30 @@ def read_regex_example(invoke):
         if (path.is_absolute() or len(path.parts) != 1 or path.suffix.lower() not in {".txt", ".log", ".csv", ".tsv", ".jsonl"}
                 or re.search(r"negative|invalid|reject|bad", path.name, re.I)):
             continue
-        if re.search(r"positive|valid", path.name, re.I):
+        if specifications and re.search(r"\b(?:spec(?:ification)?|requirements?|contract)\b", path.stem, re.I):
             candidates.append((2, str(path)))
-        elif re.search(r"examples?|samples?", path.name, re.I):
+        elif not specifications and re.search(r"positive|valid", path.name, re.I):
+            candidates.append((2, str(path)))
+        elif not specifications and re.search(r"examples?|samples?", path.name, re.I):
             candidates.append((1, str(path)))
     if not candidates:
-        return {"available": False, "reason": "no named positive example file in the workspace"}
+        return {"available": False, "reason": "no matching named fixture in the workspace"}
     _, path = max(candidates)
-    selected = invoke("workspace_file", {"action": "read", "path": path, "max_chars": 2048})
+    selected = invoke("workspace_file", {"action": "read", "path": path, "max_chars": 4096 if specifications else 2048})
     source = selected.get("path")
     if not isinstance(source, str) or PurePath(source).parent != PurePath(root):
         return {"available": False, "reason": "the listed example did not resolve inside the workspace"}
+    return selected | {"source": path}
+
+
+def read_regex_example(invoke):
+    selected = _read_workspace_fixture(invoke)
     content = selected.get("content", "")
     lines = [line for line in content.splitlines() if line.strip() and len(line) <= 512] if isinstance(content, str) else []
     if selected.get("truncated") and lines:
         lines.pop()
     if lines:
-        return {"available": True, "example": lines[0], "examples": lines[:16], "source": path}
+        return {"available": True, "example": lines[0], "examples": lines[:16], "source": selected["source"]}
     return {"available": False, "reason": "no complete example line within the preview"}
 
 
@@ -144,7 +153,20 @@ def _infer_value(values, capture):
     return expression if name is None else f"(?P<{name}>{expression})"
 
 
-def infer_field_regex(arguments, source):
+def _requested_captures(specification, fields):
+    captures = []
+    for label, wording, name in _DECLARED_CAPTURE.findall(specification):
+        keys = [key for key in fields if label.casefold() == key.casefold()]
+        if not keys:
+            keys = [key for key in fields if len(key) >= 3 and label.casefold().startswith(key.casefold())]
+        if len(keys) != 1:
+            raise ValueError(f"capture {name!r} does not identify a unique field")
+        part = "number" if re.search(r"\b(?:digits|integer|numeric)\b", wording, re.I) else "value"
+        captures.append({"field": keys[0], "name": name, "part": part})
+    return captures
+
+
+def infer_field_regex(arguments, source, specification=None):
     try:
         examples = source.get("examples", [])
         if not 2 <= len(examples) <= 16:
@@ -156,7 +178,12 @@ def infer_field_regex(arguments, source):
         captures = {}
         names = set()
         fields = {key for key, _ in layout if key is not None}
-        for item in arguments["captures"]:
+        requested = arguments.get("captures")
+        if requested is None:
+            if not isinstance(specification, str):
+                raise ValueError("give captures explicitly or supply a workspace specification")
+            requested = _requested_captures(specification, fields)
+        for item in requested:
             field, name, part = item["field"], item["name"], item["part"]
             if (field not in fields or field in captures or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,39}", name)
                     or name in names or part not in {"value", "number"}):
@@ -175,6 +202,12 @@ def infer_field_regex(arguments, source):
                 "example_matched": True, "examples_checked": len(examples), "source": source.get("source")}
     except (KeyError, TypeError, ValueError, re.error) as error:
         return {"ok": False, "error": "ToolInputError", "message": str(error)}
+
+
+def infer_workspace_field_regex(arguments, invoke):
+    source = read_regex_example(invoke)
+    spec = _read_workspace_fixture(invoke, specifications=True) if "captures" not in arguments else {}
+    return infer_field_regex(arguments, source, spec.get("content"))
 
 
 def _date_format(value):
