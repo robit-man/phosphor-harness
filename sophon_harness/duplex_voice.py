@@ -21,7 +21,7 @@ from training_suite.sophon_vad import SophonVoiceBoundaries
 
 from .episode_recording import EpisodeRecorder
 from .pulse_audio import AudioRouteChanged, _inventory, echo_cancel, restore_capture, select_devices
-from .speak_thinking import LiveProgressCue, TOOL_NAME as THINKING_TOOL
+from .speak_thinking import LiveReasoningSpeech, TOOL_NAME as THINKING_TOOL
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
 
@@ -79,9 +79,8 @@ class _Turn:
     first_pcm: bool = False
     ended: bool = False
     failed: bool = False
-    reasoning: tuple[float, float] | None = None
     progress_cancelled: Event = field(default_factory=Event)
-    progress_cue: LiveProgressCue | None = None
+    reasoning_speech: LiveReasoningSpeech | None = None
 
     def close_segment(self):
         if self.speech and self.speech[-1].end is None:
@@ -149,9 +148,14 @@ class DuplexVoice:
         if turn is None or turn.number != messages[-1].get("voice_turn"):
             return
         turn.pcm = (turn.prefix + media)[-960_000:]
-        def progress(rate):
-            if turn.committed_at is not None and not cancelled.is_set():
-                turn.reasoning = (time.monotonic(), rate)
+        def progress(text, rate):
+            if turn.committed_at is None or cancelled.is_set() or turn.progress_cancelled.is_set():
+                return
+            if turn.reasoning_speech is None:
+                turn.reasoning_speech = LiveReasoningSpeech(
+                    self.runtime.speech, self.profile["language"], turn.progress_cancelled,
+                )
+            turn.reasoning_speech.feed(text, rate)
 
         options = {"progress": progress} if self.progress_enabled else {}
         with self.runtime.backplane.interruptible(cancelled, **options):
@@ -173,8 +177,9 @@ class DuplexVoice:
                     if isinstance(event, NativeAssistantTurn):
                         if event.text:
                             turn.progress_cancelled.set()
-                            if turn.progress_cue is not None:
-                                turn.progress_cue.thread.join(timeout=0.10)
+                            speech = turn.reasoning_speech
+                            if speech is not None and speech.thread.ident is not None:
+                                speech.thread.join(timeout=0.10)
                         if event.calls:
                             turn.launched_tools = True
                     yield event
@@ -212,17 +217,16 @@ class DuplexVoice:
                 player.kill()
             player.stdin.close()
             player.wait(timeout=3)
+            if self.turn is not None:
+                self.log(event="reasoning_audio_stopped", generation=self.turn.generation)
 
     def _play_progress(self, turn):
         if turn.progress_cancelled.is_set() or turn.ended:
             self._stop_progress()
             return
-        if turn.progress_cue is None:
-            if turn.reasoning is None or time.monotonic() - turn.reasoning[0] >= 0.45:
-                return
-            turn.progress_cue = LiveProgressCue(self.runtime.speech, self.profile["language"],
-                                                turn.reasoning[1], turn.progress_cancelled)
-        cue = turn.progress_cue
+        cue = turn.reasoning_speech
+        if cue is None or cue.thread.ident is None:
+            return
         if not self.progress_audio:
             self.progress_audio.extend(cue.next_frame())
         if not self.progress_audio:
@@ -328,6 +332,8 @@ class DuplexVoice:
             self.log(event="tool_result", name=event.call.name, status=event.status, generation=turn.generation)
             if event.call.name == THINKING_TOOL and event.status == "ok" and isinstance(event.data, dict):
                 self.progress_enabled = event.data.get("enabled") is True
+                if not self.progress_enabled:
+                    turn.progress_cancelled.set()
             if event.call.name == "terminal_session" and event.status == "ok" and isinstance(event.data, dict):
                 handle = event.data.get("terminal_password_prompt")
                 if isinstance(handle, str) and TERMINAL_HANDLE.fullmatch(handle):

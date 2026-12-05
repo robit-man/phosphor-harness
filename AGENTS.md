@@ -1,4 +1,5 @@
 # Phosphor harness instructions
 
 - Never use or try eSpeak or eSpeak NG. Keep both out of runtime dependencies, tests, demos, and fallback paths.
-- Use the existing Sophon Talker and authorized cloned voice for Phosphor speech, including live progress cues. Stream audio as it arrives and prioritize the final reply over a background cue.
+- Use the existing Sophon Talker and authorized cloned voice for Phosphor speech. Stream opted-in reasoning from the backplane's structured reasoning deltas. Stop its audio as soon as ordinary speech takes over.
+- Never use regex reward hacking. Do not turn failed or held-out utterances into phrase rules, forced tool calls, or scripted answers to improve evaluation scores. Score model-native tool use from the calls the model emits, and report harness routing separately.

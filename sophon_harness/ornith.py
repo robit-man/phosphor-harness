@@ -13,7 +13,6 @@ from io import BytesIO
 import json
 import logging
 import re
-import time
 from urllib.parse import urlsplit
 import wave
 from uuid import uuid4
@@ -27,7 +26,7 @@ from training_suite.sophon_speech import validate_speech_text
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .regex_tools import tighten_quoted_escapes
-from .speak_thinking import ProgressChatStream, TOOL_NAME as THINKING_TOOL, requested_setting
+from .speak_thinking import ProgressChatStream
 from .tools import FILE_TOOL_ROUNDS, VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
@@ -286,17 +285,6 @@ def _current_date_turn(receipts):
     return NativeAssistantTurn("", (NativeToolCall(uuid4().hex, "get_current_time", {}),))
 
 
-def _thinking_setting_turn(receipts, enabled):
-    for entry in reversed(receipts):
-        if entry["role"] == "tool" and entry.get("name") == THINKING_TOOL:
-            envelope = json.loads(entry["content"])
-            result = envelope.get("data") or {}
-            if envelope.get("status") == "ok" and result.get("enabled") is enabled and result.get("durable") is True:
-                return NativeAssistantTurn("The progress voice is " + ("on." if enabled else "off."), ())
-            return NativeAssistantTurn("I couldn't confirm the progress voice setting.", ())
-    return NativeAssistantTurn("", (NativeToolCall(uuid4().hex, THINKING_TOOL, {"enabled": enabled}),))
-
-
 @dataclass(frozen=True)
 class _ReplacementPrecondition:
     old: str
@@ -487,7 +475,7 @@ class OrnithBackplane:
 
         return asyncio.run(decode())
 
-    def _chat(self, messages, *, max_tokens, narrate_progress=False, request_timeout=None, **options):
+    def _chat(self, messages, *, max_tokens, narrate_progress=False, **options):
         progress = self._progress.get() if narrate_progress else None
         if progress is not None:
             options["chat_template_kwargs"] = {**options.get("chat_template_kwargs", {}), "enable_thinking": True}
@@ -498,9 +486,8 @@ class OrnithBackplane:
                     "model": self.model, "messages": messages, "max_tokens": max_tokens,
                     "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, **options,
                 }
-                request_options = {} if request_timeout is None else {"timeout": request_timeout}
                 response = (self._stream_chat(payload, progress) if progress is not None else
-                            self._post("/v1/chat/completions", json=payload, **request_options))
+                            self._post("/v1/chat/completions", json=payload))
                 if not _context_rejected(response):
                     response.raise_for_status()
                     break
@@ -562,30 +549,6 @@ class OrnithBackplane:
             return {"valid": False}
         return parse_tagged_audio_evidence("".join(f"<{name}>{result[name]}</{name}>" for name in properties))
 
-    def _confirm_spoken_setting(self, audio, command):
-        started = time.monotonic()
-        agreed = False
-        try:
-            message = self._chat([
-                {"role": "system", "content": "Check the entire audio. Set exact to true only if the spoken words "
-                 "match the supplied command and there is no additional spoken sentence."},
-                {"role": "user", "content": [audio, {"type": "text", "text": command}]},
-            ], max_tokens=20, request_timeout=2.5, cache_prompt=False, response_format={
-                "type": "json_schema", "json_schema": {"name": "spoken_command", "strict": True, "schema": {
-                    "type": "object", "properties": {"exact": {"type": "boolean"}},
-                    "required": ["exact"], "additionalProperties": False,
-                }},
-            })
-            agreed = _arguments(message.get("content")).get("exact") is True
-        except RuntimeError as error:
-            if not isinstance(error.__cause__, httpx.TimeoutException):
-                raise
-        except ValueError:
-            pass
-        logging.getLogger(__name__).info("Voice setting verification took %.3fs (confirmed=%s)",
-                                         time.monotonic() - started, agreed)
-        return agreed
-
     def recognize_password(self, pcm):
         return self._recognize(pcm)["speech_transcript"]
 
@@ -607,12 +570,7 @@ class OrnithBackplane:
             turn.pcm = b""
             return
         evidence = self._recognize(turn.pcm)
-        transcript = evidence["speech_transcript"]
-        parts = re.split(r"(?<=[.!?])\s+", transcript, maxsplit=1)
-        if (len(parts) == 2 and requested_setting(parts[0]) is not None
-                and self._confirm_spoken_setting(_audio_part(turn.pcm), parts[0])):
-            transcript = parts[0]
-        turn.user_text = _spoken_extensions(transcript)
+        turn.user_text = _spoken_extensions(evidence["speech_transcript"])
         if observation := evidence["audio_observation"]:
             turn.user_text += f"\n\nBackground sounds: {observation}"
         turn.pcm = b""
@@ -776,9 +734,6 @@ class OrnithBackplane:
         if (spoken_request and _DIRECT_DATE.fullmatch(spoken_request.strip().replace("’", "'").rstrip(" .?!"))
                 and any(tool["function"]["name"] == "get_current_time" for tool in tools or ())):
             return _current_date_turn(current)
-        thinking_setting = requested_setting(spoken_request)
-        if thinking_setting is not None and any(tool["function"]["name"] == THINKING_TOOL for tool in tools or ()):
-            return _thinking_setting_turn(current, thinking_setting)
         named_tools = requested_tools(tools or [], request)
         recall_requested = bool(request and _RECALL_REQUEST.search(request) and not rounds
                                 and any(tool["function"]["name"] == "episodic_search" for tool in tools or ()))

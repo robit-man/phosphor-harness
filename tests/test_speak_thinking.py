@@ -1,5 +1,7 @@
+from contextlib import contextmanager
 import json
 from pathlib import Path
+from queue import Empty, Queue
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
@@ -9,22 +11,12 @@ import httpx
 import numpy as np
 
 from sophon_harness.speak_thinking import (
-    LiveProgressCue, ProgressChatStream, ProgressPCM, SPEAK_THINKING_TOOL, playback_speed, read_setting,
-    requested_setting, write_setting,
+    LiveReasoningSpeech, ProgressChatStream, ProgressPCM, SPEAK_THINKING_TOOL, playback_speed, read_setting,
+    write_setting,
 )
 
 
 class ThinkingVoiceTests(unittest.TestCase):
-    def test_toggle_phrases_include_the_request_and_leave_ordinary_questions_alone(self):
-        for utterance, state in (
-            ("Let me hear your thoughts.", True), ("Think out loud", True),
-            ("Can I hear you think?", True), ("Enable speak-thinking", True),
-            ("Turn the thinking voice off please.", False), ("Keep your thoughts quiet", False),
-            ("What are your thoughts on context sizing?", None),
-        ):
-            with self.subTest(utterance=utterance):
-                self.assertIs(requested_setting(utterance), state)
-
     def test_setting_survives_a_new_reader(self):
         with TemporaryDirectory() as root:
             file = Path(root) / "speak-thinking.json"
@@ -36,20 +28,21 @@ class ThinkingVoiceTests(unittest.TestCase):
 
     def test_progress_rate_counts_only_reasoning_and_preserves_public_output(self):
         values = []
-        stream = ProgressChatStream(values.append)
+        stream = ProgressChatStream(lambda text, rate: values.append((text, rate)))
         with patch("sophon_harness.speak_thinking.time.monotonic", side_effect=[0.0, 0.1, 0.3, 0.45]):
             for tokens in range(1, 5):
                 stream.feed({"timings": {"predicted_n": tokens}, "choices": [{"delta": {"reasoning_content": "private"}}]})
         stream.feed({"timings": {"predicted_n": 5}, "choices": [{"delta": {"content": "Public answer."},
                                                                   "finish_reason": "stop"}]})
-        self.assertEqual(len(values), 1)
-        self.assertAlmostEqual(values[0], 3 / 0.45)
+        self.assertEqual([text for text, _ in values], ["private"] * 4)
+        self.assertEqual([rate for _, rate in values[:3]], [None, None, None])
+        self.assertAlmostEqual(values[-1][1], 3 / 0.45)
         response = stream.response()
         self.assertEqual(response["choices"][0]["message"]["content"], "Public answer.")
         self.assertNotIn("private", str(response))
 
     def test_stream_reassembles_native_tool_call_fragments(self):
-        stream = ProgressChatStream(lambda _rate: None)
+        stream = ProgressChatStream(lambda *_: self.fail("a native tool event must never enter reasoning audio"))
         stream.feed({"choices": [{"delta": {"tool_calls": [
             {"index": 0, "id": "call-a", "function": {"name": "get_current_time", "arguments": "{"}},
         ]}}]})
@@ -70,36 +63,58 @@ class ThinkingVoiceTests(unittest.TestCase):
         self.assertLess(max(abs(fast)), 6000)
         self.assertGreater(playback_speed(24), playback_speed(8))
 
-    def test_live_cue_provides_first_frame_before_talker_finishes(self):
-        reached = Event()
-        release = Event()
-        closed = Event()
+    def test_live_reasoning_uses_talker_voice_and_cancels_the_session(self):
+        received = Event()
 
         class Talker:
-            def frames(self, text, language, *, cancelled):
-                self.request = (text, language, cancelled)
+            voice = "cloned"
+
+            def __init__(self):
+                self.messages = []
+                self.frames = Queue()
+
+            @contextmanager
+            def connect(self):
+                yield self
+
+            def send(self, data):
+                event = json.loads(data)
+                self.messages.append(event)
+                if event["type"] == "start":
+                    self.frames.put(json.dumps({"type": "voice.ready", "voice": "cloned", "language": "en"}))
+                elif event["type"] == "text":
+                    self.frames.put(b"\x00\x02" * 512)
+
+            def recv(self, timeout):
                 try:
-                    yield b"\x00\x02" * 512
-                    reached.set()
-                    release.wait(timeout=2)
-                finally:
-                    closed.set()
+                    frame = self.frames.get(timeout=timeout)
+                except Empty as err:
+                    received.set()
+                    raise TimeoutError from err
+                return frame
 
         talker = Talker()
         cancelled = Event()
-        cue = LiveProgressCue(talker, "en", 18, cancelled)
+        reasoning = LiveReasoningSpeech(talker, "en", cancelled)
         try:
-            self.assertTrue(reached.wait(timeout=2))
-            self.assertTrue(cue.next_frame())
-            self.assertFalse(closed.is_set())
-            self.assertEqual(talker.request, ("One moment.", "en", cancelled))
+            reasoning.feed("I should check the ", None)
+            reasoning.feed("first result.", 18)
+            reasoning.feed("<tool_call>", 18)
+            reasoning.feed("Values inside the structured call.", 18)
+            self.assertTrue(received.wait(timeout=2))
+            self.assertTrue(reasoning.next_frame())
+            self.assertTrue(reasoning.thread.is_alive())
         finally:
             cancelled.set()
-            release.set()
-            cue.thread.join(timeout=2)
-        self.assertTrue(closed.is_set())
+            reasoning.thread.join(timeout=2)
+        self.assertFalse(reasoning.thread.is_alive())
+        self.assertEqual(talker.messages, [
+            {"type": "start", "lang": "en", "voice": "cloned"},
+            {"type": "text", "t": "I should check the first result."},
+            {"type": "cancel"},
+        ])
 
-    def test_oral_toggle_routes_through_the_committed_native_tool(self):
+    def test_setting_dispatch_requires_a_call_from_the_model(self):
         try:
             from sophon_harness.ornith import OrnithBackplane
             from training_suite.sophon_runtime import NativeToolResult, NativeTurnRuntime
@@ -108,19 +123,35 @@ class ThinkingVoiceTests(unittest.TestCase):
                 raise
             self.skipTest("requires pinned Fine-Tuning Suite source")
 
-        def handler(_request):
-            self.fail("the direct setting command should use the native tool")
+        def completion(*, content=None, calls=None):
+            return httpx.Response(200, json={"choices": [{"finish_reason": "tool_calls" if calls else "stop",
+                "message": {"role": "assistant", "content": content, "tool_calls": calls}}]})
+
+        responses = iter([
+            completion(content="No setting changed."),
+            completion(calls=[{"id": "generated-call", "type": "function",
+                       "function": {"name": "speak-thinking", "arguments": '{"enabled":true}'}}]),
+            completion(content="Spoken reasoning is on."),
+        ])
+
+        def handler(request):
+            body = json.loads(request.content)
+            self.assertEqual(body["tool_choice"], "auto")
+            self.assertIn(SPEAK_THINKING_TOOL, body["tools"])
+            return next(responses)
 
         calls = []
 
         def dispatch(call, _cancelled):
-            calls.append((call.name, call.arguments["enabled"]))
+            calls.append((call.id, call.name, call.arguments["enabled"]))
             return NativeToolResult(call, "ok", {"enabled": call.arguments["enabled"], "durable": True})
 
         with OrnithBackplane("http://127.0.0.1:18215", "ornith", transport=httpx.MockTransport(handler)) as model:
-            for text in ("Let me hear your thoughts.", "Think out loud.", "Turn the thinking voice off."):
-                events = list(NativeTurnRuntime(model).run_committed_turn(
+            runtime = NativeTurnRuntime(model)
+            for text, reply in (("Let me hear your thoughts.", "No setting changed."),
+                                ("Read the reasoning aloud as it arrives.", "Spoken reasoning is on.")):
+                events = list(runtime.run_committed_turn(
                     [{"role": "user", "content": text}], tools=[SPEAK_THINKING_TOOL], dispatch=dispatch, speak=False,
                 ))
-                self.assertIn("progress voice", events[-1].text)
-        self.assertEqual(calls, [("speak-thinking", True), ("speak-thinking", True), ("speak-thinking", False)])
+                self.assertEqual(events[-1].text, reply)
+        self.assertEqual(calls, [("generated-call", "speak-thinking", True)])
