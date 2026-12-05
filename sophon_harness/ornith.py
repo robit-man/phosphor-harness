@@ -215,6 +215,15 @@ def _require_regex_example(definition):
     }}}
 
 
+def _read_only_workspace(definition):
+    function = definition["function"]
+    parameters = function["parameters"]
+    return {**definition, "function": {**function, "parameters": {
+        **parameters, "properties": {**parameters["properties"],
+                                     "action": {"type": "string", "enum": ["read", "list"]}},
+    }}}
+
+
 def _replacement_precondition(request, rounds, current):
     if not request or not (literal := _LITERAL_REPLACEMENT.search(request)):
         return None
@@ -543,6 +552,7 @@ class OrnithBackplane:
         recovery_tools = set()
         regex_check_failed = False
         workspace_reads = set()
+        workspace_inspections = 0
         regex_example_read = False
         compile_attempts = 0
         compiled_regex = None
@@ -571,7 +581,11 @@ class OrnithBackplane:
                             and isinstance(data.get("path"), str)):
                         path = data["path"]
                         workspace_reads.add(path)
-                        regex_example_read |= bool(re.search(r"examples?|samples?|positive|input", PurePath(path).name, re.I))
+                        filename = PurePath(path).name
+                        regex_example_read |= bool(re.search(r"examples?|samples?|positive|input", filename, re.I)
+                                                   and not re.search(r"negative|invalid|reject|bad", filename, re.I))
+                    if entry["name"] == "workspace_file" and data.get("action") in {"read", "list"}:
+                        workspace_inspections += 1
                     if entry["name"] == "regex_build" and isinstance(data.get("pattern"), str):
                         compiled_regex = (index, data["pattern"], data.get("example_matched") is True)
                     if entry["name"] == "workspace_file" and data.get("task_progress") is True:
@@ -623,6 +637,8 @@ class OrnithBackplane:
         can_compile = (regex_request and regex_check_failed and workspace_reads and not compiled_regex and compile_attempts < 2
                        and any(tool["function"]["name"] == "regex_build" for tool in allowed))
         compile_next = bool(can_compile and (not has_examples or regex_example_read))
+        read_example_next = bool(can_compile and has_examples and not regex_example_read and workspace_inspections < 3
+                                 and any(tool["function"]["name"] == "workspace_file" for tool in allowed))
         save_pattern_next = bool(compiled_regex and compiled_regex[2] and compiled_regex[0] > last_file_change
                                  and any(tool["function"]["name"] == "workspace_file" for tool in allowed))
         if compile_next:
@@ -637,9 +653,11 @@ class OrnithBackplane:
             else:
                 rendered = _system_instruction(rendered, "Use regex_build with the observed field order and the "
                                                "capture names in the specification.")
-        elif can_compile:
-            rendered = _system_instruction(rendered, "Read a representative record that must match, using "
-                                           "workspace_file. The old regex is a rule, not an example record.")
+        elif read_example_next:
+            allowed = [_read_only_workspace(tool) for tool in allowed if tool["function"]["name"] == "workspace_file"]
+            rendered = _system_instruction(rendered, "Before any edit, read a representative valid record that "
+                                           "the pattern must match. If you need its filename, list the workspace "
+                                           "first. An old regex or validator source does not show the record format.")
         elif save_pattern_next:
             allowed = [_constrain_tool(tool, {"action": "write", "content": compiled_regex[1] + "\n"})
                        for tool in allowed if tool["function"]["name"] == "workspace_file"]
@@ -665,7 +683,7 @@ class OrnithBackplane:
                                                f"expected_occurrences {replacement.expected_count}.")
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
-            require_tool=(compile_next or save_pattern_next or replace_next or named_read
+            require_tool=(compile_next or read_example_next or save_pattern_next or replace_next or named_read
                           or (media is not None and media.visual_requires_tool and not rounds)),
             replacement=replacement,
         )
