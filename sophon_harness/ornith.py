@@ -61,6 +61,8 @@ _REGEX_REQUEST = re.compile(r"\b(?:regex|regular expression)\b", re.I)
 _RERUN_VERIFICATION = re.compile(r"\b(?:re[- ]?run|repeat)\b[^.!?\n]{0,160}"
                                  r"\b(?:validat\w*|verif\w*|check\w*|test\w*)\b", re.I)
 _SHELL_STDIN_REQUEST = re.compile(r"\bstdin\s+(?:argument|field|parameter)\b", re.I)
+_SOURCE_FOR_SCRIPT = re.compile(r"\b(?:create|write)\s+[\w./-]+\.py\s+(?:to|that)\s+reads?\s+"
+                                r"([\w./-]+\.[A-Za-z0-9]{1,12})\b", re.I)
 _CAPTURE_REQUIREMENT = re.compile(
     r"\b(?:named\s+group|capture\b[^.?!\n]{0,90}?\bgroup)\s+[`'\"]?([A-Za-z_][A-Za-z0-9_]{0,39})", re.I,
 )
@@ -718,6 +720,8 @@ class OrnithBackplane:
                            and replacement is None
                            and any(tool["function"]["name"] == "shell" for tool in allowed))
         stdin_next = False
+        source = _SOURCE_FOR_SCRIPT.search(request) if request and not rounds else None
+        inspect_source_next = bool(source and any(tool["function"]["name"] == "workspace_file" for tool in allowed))
         if verify_next:
             _, arguments = max(pending, key=lambda item: item[0])
             tool = next(tool for tool in allowed if tool["function"]["name"] == "shell")
@@ -763,6 +767,11 @@ class OrnithBackplane:
             rendered = _system_instruction(rendered, "Save the compiled pattern and rerun the user's validator "
                                            "if either step remains. Preserve the validator and its inputs. Report a "
                                            "completed check once the saved pattern passes.")
+        elif inspect_source_next:
+            allowed = [_constrain_tool(tool, {"action": "read", "path": source[1]})
+                       for tool in allowed if tool["function"]["name"] == "workspace_file"]
+            rendered = _system_instruction(rendered, "Read the source file first. Use its observed format when "
+                                           "writing the requested program.")
         elif request and _SHELL_STDIN_REQUEST.search(request) and "shell" not in result_names and not recovery_tools:
             for tool in allowed:
                 function = tool["function"]
@@ -804,7 +813,7 @@ class OrnithBackplane:
                                                f"this exact content, including line breaks: {dictated_content!r}.")
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
-            require_tool=(verify_next or stdin_next or compile_next or read_example_next or save_pattern_next
+            require_tool=(verify_next or stdin_next or inspect_source_next or compile_next or read_example_next or save_pattern_next
                           or replace_next or named_read
                           or (media is not None and media.visual_requires_tool and not rounds)),
             replacement=replacement,

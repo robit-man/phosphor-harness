@@ -471,6 +471,25 @@ class OrnithTests(unittest.TestCase):
             ], tools=[tool], max_new_tokens=100, cancelled=Event())
         self.assertEqual(turn.calls[0].arguments, arguments)
 
+    def test_script_inspects_the_named_source_before_writing(self):
+        def handler(request):
+            payload = json.loads(request.content)
+            properties = payload["tools"][0]["function"]["parameters"]["properties"]
+            self.assertEqual(properties["action"], {"const": "read"})
+            self.assertEqual(properties["path"], {"const": "telemetry.json"})
+            return completion(finish="tool_calls", calls=[{
+                "id": "read", "type": "function", "function": {
+                    "name": "workspace_file", "arguments": '{"action":"read","path":"telemetry.json"}',
+                },
+            }])
+
+        tool = {"type": "function", "function": {"name": "workspace_file", "parameters": {"type": "object"}}}
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model.complete_turn([{"role": "user", "content": "Use workspace_file to create summarize.py "
+                                        "to read telemetry.json and generate a summary."}],
+                                       tools=[tool], max_new_tokens=100, cancelled=Event())
+        self.assertEqual(turn.calls[0].arguments, {"action": "read", "path": "telemetry.json"})
+
     def test_context_recovery_retains_current_turn_receipts(self):
         requests = []
 
