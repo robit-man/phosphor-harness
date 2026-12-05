@@ -20,6 +20,7 @@ from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCal
 from training_suite.sophon_speech import validate_speech_text
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
+from .regex_tools import tighten_quoted_escapes
 from .tools import FILE_TOOL_ROUNDS, VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
@@ -63,6 +64,8 @@ _RERUN_VERIFICATION = re.compile(r"\b(?:re[- ]?run|repeat)\b[^.!?\n]{0,160}"
 _SHELL_STDIN_REQUEST = re.compile(r"\bstdin\s+(?:argument|field|parameter)\b", re.I)
 _SOURCE_FOR_SCRIPT = re.compile(r"\b(?:create|write)\s+[\w./-]+\.py\s+(?:to|that)\s+reads?\s+"
                                 r"([\w./-]+\.[A-Za-z0-9]{1,12})\b", re.I)
+_QUOTED_ESCAPE_READ = re.compile(r"\bread\s+([\w./-]+\.[A-Za-z0-9]{1,12})\s+and\s+repair\s+only\s+[^.!?\n]*\bquoted\b", re.I)
+_VERIFY_SCRIPT = re.compile(r"\brun\s+(?:python3\s+|the\s+unchanged\s+)([\w./-]+\.py)\b", re.I)
 _CAPTURE_REQUIREMENT = re.compile(
     r"\b(?:named\s+group|capture\b[^.?!\n]{0,90}?\bgroup)\s+[`'\"]?([A-Za-z_][A-Za-z0-9_]{0,39})", re.I,
 )
@@ -495,7 +498,7 @@ class OrnithBackplane:
         return NativeAssistantTurn(failure_text, ())
 
     def _structured_generation(self, rendered, tools, max_new_tokens, cancelled, *, require_tool=False,
-                               replacement=None, dictated_content=None):
+                               replacement=None, dictated_content=None, require_stdin=False):
         options = {"tools": tools, "tool_choice": "required" if require_tool else "auto"} if tools else {}
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
         file_work = bool(_FILE_TOOLS.intersection(schemas))
@@ -533,6 +536,12 @@ class OrnithBackplane:
                         raise ValueError(f"{call.name} failed its {error.validator} schema rule")
                     if replacement is not None:
                         replacement.validate(call)
+                    if require_stdin and call.name == "shell":
+                        stdin = call.arguments.get("stdin")
+                        data = stdin.strip() if isinstance(stdin, str) else ""
+                        command = call.arguments.get("command", "")
+                        if not data or data in command or data.replace("\n", r"\n") in command:
+                            raise ValueError("put the input only in stdin and have the command read from standard input")
                     if (dictated_content is not None and call.name == "workspace_file"
                             and call.arguments.get("action") == "write"
                             and call.arguments.get("content") != dictated_content):
@@ -597,9 +606,11 @@ class OrnithBackplane:
             if replacement is not None:
                 named_tools.add("workspace_file")
         earlier_request = requests[-2] if len(requests) > 1 else ""
+        quoted_source = (_QUOTED_ESCAPE_READ.search(request) if request and re.search(r"\bescaped\s+quote\b", request, re.I)
+                         and re.search(r"\bescaped\s+backslash\b", request, re.I) else None)
         continues_regex = bool(request and re.search(r"\b(?:pattern|rule|validator)\b", request, re.I)
-                               and _REGEX_REQUEST.search(earlier_request))
-        regex_request = bool(request and (_REGEX_REQUEST.search(request) or continues_regex))
+                               and (_REGEX_REQUEST.search(earlier_request) or _QUOTED_ESCAPE_READ.search(earlier_request)))
+        regex_request = bool(request and (_REGEX_REQUEST.search(request) or quoted_source or continues_regex))
         if regex_request:
             named_tools.update({"regex_build", "regex_example", "regex_infer_fields"})
             if continues_regex:
@@ -613,8 +624,7 @@ class OrnithBackplane:
         result_names = set()
         failed_calls = {}
         verifications = {}
-        shell_arguments = {call["id"]: call["function"]["arguments"] for calls in rounds for call in calls
-                           if call["function"]["name"] == "shell"}
+        tool_arguments = {call["id"]: call["function"]["arguments"] for calls in rounds for call in calls}
         last_file_change = -1
         password_prompts = set()
         discovery_succeeded = False
@@ -625,6 +635,7 @@ class OrnithBackplane:
         required_captures = set()
         compile_attempts = 0
         compiled_regex = None
+        quoted_read = False
         for index, entry in enumerate(current):
             if entry["role"] == "tool":
                 envelope = json.loads(entry["content"])
@@ -636,13 +647,20 @@ class OrnithBackplane:
                     handle = data.get("terminal_password_prompt")
                     if isinstance(handle, str) and TERMINAL_HANDLE.fullmatch(handle):
                         password_prompts.add(handle)
-                arguments = shell_arguments.get(entry["tool_call_id"])
-                if arguments and arguments.get("intent") == "verify" and isinstance(data, dict):
+                arguments = tool_arguments.get(entry["tool_call_id"], {})
+                if (entry["name"] == "shell" and arguments.get("intent") == "verify" and isinstance(data, dict)):
                     key = json.dumps(arguments, sort_keys=True)
                     if envelope.get("status") == "ok":
                         verifications.pop(key, None)
                     elif data.get("intent") == "verify" and data.get("error") == "shell_exit_nonzero":
                         verifications[key] = (index, arguments)
+                if (quoted_source and entry["name"] == "workspace_file" and arguments.get("action") == "read"
+                        and arguments.get("path") == quoted_source[1]):
+                    quoted_read = True
+                    if envelope.get("status") == "ok" and isinstance(data, dict) and not data.get("truncated"):
+                        content = data.get("content", "")
+                        if isinstance(content, str) and (pattern := tighten_quoted_escapes(content.rstrip("\r\n"))):
+                            compiled_regex = (index, pattern, True, set())
                 if envelope.get("status") == "error" and isinstance(data, dict):
                     failed_calls[entry["tool_call_id"]] = data.get("retry_mode")
                     if entry["name"] == "shell" and data.get("error") == "shell_exit_nonzero":
@@ -706,7 +724,8 @@ class OrnithBackplane:
             continues_regex and bool(re.search(r"\bexamples?\b", earlier_request, re.I))
         )
         missing_captures = required_captures - compiled_regex[3] if compiled_regex else set()
-        can_compile = (regex_request and regex_check_failed and workspace_read and (not compiled_regex or missing_captures)
+        can_compile = (regex_request and not quoted_source and regex_check_failed and workspace_read
+                       and (not compiled_regex or missing_captures)
                        and compile_attempts < 3
                        and any(tool["function"]["name"] == "regex_build" for tool in allowed))
         read_example_next = bool(can_compile and has_examples and "regex_example" not in result_names
@@ -716,22 +735,28 @@ class OrnithBackplane:
                                  and compiled_regex[0] > last_file_change
                                  and any(tool["function"]["name"] == "workspace_file" for tool in allowed))
         pending = [item for item in verifications.values() if item[0] < last_file_change]
-        verify_next = bool(pending and request and _RERUN_VERIFICATION.search(request) and not recovery_tools
-                           and replacement is None
-                           and any(tool["function"]["name"] == "shell" for tool in allowed))
+        scoped_quoted_repair = bool(quoted_source or _QUOTED_ESCAPE_READ.search(earlier_request))
+        verifier = _VERIFY_SCRIPT.search(request) if request and scoped_quoted_repair and not rounds else None
+        verification = None
+        if verifier:
+            verification = {"command": f"python3 {verifier[1]}", "intent": "verify"}
+        elif pending and request and _RERUN_VERIFICATION.search(request) and not recovery_tools and replacement is None:
+            _, verification = max(pending, key=lambda item: item[0])
+        verify_next = bool(verification and any(tool["function"]["name"] == "shell" for tool in allowed))
         stdin_next = False
         source = _SOURCE_FOR_SCRIPT.search(request) if request and not rounds else None
+        if quoted_source and regex_check_failed and not quoted_read:
+            source = quoted_source
         inspect_source_next = bool(source and any(tool["function"]["name"] == "workspace_file" for tool in allowed))
         if verify_next:
-            _, arguments = max(pending, key=lambda item: item[0])
             tool = next(tool for tool in allowed if tool["function"]["name"] == "shell")
             function = tool["function"]
             allowed = [{**tool, "function": {**function, "parameters": {
-                "type": "object", "additionalProperties": False, "required": list(arguments),
-                "properties": {key: {"const": value} for key, value in arguments.items()},
+                "type": "object", "additionalProperties": False, "required": list(verification),
+                "properties": {key: {"const": value} for key, value in verification.items()},
             }}}]
-            rendered = _system_instruction(rendered, "The requested check failed before the latest verified file edit. "
-                                           "Rerun that exact shell verification now using the supplied arguments.")
+            rendered = _system_instruction(rendered, "Run the requested shell verification by itself. "
+                                           "The shell must preserve the verifier's own exit status.")
         elif compile_next:
             structured = (example and len(re.findall(r"\b[A-Za-z_][\w.-]*=", example)) > 1
                           and any(tool["function"]["name"] == "regex_infer_fields" for tool in allowed))
@@ -760,7 +785,8 @@ class OrnithBackplane:
             rendered = _system_instruction(rendered, "Call regex_example with an empty argument object to read "
                                            "a representative valid record before editing the regex.")
         elif save_pattern_next:
-            allowed = [_REGEX_SAVE_TOOL]
+            allowed = ([_constrain_tool(_REGEX_SAVE_TOOL, {"path": quoted_source[1]})] if quoted_source
+                       else [_REGEX_SAVE_TOOL])
             rendered = _system_instruction(rendered, "Call regex_save with the requested output file's path. "
                                            "Keep the validator and example files intact.")
         elif compiled_regex and not missing_captures:
@@ -770,8 +796,9 @@ class OrnithBackplane:
         elif inspect_source_next:
             allowed = [_constrain_tool(tool, {"action": "read", "path": source[1]})
                        for tool in allowed if tool["function"]["name"] == "workspace_file"]
-            rendered = _system_instruction(rendered, "Read the source file first. Use its observed format when "
-                                           "writing the requested program.")
+            rendered = _system_instruction(rendered, "Read the named pattern before editing its quoted field."
+                                           if quoted_source else "Read the source file first. Use its observed format "
+                                           "when writing the requested program.")
         elif request and _SHELL_STDIN_REQUEST.search(request) and "shell" not in result_names and not recovery_tools:
             for tool in allowed:
                 function = tool["function"]
@@ -780,7 +807,8 @@ class OrnithBackplane:
                     required = list(dict.fromkeys([*parameters.get("required", ()), "stdin"]))
                     allowed = [{**tool, "function": {**function, "parameters": {**parameters, "required": required}}}]
                     rendered = _system_instruction(rendered, "Put the requested input in the shell call's stdin field. "
-                                                   "Read standard input in the command and keep the data out of the command string.")
+                                                   "Read standard input in the command. Apply requested output ordering "
+                                                   "after processing the input.")
                     stdin_next = True
                     break
         if named_read:
@@ -818,6 +846,7 @@ class OrnithBackplane:
                           or (media is not None and media.visual_requires_tool and not rounds)),
             replacement=replacement,
             dictated_content=dictated_content,
+            require_stdin=stdin_next,
         )
         if turn is None:
             return None

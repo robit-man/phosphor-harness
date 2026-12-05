@@ -1,10 +1,19 @@
 import re
 import unittest
 
-from sophon_harness.regex_tools import build_regex, infer_field_regex, read_regex_example
+from sophon_harness.regex_tools import build_regex, infer_field_regex, read_regex_example, tighten_quoted_escapes
 
 
 class RegexToolsTests(unittest.TestCase):
+    def test_quoted_escape_repair_preserves_the_surrounding_pattern(self):
+        loose = r'code=(?P<code>[A-Z]{2}) msg="(?:[^"\\]|\\.)*" count=[0-9]+'
+        fixed = tighten_quoted_escapes(loose)
+        rule = re.compile(fixed)
+        self.assertEqual(rule.fullmatch(r'code=XY msg="a \"quote\" and \\ slash" count=87').group("code"), "XY")
+        self.assertIsNone(rule.fullmatch(r'code=XY msg="a \q" count=87'))
+        self.assertIsNone(rule.fullmatch(r'code=XY msg="a" count=87x'))
+        self.assertIsNone(tighten_quoted_escapes(loose + " " + loose))
+
     def test_typed_parts_match_and_capture_complete_line(self):
         result = build_regex({"parts": [
             {"kind": "literal", "value": "Batch+["},

@@ -254,6 +254,28 @@ def _component(part):
     raise ValueError("unsupported regex component")
 
 
+def tighten_quoted_escapes(pattern):
+    """Restrict a unique quoted field's wildcard escape to its delimiter and backslash."""
+    replacements = []
+    for delimiter in ('"', "'"):
+        quote = re.escape(delimiter)
+        allowed = rf"\\[{quote}\\]"
+        quoted = _component({"kind": "quoted_text", "value": delimiter})
+        for strict in (quoted, quoted.replace(r"\r\n", "")):
+            loose = strict.replace(allowed, r"\\.")
+            if pattern.count(loose) == 1:
+                replacements.append((loose, strict))
+    if len(replacements) != 1:
+        return None
+    loose, strict = replacements[0]
+    replacement = pattern.replace(loose, strict)
+    try:
+        re.compile(replacement)
+    except re.error:
+        return None
+    return replacement
+
+
 def build_regex(arguments):
     parts = arguments.get("parts")
     if not isinstance(parts, list) or not 1 <= len(parts) <= 24:
