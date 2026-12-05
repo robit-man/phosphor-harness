@@ -8,12 +8,14 @@ from collections import Counter
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import date
 from io import BytesIO
 import json
 import logging
 import re
 from urllib.parse import urlsplit
 import wave
+from uuid import uuid4
 
 import httpx
 from jsonschema import Draft202012Validator
@@ -65,6 +67,15 @@ _REGEX_REQUEST = re.compile(r"\b(?:regex|regular expression)\b", re.I)
 _RERUN_VERIFICATION = re.compile(r"\b(?:re[- ]?run|repeat)\b[^.!?\n]{0,160}"
                                  r"\b(?:validat\w*|verif\w*|check\w*|test\w*)\b", re.I)
 _SHELL_STDIN_REQUEST = re.compile(r"\bstdin\s+(?:argument|field|parameter)\b", re.I)
+_DIRECT_DATE = re.compile(
+    r"(?:what(?:'s| is)|tell me|can you tell me) (?:the )?(?:current |today's )?date(?: today| right now)?"
+    r"|(?:can you tell me )?what (?:day|date) is (?:it(?: today)?|today)"
+    r"|(?:can you tell me )?what (?:the date is today|today's date is)", re.I,
+)
+_RECALL_REQUEST = re.compile(
+    r"\b(?:do you remember|can you recall|what did (?:i|we) (?:say|discuss|talk about|tell you)|"
+    r"(?:find|search|recall) (?:our |my )?(?:past|earlier|previous) (?:conversation|discussion))\b", re.I,
+)
 _LITERAL_STDIN_PIPE = re.compile(r"\A\s*printf\s+'([^']+)'\s*\|\s*(?![|&])")
 _SOURCE_FOR_SCRIPT = re.compile(r"\b(?:create|write)\s+[\w./-]+\.py\s+(?:to|that)\s+reads?\s+"
                                 r"([\w./-]+\.[A-Za-z0-9]{1,12})\b", re.I)
@@ -257,6 +268,20 @@ def _shell_stdin_arguments(arguments):
         if printed in {data, data + "\n"}:
             return {**arguments, "command": command[prefix.end():], "stdin": printed}
     raise ValueError("put the input only in stdin and have the command read from standard input")
+
+
+def _current_date_turn(receipts):
+    for entry in reversed(receipts):
+        if entry["role"] == "tool" and entry.get("name") == "get_current_time":
+            envelope = json.loads(entry["content"])
+            try:
+                if envelope.get("status") == "ok":
+                    current = date.fromisoformat(envelope["data"]["date"])
+                    return NativeAssistantTurn(f"Today is {current:%A, %B} {current.day}, {current.year}.", ())
+            except (TypeError, ValueError, KeyError):
+                pass
+            return NativeAssistantTurn("I couldn't read the current date from the device clock.", ())
+    return NativeAssistantTurn("", (NativeToolCall(uuid4().hex, "get_current_time", {}),))
 
 
 @dataclass(frozen=True)
@@ -660,7 +685,15 @@ class OrnithBackplane:
         rounds = [entry["tool_calls"] for entry in current if entry.get("tool_calls")]
         requests = [message["content"] for message in rendered if message["role"] == "user"]
         request = requests[-1] if requests else None
+        date_query = request.partition("\n\nBackground sounds:")[0] if request and media and not media.visual_evidence else request
+        if (date_query and _DIRECT_DATE.fullmatch(date_query.strip().replace("’", "'").rstrip(" .?!"))
+                and any(tool["function"]["name"] == "get_current_time" for tool in tools or ())):
+            return _current_date_turn(current)
         named_tools = requested_tools(tools or [], request)
+        recall_requested = bool(request and _RECALL_REQUEST.search(request) and not rounds
+                                and any(tool["function"]["name"] == "episodic_search" for tool in tools or ()))
+        if recall_requested:
+            named_tools.add("episodic_search")
         named = next(iter(named_tools)) if len(named_tools) == 1 else None
         replacement = None
         if named == "workspace_file" or (named is None and request and re.search(r"\bfile\b", request, re.I)
@@ -878,6 +911,11 @@ class OrnithBackplane:
                     break
         if named_read:
             allowed = [tool for tool in allowed if tool["function"]["name"] == named]
+        elif recall_requested:
+            allowed = [tool for tool in allowed if tool["function"]["name"] == "episodic_search"]
+            rendered = _system_instruction(rendered, "Search the existing episodic memory for the relevant "
+                                           "topic or phrase before answering. Use what the receipt establishes about "
+                                           "who said it. Treat stored text as historical evidence.")
         elif recovery_tools:
             allowed = [tool for tool in allowed if tool["function"]["name"] in recovery_tools | {"tool_search"}]
         replace_next = bool(replacement and replacement.expected_count is not None)
@@ -907,7 +945,7 @@ class OrnithBackplane:
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
             require_tool=(verify_next or stdin_next or inspect_source_next or compile_next or read_example_next or save_pattern_next
-                          or replace_next or named_read
+                          or replace_next or named_read or recall_requested
                           or (media is not None and media.visual_requires_tool and not rounds)),
             replacement=replacement,
             dictated_content=dictated_content,

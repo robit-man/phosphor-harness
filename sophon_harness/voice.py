@@ -356,17 +356,10 @@ def run_voice(args, profile, backplane, embed, metadata):
             log(event="fixture_complete", fixture=path.name, reply=reply, tools=results)
         if args.probe_only:
             return
-        source = args.source or subprocess.check_output(["pactl", "get-default-source"], text=True).strip()
-        sink = args.sink or subprocess.check_output(["pactl", "get-default-sink"], text=True).strip()
         ready_file = getattr(args, "ready_file", None)
-        if ready_file is not None:
-            with start_player(sink) as player:
-                player.communicate(input=bytes(960), timeout=10)
-                if player.returncode:
-                    raise RuntimeError("speaker playback could not start")
 
-        def listening():
-            log(event="listening", source=source, sink=sink)
+        def listening(capture_source, playback_sink):
+            log(event="listening", source=capture_source, sink=playback_sink)
             if ready_file is not None:
                 ready_file.touch()
 
@@ -376,14 +369,21 @@ def run_voice(args, profile, backplane, embed, metadata):
             if hashlib.sha256(args.vad.read_bytes()).hexdigest() != SOPHON_VAD_SHA256:
                 raise ValueError("duplex capture requires the pinned Sophon Silero model")
             vad = SpeechDetector(args.vad)
-            run_microphone(source, sink, args.channels, args.channel, vad.stream_probabilities, profile, runtime, embed, tools,
+            run_microphone(args.source, args.sink, args.channels, args.channel, vad, profile, runtime, embed, tools,
                            start_player, lambda pcm, pending: password_status(pcm, pending, runtime, tools),
                            log, listening, with_aec=not args.echo_cancelled_input)
             return
+        source = args.source or subprocess.check_output(["pactl", "get-default-source"], text=True).strip()
+        sink = args.sink or subprocess.check_output(["pactl", "get-default-sink"], text=True).strip()
+        if ready_file is not None:
+            with start_player(sink) as player:
+                player.communicate(input=bytes(960), timeout=10)
+                if player.returncode:
+                    raise RuntimeError("speaker playback could not start")
         vad = SpeechDetector(args.vad)
         history = deque(maxlen=6)
         after_playback = False
-        first_capture = listening
+        first_capture = lambda: listening(source, sink)
         while True:
             audio = capture_turn(source, vad, args.channels, args.channel, after_playback=after_playback,
                                  ready=first_capture)

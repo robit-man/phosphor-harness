@@ -45,10 +45,13 @@ class _Backplane:
 class _Speech:
     def __init__(self):
         self.cancelled = Event()
+        self.more = None
 
     def frames(self, text, language, *, cancelled):
         try:
             yield b"\x11\x11" * 960
+            if self.more is not None and self.more.wait(1):
+                yield b"\x11\x11" * 12_000
             cancelled.wait(2)
         finally:
             if cancelled.is_set():
@@ -73,13 +76,14 @@ class _Tools:
 
 @unittest.skipIf(DuplexVoice is None, "requires the pinned Fine-Tuning Suite source")
 class DuplexVoiceTests(unittest.TestCase):
-    def make_loop(self, boundaries, *, with_tool):
+    def make_loop(self, boundaries, *, with_tool, prebuffer_ms=0):
         backplane, speech, tools = _Backplane(with_tool), _Speech(), _Tools()
         runtime = NativeTurnRuntime(backplane, speech)
         events = []
         detector = SimpleNamespace(feed=lambda seq, _pcm: boundaries.get(seq, ()))
         loop = DuplexVoice(
-            {"max_new_tokens": 64, "language": "en", "system_prompt": "Reply briefly."},
+            {"max_new_tokens": 64, "language": "en", "system_prompt": "Reply briefly.",
+             "playback_prebuffer_ms": prebuffer_ms},
             runtime, lambda pcm, _cancelled: SimpleNamespace(pcm=pcm, user_text="Audible input."),
             tools, detector, lambda: subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL),
             password_reply=lambda *_: self.fail("unexpected password turn"), log=lambda **fields: events.append(fields),
@@ -141,3 +145,15 @@ class DuplexVoiceTests(unittest.TestCase):
         self.assertTrue(backplane.staged.wait(1))
         self.assertEqual(backplane.inputs[-1], frame(1) + frame(2) + frame(3) + frame(4))
         self.assertTrue(next(event for event in events if event["event"] == "barge_in")["merged"])
+
+    def test_playback_accumulates_short_chunks_before_starting(self):
+        loop, _, speech, _, events = self.make_loop({
+            0: [SpeechBoundary("speech_started", 0), SpeechBoundary("draft", 0, 0), SpeechBoundary("commit", 0, 0)],
+        }, with_tool=False, prebuffer_ms=500)
+        speech.more = Event()
+        loop.feed(0, frame(1))
+        self.play_until(loop, lambda: bool(loop.pending_audio))
+        self.assertIsNone(loop.player)
+        speech.more.set()
+        self.play_until(loop, lambda: loop.player is not None)
+        self.assertIn("first_non_silent_pcm", [event["event"] for event in events])

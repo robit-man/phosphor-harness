@@ -109,6 +109,21 @@ def _text_receipt(value, token: str):
     return value
 
 
+def _compact_episodic_receipt(receipt):
+    if not isinstance(receipt.get("results"), list):
+        return receipt
+    fields = ("event_id", "episode", "modality", "actor", "authority", "occurred_at", "channels")
+    results = [{**{key: row[key] for key in fields if key in row}, "text": str(row.get("text", ""))[:1300]}
+               for row in receipt["results"] if isinstance(row, dict)]
+    facts = list(receipt.get("facts", ()))
+    compact = {**receipt, "results": results, "facts": facts}
+    while len(_json(compact)) > MAX_RECEIPT and facts:
+        facts.pop()
+    while len(_json(compact)) > MAX_RECEIPT and len(results) > 1:
+        results.pop()
+    return compact
+
+
 class PortalTools:
     """Use the authenticated tool API, independent of its language endpoint."""
 
@@ -190,6 +205,12 @@ class PortalTools:
             return self._request("DELETE", "/api/harness/location")
         return self._request("POST", "/api/harness/location", json=location)
 
+    def memory_status(self) -> dict:
+        return self._request("GET", "/api/harness/memory", timeout=4)
+
+    def remember_episode(self, episode: dict) -> dict:
+        return self._request("POST", "/api/harness/memory", json=episode, timeout=4)
+
     def submit_password(self, handle: str, password: str) -> bool:
         try:
             value = self._request("POST", "/api/harness/terminal-password",
@@ -260,6 +281,8 @@ class PortalTools:
             if standalone_wifi:
                 value = wifi_observation(value)
             receipt = _text_receipt(value, self.token)
+            if name == "episodic_search":
+                receipt = _compact_episodic_receipt(receipt)
             serialized = _json(receipt)
             if len(serialized) > MAX_RECEIPT:
                 # Keep executor status and routing information even when output is large.

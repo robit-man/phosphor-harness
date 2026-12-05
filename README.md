@@ -107,7 +107,11 @@ Speak into the microphone and pause for a response. Capture rearms after a short
 
 The 9B profile accepts `"duplex": true` or `--duplex` for spoken interruptions. The microphone remains open through generation and playback. The harness uses a private PulseAudio echo-cancelled source and sink and keeps the configured system defaults. Use `--echo-cancelled-input` when an external echo canceller or isolated audio route already supplies the input.
 
+Automatic capture prefers a connected ReSpeaker and checks the actual PulseAudio stream route. The harness reconnects when the device disappears and rebinds a diverted capture stream. Use `--source` to select a specific device. Duplex playback buffers 500 ms of PCM by default. Set `playback_prebuffer_ms` in the profile to tune the startup buffer. An interruption clears buffered speech.
+
 Duplex mode uses the pinned acoustic session's draft and commit controls. Speech that resumes before commit revises the draft with the retained audio. A barge-in cancels the active response, clears queued playback, and captures the new speech. An early interruption can merge the utterances before any tool starts. Tools and audible output wait for the committed turn. This profile uses Silero speech boundaries with the current backplane. The original speech model's learned turn and backchannel classification requires separate qualification.
+
+Set `"episodic_memory": true` in the duplex profile and run the local tool portal with `--episodic-memory`. Use `--episodic-memory-root` to point at the existing adapter's private owner store. The portal retains committed transcripts, spoken replies, and tool receipt summaries through the adapter's episode recorder. Natural recall requests search that store. An optional `--episodic-embeddings-cpu` mode uses the configured local Ollama embedding model on CPU for semantic retrieval.
 
 With the 9B profile, add `--image /path/to/image.png` to attach the current contents of a JPEG or PNG file at commit. The vision projector receives the image pixels alongside the transcribed request. The backplane carries the resulting visual evidence through that turn's structured tool calls. Keep the image at or below 8 MiB.
 
@@ -128,6 +132,8 @@ Tool failures retain the executor's reason, exit code, or approved alternatives.
 For literal file replacements with a stated count, the harness preserves that precondition and constrains an authorized retry to the count reported by the executor. Regex requests can read a positive fixture through `regex_example` and use `regex_build` to assemble a Python pattern. For consistent `key=value` records, `regex_infer_fields` can infer the pattern from positive fixtures and capture declarations in the workspace specification. The model chooses the destination and the workspace tool saves the exact compiled pattern. The shell runs the requested validator.
 
 Explicit requests naming registered tools expose those schemas for the current turn. A clear request to use a single supported read-only tool requires a native call with validated arguments. When that tool returns a capability error, the harness presents its suggested alternatives and typed discovery for the remainder of the recovery.
+
+Direct requests for today's date use the local clock tool and speak the calendar date from its receipt.
 
 The voice profile accepts `tool_timeout_s` for longer calls. A transport timeout may leave the outcome unknown, so verify command effects before requesting another execution.
 

@@ -11,6 +11,7 @@ from pathlib import Path
 import secrets
 import sys
 from unittest.mock import patch
+from uuid import UUID
 
 from .terminal_input import terminal_with_spoken_input
 
@@ -34,12 +35,14 @@ def read_token(path: Path, *, create: bool = False) -> str:
 
 def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: bool,
              camera_devices: tuple[str, ...] = (), helper_url: str | None = None,
-             episodic_memory: bool = False, host_cameras=None):
+             episodic_memory: bool = False, episodic_root: Path | None = None,
+             episodic_embeddings_cpu: bool = False, host_cameras=None):
     sys.path.insert(0, str(checkout))
     sys.path.insert(0, str(checkout / "src"))
     from flask import abort, jsonify, request
     from portal.app import PortalConfig, create_app
     from portal.documents import DocumentError, MAX_DOCUMENT_BYTES, SessionDocumentStore
+    from portal.episodic_memory import MemoryCapture
     from portal.terminals import TerminalError, TerminalStore
     from portal.tools import SessionLocationStore, SessionWorkspaceStore, ToolInputError
 
@@ -53,6 +56,7 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         tool_workspace_root=workspace, file_delivery_roots=(workspace,),
         file_delivery_root=state / "deliveries", mcp_enabled=True, mcp_root=state / "mcp",
         session_log_dir=state / "diagnostics", episodic_memory_enabled=episodic_memory,
+        episodic_memory_root=episodic_root,
     )
     documents = SessionDocumentStore(ttl_s=profile.session_log_ttl_s)
     session_workspace = SessionWorkspaceStore(ttl_s=profile.session_log_ttl_s)
@@ -94,13 +98,49 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
     ):
         app = create_app(profile, host_cameras=host_cameras)
     owner = hashlib.sha256(b"omni-voice-session\0" + token.encode()).hexdigest()
+    memory = app.extensions.get("episodic_memory")
+    if memory is not None:
+        search_hybrid = memory.search
+
+        def search_recall(session_id, query, **filters):
+            result = search_hybrid(session_id, query, **filters)
+            scope = memory._scope(memory._key(session_id), create=False)
+            if scope is None or not query.strip():
+                return result
+            with scope.lock:
+                exact = scope.store.search(query, **filters)["results"] if not scope.closed else []
+            matches = [row for row in exact if "lexical" in row.get("channels", ())][:2]
+            priority_ids = {row["event_id"] for row in matches}
+            rest = [row for row in result["results"] if row["event_id"] not in priority_ids]
+            return {**result, "results": (matches + rest)[:filters.get("limit", 8)]}
+
+        memory.search = search_recall
+    if memory is not None and episodic_embeddings_cpu:
+        from httpx import Client
+
+        def embed(text):
+            # Leave enough unified memory for the resident voice models.
+            with Path("/proc/meminfo").open() as meminfo:
+                available = next((int(line.split()[1]) for line in meminfo if line.startswith("MemAvailable:")), 0)
+            if available < 3_300_000:
+                return None
+            with Client(base_url="http://127.0.0.1:11434", timeout=4, trust_env=False) as client:
+                response = client.post("/api/embeddings", json={
+                    "model": os.environ.get("OMNI_MEMORY_EMBED_MODEL", "nomic-embed-text"),
+                    "prompt": text[:4000], "keep_alive": 0, "options": {"num_gpu": 0},
+                })
+                response.raise_for_status()
+                vector = response.json().get("embedding")
+                return vector if isinstance(vector, list) and vector else None
+
+        memory.embed = embed
 
     @app.before_request
     def only_tool_routes():
         path = request.path
         if path not in {"/api/tools", "/api/status", "/api/voice/camera-qr",
                         "/api/harness/attachments", "/api/harness/location", "/api/harness/camera",
-                        "/api/harness/terminal-password"} and not path.startswith(
+                        "/api/harness/terminal-password", "/api/harness/memory"} and not path.startswith(
             ("/api/tools/", "/api/mcp/servers", "/api/files/")
         ):
             abort(404)
@@ -151,6 +191,45 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
             abort(401)
         if not hmac.compare_digest(request.cookies.get("omni_portal_session", ""), owner):
             abort(403)
+
+    @app.get("/api/harness/memory")
+    def voice_memory_status():
+        require_voice_session()
+        if memory is None:
+            return jsonify({"enabled": False})
+        snapshot = memory.snapshot(owner)["device"]
+        return jsonify({"enabled": True, "cpu_embeddings": episodic_embeddings_cpu, **{
+            name: int(snapshot.get(name, 0)) for name in ("events", "episodes", "facts", "vectors", "pending")
+        }})
+
+    @app.post("/api/harness/memory")
+    def remember_voice_turn():
+        require_voice_session()
+        if memory is None:
+            return jsonify({"enabled": False}), 503
+        if not request.content_length or request.content_length > 262_144:
+            abort(400)
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or set(data) != {"id", "transcript", "reply", "tools"}:
+            abort(400)
+        try:
+            episode = str(UUID(data["id"]))
+        except (AttributeError, TypeError, ValueError):
+            abort(400)
+        words, reply, calls = data["transcript"], data["reply"], data["tools"]
+        if (not isinstance(words, str) or not 0 < len(words.strip()) <= 16_384
+                or not isinstance(reply, str) or len(reply) > 18_000 or not isinstance(calls, list) or len(calls) > 32
+                or any(not isinstance(call, dict) or set(call) != {"name", "ok"}
+                       or not isinstance(call["name"], str) or not 1 <= len(call["name"]) <= 128
+                       or type(call["ok"]) is not bool for call in calls)):
+            abort(400)
+        capture = MemoryCapture(memory, owner, episode, live_turn=True, media={"has_audio_input": True})
+        capture.observation({"transcript": words, "speech_addressee": "SELF"})
+        for call in calls:
+            capture.tool(call["name"], {}, ok=call["ok"])
+        capture.response({"message": {"content": reply},
+                          "adapter": {"speech_synthesized": bool(reply), "speech_addressee": "SELF"}})
+        return jsonify({"recorded": True}), 201
 
     @app.post("/api/harness/terminal-password")
     def send_terminal_password():
@@ -210,17 +289,22 @@ def main() -> None:
     parser.add_argument("--camera", action="store_true", help="Enable on-demand local camera stills")
     parser.add_argument("--camera-device", action="append", default=[], help="Restrict capture to the given device")
     parser.add_argument("--episodic-memory", action="store_true", help="Enable the adapter's configured memory service")
+    parser.add_argument("--episodic-memory-root", type=Path, help="Reuse the local adapter's episodic memory store")
+    parser.add_argument("--episodic-embeddings-cpu", action="store_true", help="Use the local Ollama CPU embedding worker for recall")
     parser.add_argument("--helper-url", help="Optional operator-configured Ollama-style text endpoint")
     args = parser.parse_args()
     if args.camera_device and not args.camera:
         parser.error("--camera-device requires --camera")
+    if (args.episodic_memory_root or args.episodic_embeddings_cpu) and not args.episodic_memory:
+        parser.error("episodic memory settings require --episodic-memory")
     os.umask(0o077)
     state = args.state.resolve()
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     workspace = args.workspace.resolve(strict=True)
     app = make_app(args.adapters.resolve(strict=True), state, workspace,
                    enable_camera=args.camera, camera_devices=tuple(args.camera_device),
-                   helper_url=args.helper_url, episodic_memory=args.episodic_memory)
+                   helper_url=args.helper_url, episodic_memory=args.episodic_memory,
+                   episodic_root=args.episodic_memory_root, episodic_embeddings_cpu=args.episodic_embeddings_cpu)
     print(f"Qwen Omni tool API listening at 127.0.0.1:{args.port}", flush=True)
     serve(app, host="127.0.0.1", port=args.port, threads=4)
 

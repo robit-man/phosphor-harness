@@ -1,7 +1,7 @@
 """Run the native acoustic session over a continuously open local audio stream."""
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import os
 import select
@@ -17,6 +17,8 @@ from training_suite.sophon_acoustic_session import (
 from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame, NativeToolResult
 from training_suite.sophon_vad import SophonVoiceBoundaries
 
+from .episode_recording import EpisodeRecorder
+from .pulse_audio import AudioRouteChanged, _inventory, echo_cancel, restore_capture, select_devices
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
 
@@ -35,24 +37,6 @@ def _stop_on_signal():
         yield
     finally:
         signal.signal(signal.SIGTERM, previous)
-
-
-@contextmanager
-def echo_cancel(source, sink, enabled):
-    if not enabled:
-        yield source, sink
-        return
-    name = f"phosphor_duplex_{os.getpid()}"
-    microphone, speaker = f"{name}_input", f"{name}_output"
-    module = subprocess.check_output([
-        "pactl", "load-module", "module-echo-cancel", f"source_master={source}", f"sink_master={sink}",
-        f"source_name={microphone}", f"sink_name={speaker}", "aec_method=webrtc", "use_master_format=0",
-        "rate=16000", "channels=1",
-    ], text=True, timeout=8).strip()
-    try:
-        yield microphone, speaker
-    finally:
-        subprocess.run(["pactl", "unload-module", module], check=False, timeout=8)
 
 
 @dataclass
@@ -84,15 +68,18 @@ class _Turn:
     messages: list = field(default_factory=list)
     speech: list = field(default_factory=list)
     prompts: set = field(default_factory=set)
+    received: int = 0
     submitted: int = 0
     playback_started: float | None = None
+    prebuffer_started: float | None = None
+    first_generated_pcm: bool = False
     first_pcm: bool = False
     ended: bool = False
     failed: bool = False
 
     def close_segment(self):
         if self.speech and self.speech[-1].end is None:
-            self.speech[-1].end = self.submitted
+            self.speech[-1].end = self.received
 
     def history(self, interrupted=False, now=None):
         if not self.heard or self.password is not None:
@@ -124,12 +111,18 @@ class _Turn:
 class DuplexVoice:
     """Keep a single generation lane while input and speaker output remain independent."""
 
-    def __init__(self, profile, runtime, embed, tools, boundary, player, password_reply, log):
+    def __init__(self, profile, runtime, embed, tools, boundary, player, password_reply, log, *,
+                 history=None, recorder=None):
         self.profile, self.runtime, self.embed, self.tools = profile, runtime, embed, tools
         self.boundary, self.start_player, self.password_reply, self.log = boundary, player, password_reply, log
-        self.history = deque(maxlen=6)
+        self.history = history if history is not None else deque(maxlen=6)
+        self.recorder = recorder
         self.turn = None
-        self.pending_audio = memoryview(b"")
+        self.pending_audio = bytearray()
+        prebuffer_ms = profile.get("playback_prebuffer_ms", 500)
+        if type(prebuffer_ms) is not int or not 0 <= prebuffer_ms <= 1_000:
+            raise ValueError("playback_prebuffer_ms must be an integer between 0 and 1000")
+        self.prebuffer_bytes = prebuffer_ms * PLAYBACK_BYTES_PER_SECOND // 1_000
         self.player = None
         self.prefix = b""
         self.speaking = False
@@ -180,7 +173,7 @@ class DuplexVoice:
         self.log(event="draft_started", generation=turn.generation)
 
     def _stop_player(self):
-        self.pending_audio = memoryview(b"")
+        self.pending_audio.clear()
         if self.player is None:
             return
         player, self.player = self.player, None
@@ -212,6 +205,8 @@ class DuplexVoice:
     def _retain(self, messages):
         if messages:
             self.history.append(messages)
+            if self.recorder is not None:
+                self.recorder.record(messages)
 
     def feed(self, seq, pcm):
         self.session.append_audio(seq, pcm)
@@ -234,15 +229,14 @@ class DuplexVoice:
 
     def _event(self, turn, event):
         if isinstance(event, NativeSpeechFrame):
-            if not turn.first_pcm and np.any(np.abs(np.frombuffer(event.pcm, dtype="<i2").astype(np.int32)) > 30):
-                turn.first_pcm = True
-                self.log(event="first_non_silent_pcm", generation=turn.generation, speaker_stream=True,
+            if turn.prebuffer_started is None:
+                turn.prebuffer_started = time.monotonic()
+            if not turn.first_generated_pcm and np.any(np.abs(np.frombuffer(event.pcm, dtype="<i2").astype(np.int32)) > 30):
+                turn.first_generated_pcm = True
+                self.log(event="first_generated_pcm", generation=turn.generation,
                          after_turn_commit_s=round(time.monotonic() - turn.committed_at, 3))
-            if self.player is None:
-                self.player = self.start_player()
-                os.set_blocking(self.player.stdin.fileno(), False)
-                turn.playback_started = time.monotonic()
-            self.pending_audio = memoryview(event.pcm)
+            turn.received += len(event.pcm)
+            self.pending_audio.extend(event.pcm)
             return
         if isinstance(event, NativeSpeechFailure):
             turn.failed = True
@@ -253,7 +247,7 @@ class DuplexVoice:
             message = event.as_message()
             turn.messages.append(message)
             if event.text:
-                turn.speech.append(_Speech(message, turn.submitted))
+                turn.speech.append(_Speech(message, turn.received))
             if event.calls:
                 self.log(event="tool_call", names=[call.name for call in event.calls], generation=turn.generation)
         elif isinstance(event, NativeToolResult):
@@ -266,21 +260,27 @@ class DuplexVoice:
         elif isinstance(event, AcousticTurnDone):
             turn.ended = True
             turn.failed |= event.status != "ok"
-            if self.player is not None:
-                self.player.stdin.close()
 
     def play(self):
         turn = self.turn
         if turn is None or turn.committed_at is None:
             return
-        while not self.pending_audio and not turn.ended:
+        while not turn.ended and (not self.pending_audio or (
+            self.player is None and len(self.pending_audio) < self.prebuffer_bytes
+        )):
             output = self.session.receive(timeout=0)
             if output is None:
                 break
             if output.generation != turn.generation or isinstance(output.event, AcousticTurnCancelled):
                 continue
             self._event(turn, output.event)
-        if self.pending_audio:
+        waited = turn.prebuffer_started is not None and time.monotonic() - turn.prebuffer_started >= 0.75
+        if self.pending_audio and (self.player is not None or turn.ended or waited
+                                   or len(self.pending_audio) >= self.prebuffer_bytes):
+            if self.player is None:
+                self.player = self.start_player()
+                os.set_blocking(self.player.stdin.fileno(), False)
+                turn.playback_started = time.monotonic()
             try:
                 written = os.write(self.player.stdin.fileno(), self.pending_audio)
             except BlockingIOError:
@@ -290,8 +290,16 @@ class DuplexVoice:
                 self.speaking = False
                 self.log(event="turn_failed", error_type="PlaybackPipeClosed")
                 return
+            if not turn.first_pcm and np.any(np.abs(np.frombuffer(
+                self.pending_audio[:written & ~1], dtype="<i2",
+            ).astype(np.int32)) > 30):
+                turn.first_pcm = True
+                self.log(event="first_non_silent_pcm", generation=turn.generation, speaker_stream=True,
+                         after_turn_commit_s=round(time.monotonic() - turn.committed_at, 3))
             turn.submitted += written
-            self.pending_audio = self.pending_audio[written:]
+            del self.pending_audio[:written]
+        if turn.ended and self.player is not None and not self.pending_audio and not self.player.stdin.closed:
+            self.player.stdin.close()
         if turn.ended and (self.player is None or self.player.poll() is not None):
             if not turn.failed and turn.first_pcm and (self.player is None or self.player.returncode == 0):
                 self._retain(turn.history())
@@ -306,38 +314,79 @@ class DuplexVoice:
             self.turn = None
 
 
-def run_microphone(source, sink, channels, channel, probabilities, profile, runtime, embed, tools,
-                   player, password_reply, log, ready, *, with_aec=True):
-    with _stop_on_signal(), echo_cancel(source, sink, with_aec) as (source, sink):
-        if with_aec:
-            channels, channel = 1, 0
-        command = ["parec", "--raw", "--device", source, "--format=s16le", "--rate=16000",
-                   f"--channels={channels}", "--latency-msec=35"]
-        detector = SophonVoiceBoundaries(probabilities, start_ms=128)
-        loop = DuplexVoice(profile, runtime, embed, tools, detector, lambda: player(sink), password_reply, log)
+def _capture_stream(source, channels, channel, loop, verify_route, ready):
+    command = ["parec", "--raw", "--device", source, "--format=s16le", "--rate=16000",
+               f"--channels={channels}", "--latency-msec=35", "--client-name=Phosphor microphone",
+               "--stream-name=Phosphor duplex input"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as capture:
         try:
-            with subprocess.Popen(command, stdout=subprocess.PIPE) as capture:
-                try:
-                    size = INPUT_FRAME_BYTES * channels
-                    seq, pending = 0, bytearray()
-                    fd = capture.stdout.fileno()
-                    while True:
-                        if select.select([fd], [], [], 0.015)[0]:
-                            payload = os.read(fd, size - len(pending))
-                            if not payload:
-                                raise RuntimeError("microphone capture ended")
-                            pending.extend(payload)
-                            if len(pending) == size:
-                                pcm = bytes(pending) if channels == 1 else np.frombuffer(
-                                    pending, dtype="<i2").reshape(-1, channels)[:, channel].tobytes()
-                                pending.clear()
-                                if seq == 0:
-                                    ready()
-                                loop.feed(seq, pcm)
-                                seq += 1
-                        loop.play()
-                finally:
-                    capture.terminate()
-                    capture.wait(timeout=4)
+            size = INPUT_FRAME_BYTES * channels
+            seq, pending = 0, bytearray()
+            fd = capture.stdout.fileno()
+            last_capture = time.monotonic()
+            check_at = last_capture + 0.25
+            while True:
+                now = time.monotonic()
+                if now >= check_at:
+                    verify_route(capture.pid)
+                    check_at = now + 0.35
+                if select.select([fd], [], [], 0.015)[0]:
+                    payload = os.read(fd, size - len(pending))
+                    if not payload:
+                        raise AudioRouteChanged("the microphone stream ended")
+                    last_capture = time.monotonic()
+                    pending.extend(payload)
+                    if len(pending) == size:
+                        pcm = bytes(pending) if channels == 1 else np.frombuffer(
+                            pending, dtype="<i2").reshape(-1, channels)[:, channel].tobytes()
+                        pending.clear()
+                        if seq == 0:
+                            ready()
+                        loop.feed(seq, pcm)
+                        seq += 1
+                elif now - last_capture >= 3:
+                    raise AudioRouteChanged("the microphone stream stopped sending audio")
+                loop.play()
         finally:
-            loop.close()
+            capture.terminate()
+            capture.wait(timeout=4)
+
+
+def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed, tools,
+                   player, password_reply, log, ready, *, with_aec=True):
+    history = deque(maxlen=6)
+    if with_aec:
+        channels, channel = 1, 0
+    waiting = False
+    recording = EpisodeRecorder(tools, log) if profile.get("episodic_memory", False) else nullcontext()
+    with _stop_on_signal(), recording as recorder:
+        while True:
+            try:
+                physical = select_devices(source, sink)
+                with echo_cancel(*physical, with_aec) as (microphone, speaker):
+                    vad.reset()
+                    detector = SophonVoiceBoundaries(vad.stream_probabilities, start_ms=128)
+                    loop = DuplexVoice(profile, runtime, embed, tools, detector, lambda: player(speaker),
+                                       password_reply, log, history=history, recorder=recorder)
+
+                    def verify_route(pid):
+                        sources = _inventory("sources")
+                        if select_devices(source, sink, sources) != physical:
+                            raise AudioRouteChanged("the selected audio device changed")
+                        if restore_capture(pid, microphone, sources):
+                            log(event="microphone_route_restored", source=microphone)
+
+                    def listening():
+                        nonlocal waiting
+                        ready(*physical)
+                        waiting = False
+
+                    try:
+                        _capture_stream(microphone, channels, channel, loop, verify_route, listening)
+                    finally:
+                        loop.close()
+            except AudioRouteChanged as error:
+                if not waiting:
+                    log(event="microphone_reconnecting", reason=str(error))
+                    waiting = True
+                time.sleep(0.5)

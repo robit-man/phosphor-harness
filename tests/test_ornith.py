@@ -27,6 +27,24 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
+    def test_current_date_is_spoken_from_the_clock_receipt(self):
+        schema = {"type": "function", "function": {"name": "get_current_time", "parameters": {"type": "object"}}}
+        calls = []
+
+        def dispatch(call, _cancelled):
+            calls.append(call.name)
+            return NativeToolResult(call, "ok", {"date": "2026-12-05", "time": "2026-12-05T10:44:44-08:00"})
+
+        def handler(_request):
+            self.fail("the device date should come from the clock receipt")
+
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            events = list(NativeTurnRuntime(model).run_committed_turn([
+                {"role": "user", "content": "What's today's date?"},
+            ], tools=[schema], dispatch=dispatch, speak=False))
+        self.assertEqual(calls, ["get_current_time"])
+        self.assertEqual(events[-1].text, "Today is Saturday, December 5, 2026.")
+
     def test_interruption_cancels_a_backplane_http_request(self):
         from sophon_harness.ornith import OrnithTurnInterrupted
 
