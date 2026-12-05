@@ -492,6 +492,27 @@ class OrnithTests(unittest.TestCase):
                                        tools=[tool], max_new_tokens=100, cancelled=Event())
         self.assertEqual(turn.calls[0].arguments, {"action": "read", "path": "telemetry.json"})
 
+    def test_observed_script_source_does_not_force_another_file_read(self):
+        from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+
+        previous = NativeToolCall("write", "workspace_file", {
+            "action": "write", "path": "telemetry.json", "content": '{"samples":[7]}',
+        })
+        receipt = NativeToolResult(previous, "ok", {"action": "write", "task_progress": True})
+
+        def handler(request):
+            payload = json.loads(request.content)
+            self.assertEqual(payload["tool_choice"], "auto")
+            return completion(content="I can use the observed source format.")
+
+        tool = {"type": "function", "function": {"name": "workspace_file", "parameters": {"type": "object"}}}
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            model.complete_turn([
+                {"role": "user", "content": "Write the telemetry file."},
+                NativeAssistantTurn("", (previous,)).as_message(), receipt.as_message(),
+                {"role": "user", "content": "Use workspace_file to create summarize.py to read telemetry.json."},
+            ], tools=[tool], max_new_tokens=100, cancelled=Event())
+
     def test_context_recovery_retains_current_turn_receipts(self):
         requests = []
 

@@ -283,6 +283,15 @@ def _require_regex_example(definition, example):
     }}}
 
 
+def _workspace_file_observed(messages, path):
+    reads_or_writes = {call["id"] for message in messages for call in (message.get("tool_calls") or ())
+                       if call["function"]["name"] == "workspace_file"
+                       and call["function"]["arguments"].get("path") == path
+                       and call["function"]["arguments"].get("action") in {"read", "write"}}
+    return any(message.get("role") == "tool" and message.get("tool_call_id") in reads_or_writes
+               and json.loads(message["content"]).get("status") == "ok" for message in messages)
+
+
 def _replacement_precondition(request, rounds, current):
     if not request or not (literal := _LITERAL_REPLACEMENT.search(request)):
         return None
@@ -746,6 +755,8 @@ class OrnithBackplane:
         verify_next = bool(verification and any(tool["function"]["name"] == "shell" for tool in allowed))
         stdin_next = False
         source = _SOURCE_FOR_SCRIPT.search(request) if request and not rounds else None
+        if source and _workspace_file_observed(messages, source[1]):
+            source = None
         if quoted_source and regex_check_failed and not quoted_read:
             source = quoted_source
         inspect_source_next = bool(source and any(tool["function"]["name"] == "workspace_file" for tool in allowed))
