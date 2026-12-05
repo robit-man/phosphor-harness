@@ -133,3 +133,37 @@ def test_ambiguous_label_never_clicks_even_when_unicode_spelling_differs(tmp_pat
     assert result["error"] == "skill_link_unconfirmed" and result["matching_links"] == 2
     assert calls == [{"action": "snapshot"}]
     assert store.status()["promoted"]
+
+
+def test_learned_chain_can_verify_repeated_labels_without_repeating_the_same_click(tmp_path):
+    store = SkillStore(tmp_path / "skills.sqlite3", "owner")
+    store.observe(observed(LinkEvidence("https://example.test/a", "https://example.test/b", "first")), "a")
+    store.observe(observed(LinkEvidence("https://example.test/c", "https://example.test/d", "second")), "b")
+    browser, calls = browser_for(
+        page("/start", "First", [("next-one", "Next", "/middle")]),
+        page("/middle", "Middle", action="click"),
+        page("/middle", "Middle", [("next-two", "Next", "/end")]),
+        page("/end", "Final", action="click"),
+        page("/end", "Final"),
+    )
+    result = follow_link({"label": "Next", "then_follow": ["Next"], "final_action": True}, store, browser, Event())
+    assert result["skill_effect_verified"] and result["final_action"]
+    assert [item["title"] for item in result["verified_hops"]] == ["Middle", "Final"]
+    assert [item["element_id"] for item in calls if item["action"] == "click"] == ["next-one", "next-two"]
+    assert store.status()["verified_replays"] == 1
+
+
+def test_missing_later_link_reports_partial_progress_and_leaves_skill_available(tmp_path):
+    store = SkillStore(tmp_path / "skills.sqlite3", "owner")
+    store.observe(observed(LinkEvidence("https://example.test/a", "https://example.test/b", "first")), "a")
+    store.observe(observed(LinkEvidence("https://example.test/c", "https://example.test/d", "second")), "b")
+    browser, calls = browser_for(
+        page("/start", "First", [("next-one", "Next", "/middle")]),
+        page("/middle", "Middle", action="click"),
+        page("/middle", "Middle"),
+    )
+    result = follow_link({"label": "Next", "then_follow": ["Missing"]}, store, browser, Event())
+    assert result["error"] == "skill_link_unconfirmed"
+    assert [item["title"] for item in result["verified_hops"]] == ["Middle"]
+    assert [item["action"] for item in calls] == ["snapshot", "click", "snapshot"]
+    assert store.status()["promoted"] and store.status()["verified_replays"] == 0

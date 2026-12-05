@@ -145,3 +145,16 @@ class ThinkingVoiceTests(unittest.TestCase):
                 ))
                 self.assertEqual(events[-1].text, reply)
         self.assertEqual(calls, [("generated-call", "speak-thinking", True)])
+
+
+def test_reasoning_playback_uses_normal_pitch_and_lower_gain(monkeypatch):
+    from sophon_harness.speak_thinking import REASONING_GAIN_DB, REASONING_PITCH_SEMITONES, start_reasoning_player
+
+    command = []
+    monkeypatch.setattr("sophon_harness.speak_thinking.subprocess.Popen",
+                        lambda arguments, **options: command.extend(arguments))
+    start_reasoning_player("speaker")
+    assert REASONING_PITCH_SEMITONES == 0
+    assert REASONING_GAIN_DB == -12
+    assert command[command.index("-ar") + 1] == "24000"
+    assert command[command.index("-af") + 1] == "volume=-12dB"

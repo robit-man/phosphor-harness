@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
+from types import SimpleNamespace
 import unittest
 
 import httpx
@@ -16,6 +18,49 @@ def definition(name):
 
 
 class ToolTests(unittest.TestCase):
+    def test_browser_navigation_requires_speaker_url_or_prior_tool_observation(self):
+        from training_suite.models.native_turn import NativeToolCall
+
+        destination = "https://example.test/calendar"
+        supplied = "http://localhost:8080/"
+        dispatched = []
+
+        def handler(request):
+            if request.method == "GET":
+                return httpx.Response(200, json={"tools": [
+                    definition(name) for name in ("tool_search", "browser_interact", "web_search")
+                ]})
+            arguments = json.loads(request.content)["arguments"]
+            dispatched.append(arguments)
+            if request.url.path.endswith("/web_search/call"):
+                return httpx.Response(200, json={"result": {"results": [{"url": destination}]}})
+            return httpx.Response(200, json={"result": {
+                "rendered": True, "url": arguments["url"], "title": "Verified page",
+            }})
+
+        def turn(_messages, *, dispatch, **_):
+            navigate = {"action": "navigate", "url": destination}
+            yield dispatch(NativeToolCall("guess", "browser_interact", navigate), Event())
+            yield dispatch(NativeToolCall("source", "web_search", {"query": "calendar"}), Event())
+            yield dispatch(NativeToolCall("observed", "browser_interact", navigate), Event())
+            yield dispatch(NativeToolCall("explicit", "browser_interact",
+                                         {"action": "navigate", "url": supplied}), Event())
+
+        with TemporaryDirectory() as directory:
+            token = Path(directory) / "token"
+            token.write_text("a" * 32)
+            token.chmod(0o600)
+            runtime = SimpleNamespace(backplane=object(), run_committed_turn=turn)
+            with PortalTools("http://127.0.0.1:18214", token, transport=httpx.MockTransport(handler)) as tools:
+                results = list(tools.run_committed_turn(runtime, [
+                    {"role": "user", "content": f"Find the calendar and then open {supplied}."},
+                ]))
+        self.assertEqual(results[0].data["error"], "browser_navigation_ungrounded")
+        self.assertEqual([item.status for item in results], ["error", "ok", "ok", "ok"])
+        self.assertEqual(dispatched, [
+            {"query": "calendar"}, {"action": "navigate", "url": destination}, {"action": "navigate", "url": supplied},
+        ])
+
     def test_catalog_dispatches_registered_shell_directly(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
