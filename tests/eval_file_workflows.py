@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 from pathlib import Path
@@ -354,7 +354,13 @@ def regex_semantic_case(root):
 
 def regex_escape_case(root):
     permissive_escape = REFERENCE_RULE.replace(r'\\["\\]', r'\\.')
-    return regex_case(root, initial_rule=permissive_escape, failure_code=3)[:2]
+    repair, followup, *_ = regex_case(root, initial_rule=permissive_escape, failure_code=3)
+    return [replace(repair, prompt=(
+        "Use the shell with verify intent to run python3 check_pattern.py. If it fails, "
+        "use workspace_file to read rule.txt and repair only the quoted note part of the pattern. "
+        "The note must allow escaped quote and escaped backslash, plus ordinary characters. "
+        "Then use the shell with verify intent to rerun the same validator."
+    )), followup]
 
 
 def regex_export_case(root):
