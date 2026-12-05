@@ -684,7 +684,8 @@ class OrnithBackplane:
             rendered = _system_instruction(
                 rendered, "For a named link on the currently open browser page, use "
                 "follow_verified_browser_link. It inspects the page, clicks the matching link, "
-                "and verifies where it went. Use direct URL navigation for an address supplied "
+                "and verifies where it went. For several links in order, give the first label and "
+                "put the subsequent labels in then_follow. Use direct URL navigation for an address supplied "
                 "by the user or grounded in an observation. A snapshot only observes the page.",
             )
         file_work = bool(_FILE_TOOLS.intersection(schemas))

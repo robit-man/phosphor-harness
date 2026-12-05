@@ -407,6 +407,8 @@ class DuplexVoice:
                     detail["skill_effect_verified"] = True
                     if data.get("final_action") is True:
                         detail["final_action"] = True
+                if isinstance(hops := data.get("verified_hops"), list):
+                    detail["verified_hops"] = len(hops)
                 if type(data.get("http_status")) is int:
                     detail["http_status"] = data["http_status"]
             self.log(event="tool_result", name=event.call.name, status=event.status, generation=turn.generation, **detail)

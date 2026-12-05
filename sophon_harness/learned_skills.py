@@ -22,9 +22,15 @@ FOLLOW_LINK_SCHEMA = {
         "name": FOLLOW_LINK,
         "description": "Open a visible same-site browser link by its exact label. This call handles inspection, "
                        "clicking, and independent verification and returns the verified page title. "
-                       "For one requested link, start here. A verified result completes that hop.",
+                       "For a requested sequence, set then_follow to the remaining labels in order. "
+                       "The browser verifies each hop before continuing.",
         "parameters": {"type": "object", "properties": {
             "label": {"type": "string", "minLength": 1, "maxLength": 160},
+            "then_follow": {
+                "type": "array", "maxItems": 2,
+                "items": {"type": "string", "minLength": 1, "maxLength": 160},
+                "description": "Subsequent named links the user asked to follow. Repeat a label when requested.",
+            },
             "final_action": {
                 "type": "boolean",
                 "description": "Set true if this is the last requested tool action and only a spoken report remains.",
@@ -197,8 +203,39 @@ class BrowserLearningTurn:
         self.turn_id = uuid4().hex
         self.links = {}
         self.evidence = []
+        self.observed_urls = set()
+
+    def grounded_navigation(self, url, user_text):
+        target = _page_url(url)
+        if not target:
+            return False
+        if target in self.observed_urls:
+            return True
+        if not isinstance(user_text, str):
+            return False
+        for token in user_text.split():
+            literal = token.strip(".,;!?()[]<>\"'`")
+            if _page_url(literal) == target:
+                return True
+            if "://" not in literal and "." in literal and "@" not in literal:
+                domain_url = urlsplit(target).scheme + "://" + literal
+                if _page_url(domain_url) == target:
+                    return True
+        return False
+
+    def remember_urls(self, receipt, *, fields=(), elements=()):
+        for name in fields:
+            if url := _page_url(receipt.get(name)):
+                self.observed_urls.add(url)
+        for key, field in elements:
+            rows = receipt.get(key)
+            if isinstance(rows, list):
+                self.observed_urls.update(url for row in rows if isinstance(row, dict)
+                                          and (url := _page_url(row.get(field))))
 
     def observe(self, arguments, receipt, cancelled):
+        if _page(receipt):
+            self.remember_urls(receipt, fields=("url",), elements=(("elements", "href"),))
         action = arguments.get("action", "snapshot")
         if action == "snapshot":
             self.links = _links(receipt)
@@ -218,11 +255,22 @@ class BrowserLearningTurn:
                 _LOGGER.warning("Could not persist verified browser workflow evidence")
 
 
+def _record_replay(store, verified):
+    try:
+        store.replay(verified)
+    except (OSError, sqlite3.Error):
+        _LOGGER.warning("Could not record the learned browser workflow replay")
+
+
 def follow_link(arguments, store, browser, cancelled):
-    label = arguments.get("label")
-    if (set(arguments) - {"label", "final_action"} or type(arguments.get("final_action", False)) is not bool
-            or not isinstance(label, str) or not _label(label) or len(label) > 160):
-        return {"ok": False, "error": "ToolInputError", "message": "Supply the visible link label."}
+    remaining = arguments.get("then_follow", [])
+    final_action = arguments.get("final_action", False)
+    if (set(arguments) - {"label", "then_follow", "final_action"} or type(final_action) is not bool
+            or not isinstance(remaining, list) or len(remaining) > 2):
+        return {"ok": False, "error": "ToolInputError", "message": "Supply up to three visible link labels in order."}
+    labels = [arguments.get("label"), *remaining]
+    if any(not isinstance(label, str) or not _label(label) or len(label) > 160 for label in labels):
+        return {"ok": False, "error": "ToolInputError", "message": "Supply the visible link label for each hop."}
     if not store.status()["promoted"]:
         return {"ok": False, "error": "skill_unavailable", "message": "No verified link workflow is active."}
     if cancelled.is_set():
@@ -231,32 +279,34 @@ def follow_link(arguments, store, browser, cancelled):
         snapshot = browser({"action": "snapshot"})
     except _BROWSER_ERRORS:
         return {"ok": False, "error": "skill_browser_unavailable", "message": "The browser did not return a usable receipt."}
-    normalized = _label(label)
-    observed_links = _links(snapshot)
-    matches = [link for names, link in observed_links.values() if normalized in names]
-    if len(matches) != 1:
-        observed_labels = list(dict.fromkeys(link.label for _, link in observed_links.values()
-                                              if len(link.label) <= 100))[:8]
-        return {"ok": False, "error": "skill_link_unconfirmed", "matching_links": len(matches),
-                "observed_link_labels": observed_labels,
-                "message": "No click was made. Use a directly requested and uniquely matching label. "
-                           "If the spoken label is unclear or ambiguous, ask for confirmation."}
-    if cancelled.is_set():
-        return {"ok": False, "error": "skill_cancelled"}
-    target = matches[0]
-    try:
-        clicked = browser({"action": "click", "element_id": target.element_id})
-        verified = _verify(target, clicked, browser, cancelled)
-    except _BROWSER_ERRORS:
-        verified = None
-    if cancelled.is_set():
-        return {"ok": False, "error": "skill_cancelled"}
-    try:
-        store.replay(verified is not None)
-    except (OSError, sqlite3.Error):
-        _LOGGER.warning("Could not record the learned browser workflow replay")
-    if verified is None:
-        return {"ok": False, "error": "skill_destination_unverified",
-                "message": "The browser could not independently confirm the observed destination."}
-    return {"ok": True, "skill_effect_verified": True, "title": verified["title"], "url": verified["url"],
-            "verified_steps": list(PLAN), "final_action": arguments.get("final_action", False)}
+    verified_hops = []
+    for label in labels:
+        if cancelled.is_set():
+            return {"ok": False, "error": "skill_cancelled", "verified_hops": verified_hops}
+        normalized = _label(label)
+        observed_links = _links(snapshot)
+        matches = [link for names, link in observed_links.values() if normalized in names]
+        if len(matches) != 1:
+            observed_labels = list(dict.fromkeys(link.label for _, link in observed_links.values()
+                                                  if len(link.label) <= 100))[:8]
+            return {"ok": False, "error": "skill_link_unconfirmed", "matching_links": len(matches),
+                    "observed_link_labels": observed_labels, "verified_hops": verified_hops,
+                    "message": "No click was made for this hop. Use a unique matching label. "
+                               "If the spoken label is unclear or ambiguous, ask for confirmation."}
+        target = matches[0]
+        try:
+            clicked = browser({"action": "click", "element_id": target.element_id})
+            verified = _verify(target, clicked, browser, cancelled)
+        except _BROWSER_ERRORS:
+            verified = None
+        if cancelled.is_set():
+            return {"ok": False, "error": "skill_cancelled", "verified_hops": verified_hops}
+        if verified is None:
+            _record_replay(store, False)
+            return {"ok": False, "error": "skill_destination_unverified", "verified_hops": verified_hops,
+                    "message": "The browser could not independently confirm this destination."}
+        snapshot = verified
+        verified_hops.append({"title": verified["title"], "url": verified["url"]})
+    _record_replay(store, True)
+    return {"ok": True, "skill_effect_verified": True, **verified_hops[-1], "verified_hops": verified_hops,
+            "verified_steps": list(PLAN), "final_action": final_action}

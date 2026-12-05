@@ -37,7 +37,8 @@ WORKFLOWS = (
         "When a spoken label is unclear, ask the speaker to confirm an observed label before clicking. "
         "Report a missing link or control if the current snapshot lacks it. "
         "For an ordinary click, confirm the destination from the post-action URL and title. When the receipt already "
-        "verified a link effect independently, use its title and move on to any remaining user request. A rendered "
+        "verified a link effect independently, use only the titles and URLs in its verified hops. "
+        "Continue if a later requested hop is missing from that receipt. A rendered "
         "screenshot confirms the captured page. Verify reference facts and current conditions at a source. "
         "Use the headlines tool for news coverage."
     )),
@@ -75,6 +76,8 @@ def workflow_context(turn, allowed, requested):
         if isinstance(arguments, dict) and (action := _label(arguments.get("action") or arguments.get("scope"))):
             step["action"] = action
         if isinstance(result, dict):
+            if call["name"] == FOLLOW_LINK and isinstance(hops := result.get("verified_hops"), list):
+                step["verified_hops"] = len(hops)
             for field in ("error", "retry_mode", "status"):
                 if value := _label(result.get(field)):
                     step["result_status" if field == "status" else field] = value

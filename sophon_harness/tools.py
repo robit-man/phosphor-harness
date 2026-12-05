@@ -381,7 +381,7 @@ class PortalTools:
             mode = "change_capability"
         elif name in REPEATABLE_READS and result.get("retryable") is True:
             mode = "repeat_read_once"
-        elif error == "ToolInputError" or (name == "shell" and error == "shell_exit_nonzero"
+        elif error in {"ToolInputError", "browser_navigation_ungrounded"} or (name == "shell" and error == "shell_exit_nonzero"
                                            and result.get("intent") in {"inspect", "verify"}):
             mode = "correct_arguments"
         else:
@@ -416,6 +416,7 @@ class PortalTools:
 
     def run_committed_turn(self, runtime, messages, **options):
         from training_suite.models.native_turn import NativeAssistantTurn
+        from training_suite.sophon_runtime import NativeToolResult
 
         options.setdefault("tool_timeout_s", self.tool_timeout_s + 2)
         observe = getattr(runtime.backplane, "observe_camera", None)
@@ -424,11 +425,25 @@ class PortalTools:
         browser_learning = BrowserLearningTurn(self._browser, self.skills)
 
         def dispatch(call, cancelled):
+            request = getattr(media, "user_text", None) or messages[-1].get("content", "")
             if call.name == "request_camera_view":
-                return self._camera_result(
-                    call, observe, lambda: getattr(media, "user_text", None) or messages[-1]["content"], cancelled,
-                )
-            return self.dispatch(call, cancelled, learning=browser_learning)
+                return self._camera_result(call, observe, lambda: request, cancelled)
+            if (call.name == "browser_interact" and call.arguments.get("action") == "navigate"
+                    and not browser_learning.grounded_navigation(call.arguments.get("url"), request)):
+                blocked = self.failure_receipt(call.name, {
+                    "ok": False, "error": "browser_navigation_ungrounded",
+                    "message": "This URL was not supplied or observed. Inspect the current browser page for a "
+                               "requested link, or discover the address with web search before navigating.",
+                })
+                return NativeToolResult(call, "error", blocked)
+            result = self.dispatch(call, cancelled, learning=browser_learning)
+            if result.status == "ok" and isinstance(result.data, dict):
+                if call.name == "web_search":
+                    browser_learning.remember_urls(result.data, elements=(("results", "url"),))
+                elif call.name in {"web_fetch", FOLLOW_LINK}:
+                    browser_learning.remember_urls(result.data, fields=("url", "final_url"),
+                                                   elements=(("verified_hops", "url"),))
+            return result
 
         settled = False
         for event in runtime.run_committed_turn(
