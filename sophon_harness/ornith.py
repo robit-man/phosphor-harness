@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from io import BytesIO
 import json
 import logging
+from pathlib import PurePath
 import re
 from urllib.parse import urlsplit
 import wave
@@ -39,6 +40,8 @@ _REQUESTED_OCCURRENCES = re.compile(
     r"\b(?:expected\s+count(?:\s+of)?|requiring(?:\s+a\s+count\s+of)?|with\s+exactly|count\s+of)"
     r"\s+(?:exactly\s+)?(\d{1,4}|" + "|".join(_COUNT_WORDS) + r")\b", re.I,
 )
+_OCCURRENCE_ERROR = re.compile(r"old_text occurrence mismatch: expected \d+, found (\d+)\Z")
+_REGEX_REQUEST = re.compile(r"\b(?:regex|regular expression)\b", re.I)
 _FILE_TOOL_INSTRUCTIONS = (
     "For file and shell tasks, use relative workspace paths unless the user supplied an absolute path. "
     "The receipt's artifact paths are logs, not the shell working directory. Keep tool calls concise. "
@@ -168,7 +171,8 @@ def _shell_context(content):
 class _ReplacementPrecondition:
     old: str
     new: str
-    initial_count: int | None
+    expected_count: int | None
+    retry_path: str | None = None
 
     def validate(self, call):
         args = call.arguments
@@ -176,11 +180,42 @@ class _ReplacementPrecondition:
             return
         if (args.get("old_text"), args.get("new_text")) != (self.old, self.new):
             raise ValueError(f"use the requested literal old_text {self.old!r} and new_text {self.new!r}")
-        if self.initial_count is not None and args.get("expected_occurrences", 1) != self.initial_count:
-            raise ValueError(f"set expected_occurrences to the user's initial count of {self.initial_count}")
+        if self.expected_count is not None and args.get("expected_occurrences") != self.expected_count:
+            raise ValueError(f"set expected_occurrences to {self.expected_count}")
+
+    def constrain(self, definition):
+        values = {"action": "replace", "old_text": self.old, "new_text": self.new,
+                  "expected_occurrences": self.expected_count}
+        if self.retry_path is not None:
+            values["path"] = self.retry_path
+        return _constrain_tool(definition, values)
 
 
-def _replacement_precondition(request, rounds):
+def _constrain_tool(definition, values):
+    function = definition["function"]
+    parameters = function["parameters"]
+    properties = {**parameters.get("properties", {}),
+                  **{key: {"const": value} for key, value in values.items()}}
+    required = list(dict.fromkeys([*parameters.get("required", ()), *values]))
+    return {**definition, "function": {**function, "parameters": {
+        **parameters, "properties": properties, "required": required,
+    }}}
+
+
+def _require_regex_example(definition):
+    function = definition["function"]
+    parameters = function["parameters"]
+    parts = parameters["properties"]["parts"]
+    item = parts["items"]
+    return {**definition, "function": {**function, "parameters": {
+        **parameters, "required": [*parameters["required"], "example"],
+        "properties": {**parameters["properties"], "parts": {**parts, "items": {
+            **item, "required": [*item["required"], "span"],
+        }}},
+    }}}
+
+
+def _replacement_precondition(request, rounds, current):
     if not request or not (literal := _LITERAL_REPLACEMENT.search(request)):
         return None
     count = _REQUESTED_OCCURRENCES.search(request[literal.end():literal.end() + 240])
@@ -190,10 +225,32 @@ def _replacement_precondition(request, rounds):
     expected = int(value) if value.isdecimal() else _COUNT_WORDS[value]
     if not 1 <= expected <= 1000:
         return None
-    attempted = any(call["function"]["name"] == "workspace_file"
-                    and call["function"]["arguments"].get("action") == "replace"
-                    for calls in rounds for call in calls)
-    return _ReplacementPrecondition(*literal.groups(), None if attempted else expected)
+    calls_by_id = {call["id"]: call["function"]["arguments"] for calls in rounds for call in calls
+                   if call["function"]["name"] == "workspace_file"}
+    if not any(args.get("action") == "replace" for args in calls_by_id.values()):
+        return _ReplacementPrecondition(*literal.groups(), expected)
+    pending = None
+    retry = None
+    if re.search(r"\b(?:retry|repeat|try again)\b", request, re.I):
+        for item in current:
+            if item["role"] != "tool" or item.get("name") != "workspace_file":
+                continue
+            args = calls_by_id.get(item["tool_call_id"], {})
+            result = json.loads(item["content"])
+            data = result.get("data") or {}
+            if args.get("action") == "replace":
+                pending = None
+                retry = None
+                if result.get("status") == "error" and data.get("error") == "ToolInputError":
+                    actual = _OCCURRENCE_ERROR.fullmatch(data.get("message", ""))
+                    if actual and 1 <= int(actual[1]) <= 1000:
+                        pending = (args.get("path"), int(actual[1]))
+            elif (pending and args.get("action") == "read" and args.get("path") == pending[0]
+                  and result.get("status") == "ok"):
+                retry = pending
+    return _ReplacementPrecondition(*literal.groups(), retry[1], retry[0]) if retry else (
+        _ReplacementPrecondition(*literal.groups(), None)
+    )
 
 
 class OrnithBackplane:
@@ -379,7 +436,7 @@ class OrnithBackplane:
         file_work = bool(_FILE_TOOLS.intersection(schemas))
         if file_work:
             rendered = _system_instruction(rendered, _FILE_TOOL_INSTRUCTIONS)
-            if "regex_build" in schemas:
+            if schemas.keys() == {"regex_build"}:
                 options["reasoning_budget_tokens"] = 384
                 options["chat_template_kwargs"] = {"enable_thinking": True}
                 max_new_tokens = max(max_new_tokens, 1536)
@@ -453,18 +510,24 @@ class OrnithBackplane:
             rendered.append(message)
         current = current_turn(messages, audio_index)
         rounds = [entry["tool_calls"] for entry in current if entry.get("tool_calls")]
-        request = next((message["content"] for message in reversed(rendered) if message["role"] == "user"), None)
+        requests = [message["content"] for message in rendered if message["role"] == "user"]
+        request = requests[-1] if requests else None
         named_tools = requested_tools(tools or [], request)
         named = next(iter(named_tools)) if len(named_tools) == 1 else None
         replacement = None
         if named == "workspace_file" or (named is None and request and re.search(r"\bfile\b", request, re.I)
                                          and any(tool["function"]["name"] == "workspace_file" for tool in tools or [])):
-            replacement = _replacement_precondition(request, rounds)
+            replacement = _replacement_precondition(request, rounds, current)
             if replacement is not None:
                 named_tools.add("workspace_file")
-        regex_request = bool(request and re.search(r"\b(?:regex|regular expression)\b", request, re.I))
+        earlier_request = requests[-2] if len(requests) > 1 else ""
+        continues_regex = bool(request and re.search(r"\b(?:pattern|rule|validator)\b", request, re.I)
+                               and _REGEX_REQUEST.search(earlier_request))
+        regex_request = bool(request and (_REGEX_REQUEST.search(request) or continues_regex))
         if regex_request:
             named_tools.add("regex_build")
+            if continues_regex:
+                named_tools.update({"shell", "workspace_file"})
         allowed = active_tools(tools or [], messages, audio_index, explicitly_requested=named_tools)
         first_sentence = re.split(r"[.!?](?:\s|$)", request, maxsplit=1)[0] if named else ""
         named_read = (named in _EXPLICIT_READ_ONLY and not rounds and not re.search(
@@ -479,12 +542,16 @@ class OrnithBackplane:
         discovery_succeeded = False
         recovery_tools = set()
         regex_check_failed = False
-        workspace_read = False
-        compiled_regex = False
+        workspace_reads = set()
+        regex_example_read = False
+        compile_attempts = 0
+        compiled_regex = None
         for index, entry in enumerate(current):
             if entry["role"] == "tool":
                 envelope = json.loads(entry["content"])
                 data = envelope.get("data")
+                if entry["name"] == "regex_build":
+                    compile_attempts += 1
                 if (entry["name"] == "terminal_session" and envelope.get("status") == "ok"
                         and isinstance(data, dict)):
                     handle = data.get("terminal_password_prompt")
@@ -500,10 +567,13 @@ class OrnithBackplane:
                             and data.get("error") == "shell_exit_nonzero"):
                         failed_verifications[entry["tool_call_id"]] = index
                 elif envelope.get("status") == "ok" and isinstance(data, dict):
-                    if entry["name"] == "workspace_file" and data.get("action") == "read":
-                        workspace_read = True
+                    if (entry["name"] == "workspace_file" and data.get("action") == "read"
+                            and isinstance(data.get("path"), str)):
+                        path = data["path"]
+                        workspace_reads.add(path)
+                        regex_example_read |= bool(re.search(r"examples?|samples?|positive|input", PurePath(path).name, re.I))
                     if entry["name"] == "regex_build" and isinstance(data.get("pattern"), str):
-                        compiled_regex = True
+                        compiled_regex = (index, data["pattern"], data.get("example_matched") is True)
                     if entry["name"] == "workspace_file" and data.get("task_progress") is True:
                         last_file_change = index
                     effect = data.get("effect_receipt")
@@ -547,13 +617,34 @@ class OrnithBackplane:
                 rendered, "Use visual observations only as evidence for user-specified conditions. "
                 "When the user's request requires a tool, emit its native call before reporting a result.",
             )
-        compile_next = (regex_request and regex_check_failed and workspace_read and "regex_build" not in result_names
-                        and any(tool["function"]["name"] == "regex_build" for tool in allowed))
+        has_examples = bool(request and re.search(r"\bexamples?\b", request, re.I)) or (
+            continues_regex and bool(re.search(r"\bexamples?\b", earlier_request, re.I))
+        )
+        can_compile = (regex_request and regex_check_failed and workspace_reads and not compiled_regex and compile_attempts < 2
+                       and any(tool["function"]["name"] == "regex_build" for tool in allowed))
+        compile_next = bool(can_compile and (not has_examples or regex_example_read))
+        save_pattern_next = bool(compiled_regex and compiled_regex[2] and compiled_regex[0] > last_file_change
+                                 and any(tool["function"]["name"] == "workspace_file" for tool in allowed))
         if compile_next:
             allowed = [tool for tool in allowed if tool["function"]["name"] == "regex_build"]
-            rendered = _system_instruction(rendered, "Use regex_build now to encode the regex specification "
-                                           "from the file receipt. Add every field in input order, include literal "
-                                           "field separators, and attach the requested names to the capture parts.")
+            if has_examples:
+                allowed = [_require_regex_example(tool) for tool in allowed]
+                rendered = _system_instruction(rendered, "Use regex_build with the observed valid line as example. "
+                                               "Mark only each varying field's exact span with its required kind. "
+                                               "The tool preserves separators and fixed fields from the example. "
+                                               "Use AA-0000 for two uppercase letters and four digits separated by a dash. "
+                                               "quoted_text value is the quote character, not a regex.")
+            else:
+                rendered = _system_instruction(rendered, "Use regex_build with the observed field order and the "
+                                               "capture names in the specification.")
+        elif can_compile:
+            rendered = _system_instruction(rendered, "Read a representative record that must match, using "
+                                           "workspace_file. The old regex is a rule, not an example record.")
+        elif save_pattern_next:
+            allowed = [_constrain_tool(tool, {"action": "write", "content": compiled_regex[1] + "\n"})
+                       for tool in allowed if tool["function"]["name"] == "workspace_file"]
+            rendered = _system_instruction(rendered, "Save the compiled pattern to the regex file the user requested. "
+                                           "Keep the validator and example files intact.")
         elif compiled_regex:
             rendered = _system_instruction(rendered, "Save the compiled pattern and rerun the user's validator "
                                            "if either step remains. Preserve the validator and its inputs. Report a "
@@ -562,14 +653,19 @@ class OrnithBackplane:
             allowed = [tool for tool in allowed if tool["function"]["name"] == named]
         elif recovery_tools:
             allowed = [tool for tool in allowed if tool["function"]["name"] in recovery_tools | {"tool_search"}]
-        if replacement and replacement.initial_count is not None:
-            rendered = _system_instruction(rendered, f"Follow the requested order. Start with the workspace_file "
-                                           f"replace call using old_text {replacement.old!r}, new_text {replacement.new!r}, "
-                                           f"and expected_occurrences {replacement.initial_count}. If that call fails, "
-                                           "follow the user's retry instructions.")
+        replace_next = bool(replacement and replacement.expected_count is not None)
+        if replace_next:
+            allowed = [replacement.constrain(tool) for tool in allowed if tool["function"]["name"] == "workspace_file"]
+            if replacement.retry_path is None:
+                rendered = _system_instruction(rendered, "Start with the workspace_file replacement using the "
+                                               f"user's expected_occurrences {replacement.expected_count}.")
+            else:
+                rendered = _system_instruction(rendered, "The occurrence check failed and the requested file "
+                                               "read completed. Retry the same replacement now using the observed "
+                                               f"expected_occurrences {replacement.expected_count}.")
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
-            require_tool=(compile_next or named_read or (replacement is not None and replacement.initial_count is not None)
+            require_tool=(compile_next or save_pattern_next or replace_next or named_read
                           or (media is not None and media.visual_requires_tool and not rounds)),
             replacement=replacement,
         )

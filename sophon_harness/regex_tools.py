@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
+import sys
 
 
 KINDS = ("literal", "choice", "shape", "date_format", "unsigned_integer", "quoted_text")
@@ -10,12 +13,15 @@ REGEX_BUILD_TOOL = {
     "type": "function",
     "function": {
         "name": "regex_build",
-        "description": ("Build a complete-line Python regex from ordered components. Shape uses A for an uppercase "
-                        "ASCII letter, a for lowercase, and 0 for a digit. Date format supports %Y %m %d %H %M %S. "
-                        "Quoted text accepts ordinary text, escaped delimiter, and escaped backslash."),
+        "description": ("Build a complete-line Python regex from typed components. With an actual valid example, "
+                        "give the verbatim span for each varying field and the tool preserves all other text. "
+                        "Shape uses A for uppercase ASCII, a for lowercase, and 0 for a digit, such as AA-0000. "
+                        "Date format accepts strftime directives. Quoted text takes the quote delimiter as its value."),
         "parameters": {
             "type": "object", "required": ["parts"], "additionalProperties": False,
-            "properties": {"parts": {
+            "properties": {"example": {"type": "string", "maxLength": 512,
+                                      "description": "An observed valid line which the complete pattern must match."},
+                           "parts": {
                 "type": "array", "minItems": 1, "maxItems": 24,
                 "items": {"type": "object", "required": ["kind"], "additionalProperties": False, "properties": {
                     "kind": {"type": "string", "enum": list(KINDS)},
@@ -24,6 +30,10 @@ REGEX_BUILD_TOOL = {
                     "choices": {"type": "array", "minItems": 1, "maxItems": 12,
                                 "items": {"type": "string", "maxLength": 128}},
                     "capture": {"type": "string", "maxLength": 40, "description": "Optional named capture."},
+                    "span": {"type": "string", "minLength": 1, "maxLength": 128,
+                             "description": "Verbatim example substring this component replaces."},
+                    "after": {"type": "string", "maxLength": 128,
+                              "description": "Optional fixed prefix immediately before a repeated example span."},
                 }},
             }},
         },
@@ -82,6 +92,12 @@ def build_regex(arguments):
     fragments = []
     names = set()
     try:
+        example = arguments.get("example")
+        if example is not None and (not isinstance(example, str) or len(example) > 512):
+            raise ValueError("provide one valid example of at most 512 characters")
+        spans = any(isinstance(part, dict) and "span" in part for part in parts)
+        if spans and not example:
+            raise ValueError("provide the actual example when using spans")
         for part in parts:
             fragment = _component(part)
             name = part.get("capture")
@@ -90,9 +106,38 @@ def build_regex(arguments):
                     raise ValueError("capture names must be unique Python identifiers")
                 names.add(name)
                 fragment = f"(?P<{name}>{fragment})"
-            fragments.append(fragment)
+            if spans:
+                span, after = part.get("span"), part.get("after", "")
+                if not isinstance(span, str) or not span or len(span) > 128 or not isinstance(after, str):
+                    raise ValueError("each component needs a verbatim example span")
+                anchor = after + span
+                start = example.find(anchor)
+                if start == -1 or example.find(anchor, start + 1) != -1:
+                    raise ValueError(f"span {span!r} must occur once; use the preceding literal to distinguish repeats")
+                start += len(after)
+                fragments.append((start, start + len(span), fragment))
+            else:
+                fragments.append(fragment)
+        if spans:
+            assembled = []
+            cursor = 0
+            for start, end, fragment in sorted(fragments):
+                if start < cursor:
+                    raise ValueError("example spans must not overlap")
+                assembled.extend((re.escape(example[cursor:start]), fragment))
+                cursor = end
+            fragments = [*assembled, re.escape(example[cursor:])]
         pattern = r"\A" + "".join(fragments) + r"\Z"
         re.compile(pattern)
+        if example is not None:
+            check = subprocess.run([
+                sys.executable, "-c", "import json,re,sys; p,s=json.load(sys.stdin); sys.exit(re.fullmatch(p,s) is None)",
+            ], input=json.dumps([pattern, example]), text=True, capture_output=True, timeout=2)
+            if check.returncode:
+                raise ValueError("the pattern does not match the example; compare each literal and component in input order")
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "ToolInputError", "message": "The regex example check timed out."}
     except (KeyError, AttributeError, ValueError, TypeError, re.error) as error:
         return {"ok": False, "error": "ToolInputError", "message": str(error)}
-    return {"pattern": pattern, "flavor": "python-re", "captures": sorted(names)}
+    return {"pattern": pattern, "flavor": "python-re", "captures": sorted(names),
+            "example_matched": example is not None}

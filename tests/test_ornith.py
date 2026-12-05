@@ -68,7 +68,46 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(turn.calls[0].arguments["old_text"], "draft")
         self.assertEqual(turn.calls[0].arguments["expected_occurrences"], 2)
         self.assertIn("expected_occurrences 2", requests[0]["messages"][0]["content"])
-        self.assertIn("use the requested literal old_text", requests[1]["messages"][0]["content"])
+        shape = requests[0]["tools"][0]["function"]["parameters"]["properties"]
+        self.assertEqual(shape["old_text"], {"const": "draft"})
+        self.assertIn("rejected before execution", requests[1]["messages"][0]["content"])
+
+    def test_retry_uses_reported_count_after_reading_the_same_file(self):
+        path = "memo.txt"
+        initial = {"action": "replace", "path": path, "old_text": "draft", "new_text": "final",
+                   "expected_occurrences": 1}
+        corrected = {**initial, "expected_occurrences": 3}
+        requests = []
+        replies = iter((("guard", initial), ("observe", {"action": "read", "path": path}),
+                        ("retry", corrected), (None, None)))
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            identifier, arguments = next(replies)
+            if identifier is None:
+                return completion(content="Updated all three matches.")
+            return completion(finish="tool_calls", calls=[{"id": identifier, "type": "function", "function": {
+                "name": "workspace_file", "arguments": json.dumps(arguments),
+            }}])
+
+        def dispatch(call, _):
+            if call.id == "guard":
+                return NativeToolResult(call, "error", {"error": "ToolInputError", "retry_mode": "correct_arguments",
+                                                       "message": "old_text occurrence mismatch: expected 1, found 3"})
+            return NativeToolResult(call, "ok", {"action": call.arguments["action"], "path": path})
+
+        tool = {"type": "function", "function": {"name": "workspace_file", "parameters": {"type": "object"}}}
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            response = list(NativeTurnRuntime(model).run_committed_turn([
+                {"role": "user", "content": "Use workspace file to replace draft with final. Start with a count of "
+                 "one and retry with the observed count after reading the file if the guard fails."},
+            ], tools=[tool], dispatch=dispatch, speak=False, max_tool_rounds=8))
+        self.assertEqual(response[-1].text, "Updated all three matches.")
+        self.assertEqual(requests[2]["tool_choice"], "required")
+        shape = requests[2]["tools"][0]["function"]["parameters"]["properties"]
+        self.assertEqual(shape["path"], {"const": path})
+        self.assertEqual(shape["expected_occurrences"], {"const": 3})
+        self.assertEqual(requests[3]["tool_choice"], "auto")
 
     def test_transcript_is_reused_for_tool_reinjection_and_history(self):
         payloads = []

@@ -24,7 +24,7 @@ phosphor --manual --microphone alsa_input.example --speaker alsa_output.example 
 
 ## Capabilities
 
-The pinned adapter exposes 47 tools in 20 families. The harness adds headlines and a direct Wi-Fi scan. The model starts with clock, approximate current location, system information, arithmetic, web access, and typed tool discovery. Discovery makes the complete catalog available by family and retains each selected family's exact schemas throughout the turn. The catalog includes session memory, shell execution, dedicated terminal sessions, workspace files, web, documents, notes and tasks, MCP, file delivery, browser, desktop, camera, and peripheral tools.
+The pinned adapter exposes 47 tools in 20 families. The harness adds headlines, direct Wi-Fi scanning, and regex compilation. The model starts with clock, approximate current location, system information, arithmetic, web access, and typed tool discovery. Discovery makes the adapter's catalog available by family and retains each selected family's exact schemas throughout the turn. The catalog includes session memory, shell execution, dedicated terminal sessions, workspace files, web, documents, notes and tasks, MCP, file delivery, browser, desktop, camera, and peripheral tools.
 
 The harness preserves typed argument validation, native tool-result messages, and tool execution after the microphone turn commits. The tool server executes under the service user account, listens on loopback, and stores its bearer token in a private file.
 

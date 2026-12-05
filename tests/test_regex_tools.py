@@ -23,3 +23,18 @@ class RegexToolsTests(unittest.TestCase):
     def test_error_receipt_for_duplicate_groups(self):
         part = {"kind": "shape", "value": "AA", "capture": "reference"}
         self.assertEqual(build_regex({"parts": [part, part]})["error"], "ToolInputError")
+
+    def test_sample_spans_preserve_fixed_text_and_reject_matching_errors(self):
+        example = "Ref+[N3] Qty=12 Group=blue Qty=12"
+        result = build_regex({"example": example, "parts": [
+            {"kind": "choice", "span": "blue", "choices": ["blue", "green"]},
+            {"kind": "unsigned_integer", "span": "12", "after": "] Qty=", "capture": "number"},
+            {"kind": "shape", "value": "A0", "span": "N3", "capture": "reference"},
+        ]})
+        self.assertTrue(result["example_matched"])
+        rule = re.compile(result["pattern"])
+        self.assertEqual(rule.fullmatch("Ref+[K8] Qty=5 Group=green Qty=12").groupdict(),
+                         {"reference": "K8", "number": "5"})
+        self.assertIsNone(rule.fullmatch("Ref+[K8] Qty=05 Group=green Qty=12"))
+        wrong = {"example": example, "parts": [{"kind": "shape", "value": "AA", "span": "N3"}]}
+        self.assertIn("does not match the example", build_regex(wrong)["message"])
