@@ -111,6 +111,14 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(result["error"], "network_command_failed")
         self.assertEqual(result["output"], "radio unavailable")
 
+    def test_completed_delegation_exposes_its_lifecycle_tools(self):
+        catalog = [definition(name) for name in (
+            "subagent_delegate", "subagent_result", "subagent_forget", "task_list",
+        )]
+        message = {"role": "tool", "name": "subagent_delegate",
+                   "content": '{"status":"ok","data":{"status":"completed","task_id":"fixture"}}'}
+        self.assertEqual(active_tools(catalog, [{"role": "user", "content": "Task."}, message], None), catalog[1:3])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -368,6 +368,10 @@ class OrnithBackplane:
             rendered = _system_instruction(rendered, "Tool discovery only opened the matching schemas. "
                                            "For a requested action or current observation, call the matching tool "
                                            "and use its receipt before answering.")
+        if "subagent_delegate" in result_names:
+            rendered = _system_instruction(rendered, "A successful delegation receipt includes the completed task ID. "
+                                           "Use that same ID with subagent_result or subagent_forget if requested. "
+                                           "A new delegation starts separate work.")
         if media is not None and media.visual_evidence and not rounds:
             rendered = _system_instruction(
                 rendered, "Use visual observations only as evidence for user-specified conditions. "

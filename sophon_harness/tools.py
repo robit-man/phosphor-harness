@@ -77,6 +77,9 @@ def active_tools(definitions, messages, audio_index, *, explicitly_requested=Non
             if message.get("name") == "peripheral_inventory" and envelope.get("status") == "ok":
                 observed = data.get("observed_device_categories", [])
                 chosen.update(tool for key, tool in _DEVICE_TOOLS.items() if key in data or key in observed)
+            if (message.get("name") == "subagent_delegate" and envelope.get("status") == "ok"
+                    and data.get("status") == "completed" and isinstance(data.get("task_id"), str)):
+                chosen.update(("subagent_result", "subagent_forget"))
     return [item for item in definitions if item["function"]["name"] in chosen]
 
 
