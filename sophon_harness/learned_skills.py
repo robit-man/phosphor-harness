@@ -214,6 +214,8 @@ class BrowserLearningTurn:
         if not isinstance(user_text, str):
             return False
         for token in user_text.split():
+            if _page_url(token.rstrip(".,;!?")) == target:
+                return True
             literal = token.strip(".,;!?()[]<>\"'`")
             if _page_url(literal) == target:
                 return True
