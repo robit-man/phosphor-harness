@@ -195,6 +195,24 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(budgets, [160, 320])
         self.assertEqual([call.id for call in turn.calls], ["complete"])
 
+    def test_explicit_calculator_request_keeps_native_args_and_excludes_other_schemas(self):
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(finish="tool_calls", calls=[{"id": "user_selected", "type": "function", "function": {
+                "name": "safe_math_eval", "arguments": '{"expression":"13 * 17"}',
+            }}])
+
+        tools = [{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+                 for name in ("safe_math_eval", "get_current_time")]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model.complete_turn([{"role": "user", "content": "Use the calculator to multiply 13 by 17."}],
+                                       tools=tools, max_new_tokens=160, cancelled=Event())
+        self.assertEqual(requests[0]["tool_choice"], "required")
+        self.assertEqual([schema["function"]["name"] for schema in requests[0]["tools"]], ["safe_math_eval"])
+        self.assertEqual(turn.calls[0].arguments, {"expression": "13 * 17"})
+
     def test_native_image_survives_tool_continuation(self):
         payloads = []
         image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,cGl4ZWxz"}}

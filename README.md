@@ -121,6 +121,8 @@ Use `location --file /path/to/location.json` with the same CLI options to provid
 
 Tool failures retain the executor's reason, exit code, or approved alternatives. The model can correct invalid arguments or choose an indicated capability. A transient read can repeat the exact request once. A rejected schema is repaired before dispatch.
 
+An explicit request naming a registered tool exposes that tool for the current turn. Clear requests to use a supported read-only tool require a native call with validated arguments. When that tool returns a capability error, the harness presents its suggested alternatives and typed discovery for the remainder of the recovery.
+
 The voice profile accepts `tool_timeout_s` for longer calls. A transport timeout may leave the outcome unknown, so verify command effects before requesting another execution.
 
 ## Verification on Jetson AGX Orin

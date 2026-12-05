@@ -20,7 +20,7 @@ from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCal
 from training_suite.sophon_speech import validate_speech_text
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
-from .tools import VOICE_TOOL_ROUNDS, active_tools, current_turn
+from .tools import VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tool
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
 FAILURE_INSTRUCTIONS = (
@@ -30,6 +30,7 @@ FAILURE_INSTRUCTIONS = (
     "independent permitted tool when appropriate. Respect access controls. "
     "Speak plain text and omit URLs, markup, and command syntax."
 )
+_EXPLICIT_READ_ONLY = {"safe_math_eval", "scan_wifi_networks", "get_current_time", "get_system_snapshot", "capture_view"}
 
 
 @dataclass
@@ -259,6 +260,8 @@ class OrnithBackplane:
                 if cancelled.is_set():
                     return None
                 turn = validate_visible_turn(self._decode(message, tools))
+                if require_tool and not turn.calls:
+                    raise ValueError("the requested tool call was omitted")
                 for call in turn.calls:
                     validate_visible_turn(NativeAssistantTurn(json.dumps(call.arguments), ()))
                     validator = Draft202012Validator(schemas[call.name], registry=Registry())
@@ -310,14 +313,21 @@ class OrnithBackplane:
             else:
                 message.pop("tool_calls", None)
             rendered.append(message)
-        allowed = active_tools(tools or [], messages, audio_index)
         current = current_turn(messages, audio_index)
         rounds = [entry["tool_calls"] for entry in current if entry.get("tool_calls")]
+        request = next((message["content"] for message in reversed(rendered) if message["role"] == "user"), None)
+        named = requested_tool(tools or [], request)
+        allowed = active_tools(tools or [], messages, audio_index, explicitly_requested=named)
+        first_sentence = re.split(r"[.!?](?:\s|$)", request, maxsplit=1)[0] if named else ""
+        named_read = (named in _EXPLICIT_READ_ONLY and not rounds and not re.search(
+            r"\b(?:if|unless|whether)\b", first_sentence, re.I,
+        ) and not (media is not None and media.visual_evidence))
         empty_results = Counter()
         result_names = set()
         failed_calls = {}
         password_prompts = set()
         discovery_succeeded = False
+        recovery_tools = set()
         for entry in current:
             if entry["role"] == "tool":
                 envelope = json.loads(entry["content"])
@@ -329,9 +339,13 @@ class OrnithBackplane:
                         password_prompts.add(handle)
                 if envelope.get("status") == "error" and isinstance(data, dict):
                     failed_calls[entry["tool_call_id"]] = data.get("retry_mode")
+                    if entry["name"] == named and data.get("retry_mode") == "change_capability":
+                        recovery_tools.update(data.get("alternative_tools", ()))
                 if entry["name"] == "tool_search":
                     discovery_succeeded |= bool(envelope.get("status") == "ok" and isinstance(data, dict)
                                                 and data.get("available_tools"))
+                    if recovery_tools and isinstance(data, dict) and data.get("allowlisted_only") is True:
+                        recovery_tools.update(data.get("available_tools", ()))
                     continue
                 result_names.add(entry["name"])
                 if envelope.get("status") == "ok" and isinstance(data, dict) and data.get("results") == []:
@@ -359,9 +373,13 @@ class OrnithBackplane:
                 rendered, "Use visual observations only as evidence for user-specified conditions. "
                 "When the user's request requires a tool, emit its native call before reporting a result.",
             )
+        if named_read:
+            allowed = [tool for tool in allowed if tool["function"]["name"] == named]
+        elif recovery_tools:
+            allowed = [tool for tool in allowed if tool["function"]["name"] in recovery_tools | {"tool_search"}]
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
-            require_tool=media is not None and media.visual_requires_tool and not rounds,
+            require_tool=named_read or (media is not None and media.visual_requires_tool and not rounds),
         )
         if turn is None:
             return None
