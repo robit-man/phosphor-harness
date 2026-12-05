@@ -26,7 +26,7 @@ from training_suite.sophon_speech import validate_speech_text
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .regex_tools import tighten_quoted_escapes
-from .speak_thinking import ProgressChatStream
+from .speak_thinking import ProgressChatStream, TOOL_NAME as THINKING_TOOL
 from .tools import FILE_TOOL_ROUNDS, VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
@@ -37,6 +37,27 @@ FAILURE_INSTRUCTIONS = (
     "For needs_location, ask for an updated location. For report_failure, state what failed or use an "
     "independent permitted tool when appropriate. Respect access controls. "
     "Speak plain text and omit URLs, markup, and command syntax."
+)
+# Adapted from the pinned Qwen Omni Adapters live-call system prompt.
+_VOICE_GUIDANCE = (
+    "Speak naturally to the person in the current exchange and answer their latest words directly. "
+    "Use acoustic observations as context when they matter to the request. Keep everyday replies to one or two "
+    "short sentences. Use supplied tools to carry out requested actions on this device. Treat those schemas as "
+    "executable capabilities. Check the tool result before reporting an outcome, and use any failure receipt "
+    "to recover or explain the blocker."
+)
+_REASONING_SETTING_GUIDANCE = (
+    "This voice interface can play the local model's live reasoning through a separate channel. "
+    "Requests to make that stream audible or available are requests about a supported device setting. "
+    "Use the speak-thinking tool to change or check that setting and acknowledge its result. The runtime handles "
+    "the audio stream. When the user wants an explanation of an answer, give the explanation in ordinary speech."
+)
+_BROWSER_GUIDANCE = (
+    "For work in the visible browser, use browser_interact to navigate or inspect the current page. "
+    "Use a URL supplied by the user or obtained from a search result. Choose controls using the returned page "
+    "snapshot or element IDs, and inspect the browser receipt after acting. Use web search or fetch for "
+    "reference facts and current conditions, then verify the relevant result at its source. Use the headlines "
+    "tool for news coverage."
 )
 _EXPLICIT_READ_ONLY = {"safe_math_eval", "scan_wifi_networks", "get_current_time", "get_system_snapshot", "capture_view"}
 _FILE_TOOLS = {"shell", "workspace_file", "regex_build", "regex_example", "regex_infer_fields", "regex_save"}
@@ -118,6 +139,7 @@ class AudioTurn:
     image: dict | None = None
     visual_evidence: str | None = None
     visual_requires_tool: bool = False
+    audio_observation: str = ""
 
 
 def image_part(path) -> dict:
@@ -401,6 +423,7 @@ class OrnithBackplane:
         self.transport = transport
         self._cancel = ContextVar("ornith_cancel", default=None)
         self._progress = ContextVar("ornith_progress", default=None)
+        self._diagnostics = ContextVar("ornith_diagnostics", default=None)
 
     def __enter__(self):
         return self
@@ -409,14 +432,16 @@ class OrnithBackplane:
         self.client.close()
 
     @contextmanager
-    def interruptible(self, cancelled, *, progress=None):
+    def interruptible(self, cancelled, *, progress=None, diagnostics=None):
         token = self._cancel.set(cancelled)
         progress_token = self._progress.set(progress)
+        diagnostics_token = self._diagnostics.set(diagnostics)
         try:
             yield
         finally:
             self._cancel.reset(token)
             self._progress.reset(progress_token)
+            self._diagnostics.reset(diagnostics_token)
 
     @staticmethod
     async def _wait_connection(awaitable, cancelled):
@@ -477,6 +502,7 @@ class OrnithBackplane:
 
     def _chat(self, messages, *, max_tokens, narrate_progress=False, **options):
         progress = self._progress.get() if narrate_progress else None
+        diagnostics = self._diagnostics.get() if narrate_progress else None
         if progress is not None:
             options["chat_template_kwargs"] = {**options.get("chat_template_kwargs", {}), "enable_thinking": True}
             options.setdefault("reasoning_budget_tokens", 64)
@@ -486,6 +512,9 @@ class OrnithBackplane:
                     "model": self.model, "messages": messages, "max_tokens": max_tokens,
                     "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, **options,
                 }
+                if diagnostics is not None:
+                    diagnostics(tools=[tool["function"]["name"] for tool in payload.get("tools", ())],
+                                tool_choice=payload.get("tool_choice"), streaming=progress is not None)
                 response = (self._stream_chat(payload, progress) if progress is not None else
                             self._post("/v1/chat/completions", json=payload))
                 if not _context_rejected(response):
@@ -571,8 +600,7 @@ class OrnithBackplane:
             return
         evidence = self._recognize(turn.pcm)
         turn.user_text = _spoken_extensions(evidence["speech_transcript"])
-        if observation := evidence["audio_observation"]:
-            turn.user_text += f"\n\nBackground sounds: {observation}"
+        turn.audio_observation = evidence["audio_observation"]
         turn.pcm = b""
 
     def _visual_observation(self, image, question):
@@ -636,6 +664,10 @@ class OrnithBackplane:
                                replacement=None, dictated_content=None, require_stdin=False):
         options = {"tools": tools, "tool_choice": "required" if require_tool else "auto"} if tools else {}
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
+        if THINKING_TOOL in schemas:
+            rendered = _system_instruction(rendered, _REASONING_SETTING_GUIDANCE)
+        if "browser_interact" in schemas:
+            rendered = _system_instruction(rendered, _BROWSER_GUIDANCE)
         file_work = bool(_FILE_TOOLS.intersection(schemas))
         if file_work:
             rendered = _system_instruction(rendered, _FILE_TOOL_INSTRUCTIONS)
@@ -730,10 +762,13 @@ class OrnithBackplane:
         rounds = [entry["tool_calls"] for entry in current if entry.get("tool_calls")]
         requests = [message["content"] for message in rendered if message["role"] == "user"]
         request = requests[-1] if requests else None
-        spoken_request = request.partition("\n\nBackground sounds:")[0] if request and media and not media.visual_evidence else request
-        if (spoken_request and _DIRECT_DATE.fullmatch(spoken_request.strip().replace("’", "'").rstrip(" .?!"))
+        if (request and _DIRECT_DATE.fullmatch(request.strip().replace("’", "'").rstrip(" .?!"))
                 and any(tool["function"]["name"] == "get_current_time" for tool in tools or ())):
             return _current_date_turn(current)
+        if media is not None and audio_index is not None:
+            if media.audio_observation:
+                rendered[audio_index]["content"] += "\n\nAcoustic observation: " + json.dumps(media.audio_observation)
+            rendered = _system_instruction(rendered, _VOICE_GUIDANCE)
         named_tools = requested_tools(tools or [], request)
         recall_requested = bool(request and _RECALL_REQUEST.search(request) and not rounds
                                 and any(tool["function"]["name"] == "episodic_search" for tool in tools or ()))

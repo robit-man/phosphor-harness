@@ -8,11 +8,9 @@ import unittest
 from unittest.mock import patch
 
 import httpx
-import numpy as np
 
 from sophon_harness.speak_thinking import (
-    LiveReasoningSpeech, ProgressChatStream, ProgressPCM, SPEAK_THINKING_TOOL, playback_speed, read_setting,
-    write_setting,
+    LiveReasoningSpeech, ProgressChatStream, SPEAK_THINKING_TOOL, read_setting, write_setting,
 )
 
 
@@ -55,14 +53,6 @@ class ThinkingVoiceTests(unittest.TestCase):
             {"id": "call-a", "type": "function", "function": {"name": "get_current_time", "arguments": "{}"}},
         ])
 
-    def test_pace_and_gain_affect_the_playback_samples(self):
-        raw = np.array([10000, 10000, -10000, -10000] * 250, dtype="<i2").tobytes()
-        slow = np.frombuffer(ProgressPCM(playback_speed(8)).convert(raw), dtype="<i2")
-        fast = np.frombuffer(ProgressPCM(playback_speed(24)).convert(raw), dtype="<i2")
-        self.assertLess(len(fast), len(slow))
-        self.assertLess(max(abs(fast)), 6000)
-        self.assertGreater(playback_speed(24), playback_speed(8))
-
     def test_live_reasoning_uses_talker_voice_and_cancels_the_session(self):
         received = Event()
 
@@ -102,7 +92,7 @@ class ThinkingVoiceTests(unittest.TestCase):
             reasoning.feed("<tool_call>", 18)
             reasoning.feed("Values inside the structured call.", 18)
             self.assertTrue(received.wait(timeout=2))
-            self.assertTrue(reasoning.next_frame())
+            self.assertEqual(reasoning.next_frame(), b"\x00\x02" * 512)
             self.assertTrue(reasoning.thread.is_alive())
         finally:
             cancelled.set()

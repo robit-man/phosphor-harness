@@ -62,7 +62,8 @@ with ExitStack() as stack:
 PY
 mkdir -p "$state/workspace"
 start "$tools_python" -m sophon_harness.portal_server \
-    --adapters "$sources/qwen_omni_adapters" --state "$state" --workspace "$state/workspace" "${camera[@]}"
+    --adapters "$sources/qwen_omni_adapters" --state "$state" --workspace "$state/workspace" \
+    --backplane-url http://127.0.0.1:18215 "${camera[@]}"
 ready http://127.0.0.1:18214/api/status "${pids[-1]}" 401
 if (( ${#jetson_args[@]} )); then export GGML_CUDA_DISABLE_GRAPHS=1; fi
 start "$llama" --model "$weights/backplane/model-q4_k_m.gguf" --mmproj "$weights/backplane/mmproj-bf16.gguf" \
@@ -74,10 +75,13 @@ ready http://127.0.0.1:18215/health "${pids[-1]}"
 start "$talker_python" -m sophon_harness.talker --source "$sources/sophon_realtime" \
     --speech-weights "$weights/speech" "${jetson_args[@]}"
 ready http://127.0.0.1:18213/health "${pids[-1]}"
+audio_devices=()
+if [[ -n "$microphone" ]]; then audio_devices+=(--source "$microphone"); fi
+if [[ -n "$speaker" ]]; then audio_devices+=(--sink "$speaker"); fi
 start "$voice_python" -m sophon_harness.cli --token-file "$state/portal.token" \
     voice --suite "$sources/fine_tuning_suite" --profile "$profile" --ornith-url http://127.0.0.1:18215 \
     --ornith-model phosphor --vad "$sources/sophon_realtime/e2e/config/silero_vad.onnx" \
-    --source "$microphone" --sink "$speaker" --channels "$channels" --channel "$channel" --ready-file "$state/voice.ready"
+    "${audio_devices[@]}" --channels "$channels" --channel "$channel" --ready-file "$state/voice.ready"
 wait -n
 # A worker exiting normally is also a service failure when it was meant to stay up.
 exit 1

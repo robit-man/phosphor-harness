@@ -4,7 +4,7 @@ A Linux microphone and speaker harness with interchangeable Ornith 1.5 9B and na
 
 ## Quickstart
 
-Run this in your Linux desktop session. Phosphor detects the GPU and system audio devices, installs the runtime, downloads and verifies the roughly 12 GB [Phosphor weight bundle](https://huggingface.co/cudabenchmarktest/Phosphor), and starts a user service. Speak when the command says it is listening.
+Run this in your Linux desktop session. Phosphor detects the GPU and system audio devices, installs the runtime, downloads and verifies the roughly 12 GB weight bundle, and starts a duplex user service. Speak when the command says it is listening. [Phosphor weight bundle](https://huggingface.co/cudabenchmarktest/Phosphor)
 
 ```bash
 npx --yes phosphor-harness
@@ -107,13 +107,17 @@ Speak into the microphone and pause for a response. Capture rearms after a short
 
 The 9B profile accepts `"duplex": true` or `--duplex` for spoken interruptions. The microphone remains open through generation and playback. The harness uses a private PulseAudio echo-cancelled source and sink and keeps the configured system defaults. Use `--echo-cancelled-input` when an external echo canceller or isolated audio route already supplies the input.
 
-Automatic capture prefers a connected ReSpeaker and checks the actual PulseAudio stream route. The harness reconnects when the device disappears and rebinds a diverted capture stream. Use `--source` to select a specific device. Duplex playback buffers 500 ms of PCM by default. Set `playback_prebuffer_ms` in the profile to tune the startup buffer. An interruption clears buffered speech.
+Automatic capture prefers a connected ReSpeaker and checks the actual PulseAudio stream route. The harness reconnects when the device disappears and rebinds a diverted capture stream. Use `--source` to select a specific device. Each normal duplex speech segment accumulates 900 ms of PCM or a complete shorter segment before playback. Playback refills that buffer when synthesis runs behind. Set `playback_prebuffer_ms` to tune it. An interruption clears queued speech.
 
 Duplex mode uses the pinned acoustic session's draft and commit controls. Speech that resumes before commit revises the draft with the retained audio. A barge-in cancels the active response, clears queued playback, and captures the new speech. An early interruption can merge the utterances before any tool starts. Tools and audible output wait for the committed turn. This profile uses Silero speech boundaries with the current backplane. The original speech model's learned turn and backchannel classification requires separate qualification.
 
 Set `"episodic_memory": true` in the duplex profile and run the local tool portal with `--episodic-memory`. Use `--episodic-memory-root` to point at the existing adapter's private owner store. The portal retains committed transcripts, spoken replies, and tool receipt summaries through the adapter's episode recorder. Natural recall requests search that store. An optional `--episodic-embeddings-cpu` mode uses the configured local Ollama embedding model on CPU for semantic retrieval.
 
-With duplex enabled, ask the model to enable or disable spoken reasoning. The model calls `speak-thinking` to save the setting across restarts. When enabled, the harness sends plain text from the local model's structured reasoning stream to the same Talker and configured voice. The audio plays at a higher pitch and speed, paced by the measured token rate. Spoken reasoning is off by default. A ready reply or spoken interruption cancels its Talker session and discards queued audio. Final replies use the configured normal voice and rate.
+With duplex enabled, ask the model to enable or disable spoken reasoning. The model calls `speak-thinking` to save the setting across restarts. When enabled, the harness sends plain text from the local model's structured reasoning stream to the same Talker and configured voice. Reasoning plays at normal tempo, 4.5 semitones lower and 14 dB quieter. Set `reasoning_prebuffer_ms` to tune the 1,200 ms startup and recovery buffer. Spoken reasoning is off by default. A ready reply or spoken interruption cancels its Talker session and discards queued audio. Final replies use the configured normal voice and rate.
+
+Set `"log_voice_diagnostics": true` in a duplex profile to log the committed transcript, acoustic observation, tool names sent to the model, tool-choice mode, and final reply text. The events carry a shared generation number. The diagnostic events exclude terminal password turns and live reasoning text.
+
+For deployed-service acceptance runs, `"live_validation_audio": true` enables a local PCM socket under a private temporary directory. Feed 16 kHz mono PCM to the endpoint and frame size in the `voice_validation_ready` event. The running service handles each fixture through its regular acoustic bridge, model, tools, and speaker. Record a physical microphone check separately. Leave the setting off for normal use.
 
 With the 9B profile, add `--image /path/to/image.png` to attach the current contents of a JPEG or PNG file at commit. The vision projector receives the image pixels alongside the transcribed request. The backplane carries the resulting visual evidence through that turn's structured tool calls. Keep the image at or below 8 MiB.
 
@@ -127,7 +131,7 @@ The tool server can enable local cameras with `--camera`. The automatic setup en
 
 Use `attach /path/to/document.pdf` with the same CLI options to index an operator-selected document in the current voice session. Attach an audio or video file the same way to use the adapter's media inspection tools. These tools report observed media metadata. Native image input uses `voice --image`.
 
-Use `location --file /path/to/location.json` with the same CLI options to provide approximate location to the current session. A location object can contain a city, region, and country. Use `location --clear` to remove it. The tool reports unavailable when the session has no location.
+When Chromium and the lookup provider are available, the location tool estimates the system's city, region, country, and time zone. It reports approximate precision and excludes the IP address from its output. Use `location --file /path/to/location.json` with the same CLI options to provide a session override with a city, region, and country. Use `location --clear` to remove the override. The tool reports unavailable when neither source provides a result.
 
 Tool failures retain the executor's reason, exit code, or approved alternatives. The model can correct invalid arguments or choose an indicated capability. A transient read can repeat the exact request once. A failed shell verification can be repeated once per verified file change. When the request explicitly calls for a recheck, the harness offers the exact verifier as the next native call. An explicit request for the shell's `stdin` field makes that field required. A redundant leading literal `printf` is removed when it supplies the same input. A rejected schema is repaired before dispatch.
 

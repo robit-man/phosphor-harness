@@ -15,7 +15,8 @@ NEWS_TOOL = {
     "type": "function",
     "function": {
         "name": "get_news_headlines",
-        "description": "Read current news headlines with source and publication time. Omit query for top news.",
+        "description": "Read current news headlines with source and publication time. Omit query for top news. "
+                       "For current conditions or reference facts, use web search or fetch instead.",
         "parameters": {
             "type": "object", "additionalProperties": False,
             "properties": {

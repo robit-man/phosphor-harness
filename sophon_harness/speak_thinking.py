@@ -10,9 +10,11 @@ from threading import Thread
 import time
 
 TOOL_NAME = "speak-thinking"
+REASONING_PITCH_SEMITONES = -4.5
+REASONING_GAIN_DB = -14
 SPEAK_THINKING_TOOL = {"type": "function", "function": {
     "name": TOOL_NAME,
-    "description": "Control whether the device speaks its live reasoning aloud at an accelerated rate. "
+    "description": "Control whether the device speaks its live reasoning aloud in a lower-pitched voice. "
                    "Use enabled true or false to change the persistent setting on the user's request. "
                    "Omit enabled to read the setting. Normal replies keep their regular voice and speed.",
     "parameters": {"type": "object", "properties": {"enabled": {"type": "boolean"}},
@@ -95,34 +97,6 @@ class ProgressChatStream:
         return {"choices": [{"finish_reason": self.finish_reason, "message": message}]}
 
 
-def playback_speed(tokens_per_second):
-    return min(2.1, max(1.12, 1 + tokens_per_second / 32))
-
-
-class ProgressPCM:
-    """Lower the cue bandwidth and raise pitch and tempo as frames arrive."""
-
-    gain = 10 ** (-5 / 20)
-
-    def __init__(self, speed):
-        self.step = speed / 2  # Pair 24 kHz source samples, then resample to 24 kHz.
-        self.position = 0.0
-        self.carry = b""
-
-    def convert(self, pcm):
-        import numpy as np
-
-        pcm = self.carry + pcm
-        end = len(pcm) & ~3
-        self.carry = pcm[end:]
-        samples = np.frombuffer(pcm[:end], dtype="<i2").reshape(-1, 2).mean(axis=1)
-        if not len(samples):
-            return b""
-        positions = np.arange(self.position, len(samples), self.step)
-        self.position += len(positions) * self.step - len(samples)
-        return (np.interp(positions, np.arange(len(samples)), samples) * self.gain).astype("<i2").tobytes()
-
-
 class LiveReasoningSpeech:
     """Stream plain reasoning spans through a separate session on the same Talker."""
 
@@ -130,16 +104,12 @@ class LiveReasoningSpeech:
         self.rate = 0.0
         self.cancelled = cancelled
         self.text = Queue(maxsize=8)
-        self.audio = Queue(maxsize=12)
+        self.audio = Queue(maxsize=32)
         self.pending_text = ""
         self.blocked_by_markup = False
         self.failed = False
         self.started = None
         self.thread = Thread(target=self._synthesize, args=(speech, language), daemon=True)
-
-    @property
-    def speed(self):
-        return playback_speed(self.rate)
 
     def feed(self, fragment, rate):
         if self.cancelled.is_set() or self.blocked_by_markup:
@@ -151,9 +121,9 @@ class LiveReasoningSpeech:
             self.pending_text = ""
             return
         self.pending_text += fragment
-        if self.pending_text.rstrip().endswith((".", "!", "?", "。", "！", "？")):
+        if len(self.pending_text) >= 26 and self.pending_text.rstrip().endswith((".", "!", "?", "。", "！", "？")):
             end = len(self.pending_text)
-        elif len(self.pending_text) >= 24:
+        elif len(self.pending_text) >= 48:
             end = max(self.pending_text.rfind(" "), self.pending_text.rfind("\n")) + 1
             if not end and len(self.pending_text) >= 48:
                 end = len(self.pending_text)
@@ -177,7 +147,6 @@ class LiveReasoningSpeech:
         from training_suite.sophon_speech import SophonSpeechError
 
         language = language.lower().split("-")[0]
-        converter = ProgressPCM(self.speed)
         try:
             with speech.connect() as socket:
                 voice = speech.voice or f"brand_{language}"
@@ -205,8 +174,7 @@ class LiveReasoningSpeech:
                             else:
                                 raise ValueError("unexpected reasoning speech event")
                         elif ready and frame and len(frame) % 2 == 0:
-                            converter.step = self.speed / 2
-                            self.audio.put_nowait(converter.convert(frame))
+                            self.audio.put_nowait(frame)
                 finally:
                     with suppress(Exception):
                         socket.send('{"type":"cancel"}')

@@ -21,6 +21,7 @@ from .wifi import WIFI_SCAN_TOOL, wifi_observation
 CORE_TOOLS = (
     "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
     "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
+    "browser_interact",
     THINKING_TOOL,
 )
 VOICE_TOOL_ROUNDS = 6

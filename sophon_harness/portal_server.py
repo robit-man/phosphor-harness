@@ -6,12 +6,16 @@ import argparse
 import base64
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 import secrets
 import sys
 from unittest.mock import patch
+from urllib.parse import urlsplit
 from uuid import UUID
+
+import httpx
 
 from .speak_thinking import read_setting, write_setting
 from .terminal_input import terminal_with_spoken_input
@@ -34,13 +38,51 @@ def read_token(path: Path, *, create: bool = False) -> str:
     return token
 
 
+class _BackplaneChatTransport(httpx.BaseTransport):
+    """Translate local adapter helper requests to the resident backplane."""
+
+    def __init__(self, url):
+        address = urlsplit(url)
+        if (address.scheme != "http" or address.hostname not in {"127.0.0.1", "::1", "localhost"}
+                or address.path not in {"", "/"} or address.username or address.query or address.fragment):
+            raise ValueError("the native helper requires a local backplane address")
+        self.client = httpx.Client(base_url=url, timeout=80, trust_env=False)
+
+    def close(self):
+        self.client.close()
+
+    def handle_request(self, request):
+        if request.method != "POST" or request.url.path != "/api/chat":
+            return httpx.Response(404, json={"error": "unknown local helper route"})
+        try:
+            incoming = json.loads(request.content)
+            options = incoming.get("options") or {}
+            limit = options.get("num_predict", 1024)
+            payload = {"messages": incoming["messages"], "max_tokens": limit if type(limit) is int and limit > 0 else 1024,
+                       "temperature": options.get("temperature", 0), "stream": False,
+                       "chat_template_kwargs": {"enable_thinking": False}}
+            for field in ("response_format", "tools", "tool_choice"):
+                if field in incoming:
+                    payload[field] = incoming[field]
+            response = self.client.post("/v1/chat/completions", json=payload)
+            if not response.is_success:
+                return httpx.Response(502, json={"error": "the local backplane rejected the helper request"})
+            result = response.json()
+            message = result["choices"][0]["message"]
+            return httpx.Response(200, json={"model": result.get("model"), "message": {
+                key: message[key] for key in ("role", "content", "tool_calls") if key in message}, "done": True})
+        except (httpx.HTTPError, KeyError, TypeError, ValueError, IndexError, AttributeError):
+            return httpx.Response(502, json={"error": "the local backplane could not complete the helper request"})
+
+
 def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: bool,
              camera_devices: tuple[str, ...] = (), helper_url: str | None = None,
              episodic_memory: bool = False, episodic_root: Path | None = None,
-             episodic_embeddings_cpu: bool = False, host_cameras=None):
+             episodic_embeddings_cpu: bool = False, host_cameras=None, backplane_url: str | None = None):
     sys.path.insert(0, str(checkout))
     sys.path.insert(0, str(checkout / "src"))
     from flask import abort, jsonify, request
+    from harness.location import BrowserLocationProvider
     from portal.app import PortalConfig, create_app
     from portal.documents import DocumentError, MAX_DOCUMENT_BYTES, SessionDocumentStore
     from portal.episodic_memory import MemoryCapture
@@ -48,6 +90,12 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
     from portal.tools import SessionLocationStore, SessionWorkspaceStore, ToolInputError
 
     token = read_token(state / "portal.token", create=True)
+    owner = hashlib.sha256(b"omni-voice-session\0" + token.encode()).hexdigest()
+    adapter_client = None
+    if helper_url is None and backplane_url is not None:
+        helper_origin = "http://127.0.0.1:9"
+        helper_url = helper_origin + "/api/chat"
+        adapter_client = httpx.Client(mounts={helper_origin: _BackplaneChatTransport(backplane_url)})
     profile = PortalConfig(
         adapter_url=helper_url or "http://127.0.0.1:9/api/chat",
         adapter_health_url="", comprehension_health_url="", tts_health_url="",
@@ -62,12 +110,16 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
     documents = SessionDocumentStore(ttl_s=profile.session_log_ttl_s)
     session_workspace = SessionWorkspaceStore(ttl_s=profile.session_log_ttl_s)
     terminals = terminal_with_spoken_input(TerminalStore, TerminalError)
+    browser_location = BrowserLocationProvider()
+    browser_locations = SessionLocationStore()
+    browser_location.start()
+
     class ReportedLocations(SessionLocationStore):
         @staticmethod
         def describe(location):
             if not location["available"]:
                 return {
-                    **location, "reason": "No approximate location has been supplied for this voice session.",
+                    **location, "reason": "No approximate location is available for this voice session.",
                     "next_action": "Ask the user to supply their approximate current location.",
                 }
             return {
@@ -82,7 +134,12 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
             return self.describe(super().set(session_id, payload))
 
         def get(self, session_id):
-            return self.describe(super().get(session_id))
+            manual = super().get(session_id)
+            if not manual["available"] and session_id == owner:
+                automatic = browser_location.get()
+                if automatic:
+                    return browser_locations.set(session_id, automatic)
+            return self.describe(manual)
 
     locations = ReportedLocations()
     # The pinned portal constructs this store during app initialization. Share
@@ -91,14 +148,15 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         from harness.camera import CameraSet
 
         host_cameras = CameraSet(_candidates=list(camera_devices)) if camera_devices else CameraSet.discover()
+    adapter_root = os.environ.get("OMNI_REPO_ROOT") or str(checkout)
     with (
+        patch.dict(os.environ, {"OMNI_REPO_ROOT": adapter_root}),
         patch("portal.app.SessionDocumentStore", return_value=documents),
         patch("portal.tools.SessionLocationStore", return_value=locations),
         patch("portal.tools.SessionWorkspaceStore", return_value=session_workspace),
         patch("portal.tools.TerminalStore", return_value=terminals),
     ):
-        app = create_app(profile, host_cameras=host_cameras)
-    owner = hashlib.sha256(b"omni-voice-session\0" + token.encode()).hexdigest()
+        app = create_app(profile, client=adapter_client, host_cameras=host_cameras)
     memory = app.extensions.get("episodic_memory")
     if memory is not None:
         search_hybrid = memory.search
@@ -309,6 +367,7 @@ def main() -> None:
     parser.add_argument("--episodic-memory-root", type=Path, help="Reuse the local adapter's episodic memory store")
     parser.add_argument("--episodic-embeddings-cpu", action="store_true", help="Use the local Ollama CPU embedding worker for recall")
     parser.add_argument("--helper-url", help="Optional operator-configured Ollama-style text endpoint")
+    parser.add_argument("--backplane-url", help="Reuse the resident llama-server for adapter helper requests")
     args = parser.parse_args()
     if args.camera_device and not args.camera:
         parser.error("--camera-device requires --camera")
@@ -321,7 +380,8 @@ def main() -> None:
     app = make_app(args.adapters.resolve(strict=True), state, workspace,
                    enable_camera=args.camera, camera_devices=tuple(args.camera_device),
                    helper_url=args.helper_url, episodic_memory=args.episodic_memory,
-                   episodic_root=args.episodic_memory_root, episodic_embeddings_cpu=args.episodic_embeddings_cpu)
+                   episodic_root=args.episodic_memory_root, episodic_embeddings_cpu=args.episodic_embeddings_cpu,
+                   backplane_url=args.backplane_url)
     print(f"Qwen Omni tool API listening at 127.0.0.1:{args.port}", flush=True)
     serve(app, host="127.0.0.1", port=args.port, threads=4)
 

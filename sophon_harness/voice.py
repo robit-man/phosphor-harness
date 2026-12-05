@@ -37,7 +37,7 @@ _MARKER = re.compile(r"\ufdd0([0-9]+)\ufdd1")
 
 
 def log(**fields):
-    print(json.dumps(fields), flush=True)
+    print(json.dumps(fields) + "\n", end="", flush=True)
 
 
 class SpeechDetector:
@@ -211,6 +211,19 @@ def start_player(sink):
     )
 
 
+def start_reasoning_player(sink):
+    from .speak_thinking import REASONING_GAIN_DB, REASONING_PITCH_SEMITONES
+
+    sample_rate = 24_000
+    lower_rate = round(sample_rate * 2 ** (REASONING_PITCH_SEMITONES / 12))
+    filters = f"asetrate={lower_rate},aresample={sample_rate},atempo={sample_rate / lower_rate:.8f},volume={REASONING_GAIN_DB}dB"
+    return subprocess.Popen([
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0",
+        "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0", "-af", filters,
+        "-f", "pulse", "-device", sink, "-buffer_duration", "80", "-name", "Phosphor reasoning", "reasoning",
+    ], stdin=subprocess.PIPE)
+
+
 def password_status(pcm, pending, runtime, tools):
     handle, deadline = pending
     if time.monotonic() > deadline:
@@ -371,7 +384,7 @@ def run_voice(args, profile, backplane, embed, metadata):
             vad = SpeechDetector(args.vad)
             run_microphone(args.source, args.sink, args.channels, args.channel, vad, profile, runtime, embed, tools,
                            start_player, lambda pcm, pending: password_status(pcm, pending, runtime, tools),
-                           log, listening, with_aec=not args.echo_cancelled_input)
+                           log, listening, reasoning_player=start_reasoning_player, with_aec=not args.echo_cancelled_input)
             return
         source = args.source or subprocess.check_output(["pactl", "get-default-source"], text=True).strip()
         sink = args.sink or subprocess.check_output(["pactl", "get-default-sink"], text=True).strip()

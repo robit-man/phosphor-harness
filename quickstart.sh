@@ -147,9 +147,9 @@ check_python "$python" || fail "Python 3.10–3.12 with venv is required"
 
 if [[ "$prepare" == no ]]; then
     systemctl --user list-units --no-legend >/dev/null || fail "log in to a Linux session with a systemd user manager"
-    microphone=${microphone:-$(pactl get-default-source)}
-    speaker=${speaker:-$(pactl get-default-sink)}
-    [[ -n "$microphone" && "$microphone" != *.monitor && -n "$speaker" ]] ||
+    detected_microphone=${microphone:-$(pactl get-default-source)}
+    detected_speaker=${speaker:-$(pactl get-default-sink)}
+    [[ -n "$detected_microphone" && "$detected_microphone" != *.monitor && -n "$detected_speaker" ]] ||
         fail "choose a microphone and speaker in system audio settings, or specify them with --manual"
     if [[ -z "$channels" ]]; then
         channels=$(pactl -f json list sources | "$python" -c '
@@ -158,11 +158,12 @@ for source in json.load(sys.stdin):
     if source["name"] == sys.argv[1]:
         print(len(source["channel_map"].split(",")))
         break
-' "$microphone")
+' "$detected_microphone")
     fi
     [[ "$channels" =~ ^[1-9][0-9]?$ && "$channel" =~ ^(0|[1-9][0-9]?)$ ]] &&
         (( channels <= 32 && channel < channels )) || fail "could not determine an input channel for $microphone"
-    printf 'Using microphone %s, channel %s of %s, and speaker %s\n' "$microphone" "$channel" "$channels" "$speaker"
+    printf 'Detected microphone %s, channel %s of %s, and speaker %s\n' \
+        "$detected_microphone" "$channel" "$channels" "$detected_speaker"
 fi
 
 mkdir -p "$root"
@@ -175,7 +176,7 @@ runtime_version=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1
 code=$root/releases/$runtime_version
 mkdir -p "$code/sophon_harness" "$code/scripts" "$state"
 cp "$here"/sophon_harness/*.py "$code/sophon_harness/"
-cp "$here/scripts/run_service.sh" "$code/scripts/"
+cp "$here/scripts/run_service.sh" "$here/scripts/context_size.py" "$code/scripts/"
 cp "$here/ornith-profile.example.json" "$code/"
 profile=$(realpath "${profile:-$code/ornith-profile.example.json}")
 [[ -f "$profile" ]] || fail "profile file is missing"
