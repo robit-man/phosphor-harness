@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+from pathlib import PurePath
 import re
 import subprocess
 import sys
 
 
 KINDS = ("literal", "choice", "shape", "date_format", "unsigned_integer", "quoted_text")
+REGEX_EXAMPLE_TOOL = {
+    "type": "function", "function": {
+        "name": "regex_example",
+        "description": "Read one representative positive example from a named fixture in the current workspace.",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+}
 REGEX_BUILD_TOOL = {
     "type": "function",
     "function": {
@@ -41,6 +49,37 @@ REGEX_BUILD_TOOL = {
 }
 _SHAPE = {"A": "[A-Z]", "a": "[a-z]", "0": "[0-9]"}
 _DATE = {"Y": r"[0-9]{4}", **dict.fromkeys("mdHMS", r"[0-9]{2}"), "%": "%"}
+
+
+def read_regex_example(invoke):
+    listing = invoke("workspace_file", {"action": "list", "path": ".", "depth": 1})
+    root = listing.get("path")
+    if not isinstance(root, str):
+        return {"available": False, "reason": "workspace listing unavailable"}
+    candidates = []
+    for entry in listing.get("entries", ()):
+        if not isinstance(entry, dict) or entry.get("kind") != "file" or not isinstance(entry.get("path"), str):
+            continue
+        path = PurePath(entry["path"])
+        if (path.is_absolute() or len(path.parts) != 1 or path.suffix.lower() not in {".txt", ".log", ".csv", ".tsv", ".jsonl"}
+                or re.search(r"negative|invalid|reject|bad", path.name, re.I)):
+            continue
+        if re.search(r"positive|valid", path.name, re.I):
+            candidates.append((2, str(path)))
+        elif re.search(r"examples?|samples?", path.name, re.I):
+            candidates.append((1, str(path)))
+    if not candidates:
+        return {"available": False, "reason": "no named positive example file in the workspace"}
+    _, path = max(candidates)
+    selected = invoke("workspace_file", {"action": "read", "path": path, "max_chars": 2048})
+    source = selected.get("path")
+    if not isinstance(source, str) or PurePath(source).parent != PurePath(root):
+        return {"available": False, "reason": "the listed example did not resolve inside the workspace"}
+    content = selected.get("content", "")
+    for line in content.splitlines() if isinstance(content, str) else ():
+        if line.strip() and len(line) <= 512:
+            return {"available": True, "example": line, "source": path}
+    return {"available": False, "reason": "no complete example line within the preview"}
 
 
 def _date_format(value):

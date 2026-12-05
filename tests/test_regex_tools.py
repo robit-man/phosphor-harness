@@ -1,7 +1,7 @@
 import re
 import unittest
 
-from sophon_harness.regex_tools import build_regex
+from sophon_harness.regex_tools import build_regex, read_regex_example
 
 
 class RegexToolsTests(unittest.TestCase):
@@ -38,3 +38,21 @@ class RegexToolsTests(unittest.TestCase):
         self.assertIsNone(rule.fullmatch("Ref+[K8] Qty=05 Group=green Qty=12"))
         wrong = {"example": example, "parts": [{"kind": "shape", "value": "AA", "span": "N3"}]}
         self.assertIn("does not match the example", build_regex(wrong)["message"])
+
+    def test_example_reader_uses_a_positive_workspace_fixture(self):
+        calls = []
+
+        def invoke(name, arguments):
+            calls.append((name, arguments))
+            if arguments["action"] == "list":
+                return {"path": "/work/session", "entries": [
+                    {"path": "negative.txt", "kind": "file"},
+                    {"path": "observations-valid.log", "kind": "file"},
+                    {"path": "../positive-secret.txt", "kind": "file"},
+                ]}
+            return {"path": "/work/session/observations-valid.log", "content": "\nRecord 123\nRecord 456\n"}
+
+        self.assertEqual(read_regex_example(invoke), {"available": True, "example": "Record 123",
+                                                      "source": "observations-valid.log"})
+        self.assertEqual(calls[-1], ("workspace_file", {"action": "read", "path": "observations-valid.log",
+                                                        "max_chars": 2048}))

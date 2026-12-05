@@ -22,7 +22,7 @@ from sophon_harness.portal_server import make_app
 from sophon_harness.tools import PortalTools
 
 
-COMMANDS = ("tool_search", "shell", "workspace_file", "regex_build")
+COMMANDS = ("tool_search", "shell", "workspace_file", "regex_build", "regex_example")
 ROWS = "alpha 2\nbeta 4\nalpha 5\ndelta 3\n"
 TOTALS = "alpha 7\nbeta 4\ndelta 3\n"
 STATUS_BEFORE = "amber\namber\nreview\n"

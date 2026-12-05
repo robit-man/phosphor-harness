@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from io import BytesIO
 import json
 import logging
-from pathlib import PurePath
 import re
 from urllib.parse import urlsplit
 import wave
@@ -33,7 +32,7 @@ FAILURE_INSTRUCTIONS = (
     "Speak plain text and omit URLs, markup, and command syntax."
 )
 _EXPLICIT_READ_ONLY = {"safe_math_eval", "scan_wifi_networks", "get_current_time", "get_system_snapshot", "capture_view"}
-_FILE_TOOLS = {"shell", "workspace_file", "regex_build"}
+_FILE_TOOLS = {"shell", "workspace_file", "regex_build", "regex_example"}
 _LITERAL_REPLACEMENT = re.compile(r"\breplace\s+([\w-]+)\s+with\s+([\w-]+)\b", re.I)
 _COUNT_WORDS = dict(zip("one two three four five six seven eight nine ten".split(), range(1, 11)))
 _REQUESTED_OCCURRENCES = re.compile(
@@ -202,26 +201,17 @@ def _constrain_tool(definition, values):
     }}}
 
 
-def _require_regex_example(definition):
+def _require_regex_example(definition, example):
     function = definition["function"]
     parameters = function["parameters"]
     parts = parameters["properties"]["parts"]
     item = parts["items"]
     return {**definition, "function": {**function, "parameters": {
         **parameters, "required": [*parameters["required"], "example"],
-        "properties": {**parameters["properties"], "parts": {**parts, "items": {
+        "properties": {**parameters["properties"], "example": {"const": example}, "parts": {**parts, "items": {
             **item, "required": [*item["required"], "span"],
         }}},
     }}}
-
-
-def _example_filename(name):
-    filename = PurePath(name).name
-    if re.search(r"negative|invalid|reject|bad", filename, re.I):
-        return 0
-    if re.search(r"positive|valid", filename, re.I):
-        return 2
-    return int(bool(re.search(r"examples?|samples?|input", filename, re.I)))
 
 
 def _replacement_precondition(request, rounds, current):
@@ -467,6 +457,9 @@ class OrnithBackplane:
                     validator = Draft202012Validator(schemas[call.name], registry=Registry())
                     error = next(validator.iter_errors(call.arguments), None)
                     if error is not None:
+                        if error.validator == "const" and error.absolute_path:
+                            field = error.absolute_path[-1]
+                            raise ValueError(f"set {call.name}.{field} to {error.validator_value!r}")
                         raise ValueError(f"{call.name} failed its {error.validator} schema rule")
                     if replacement is not None:
                         replacement.validate(call)
@@ -534,7 +527,7 @@ class OrnithBackplane:
                                and _REGEX_REQUEST.search(earlier_request))
         regex_request = bool(request and (_REGEX_REQUEST.search(request) or continues_regex))
         if regex_request:
-            named_tools.add("regex_build")
+            named_tools.update({"regex_build", "regex_example"})
             if continues_regex:
                 named_tools.update({"shell", "workspace_file"})
         allowed = active_tools(tools or [], messages, audio_index, explicitly_requested=named_tools)
@@ -551,14 +544,8 @@ class OrnithBackplane:
         discovery_succeeded = False
         recovery_tools = set()
         regex_check_failed = False
-        workspace_reads = set()
-        workspace_inspections = 0
-        regex_example_read = False
-        example_candidates = []
-        workspace_listed = False
-        workspace_paths = {call["id"]: call["function"]["arguments"].get("path", ".")
-                           for calls in rounds for call in calls if call["function"]["name"] == "workspace_file"}
-        example_directory = "."
+        workspace_read = False
+        example = None
         compile_attempts = 0
         compiled_regex = None
         for index, entry in enumerate(current):
@@ -582,27 +569,10 @@ class OrnithBackplane:
                             and data.get("error") == "shell_exit_nonzero"):
                         failed_verifications[entry["tool_call_id"]] = index
                 elif envelope.get("status") == "ok" and isinstance(data, dict):
-                    if (entry["name"] == "workspace_file" and data.get("action") == "read"
-                            and isinstance(data.get("path"), str)):
-                        path = data["path"]
-                        workspace_reads.add(path)
-                        regex_example_read |= bool(_example_filename(path))
-                        if len(workspace_reads) == 1:
-                            example_directory = str(PurePath(workspace_paths.get(entry["tool_call_id"], ".")).parent)
-                    if entry["name"] == "workspace_file" and data.get("action") in {"read", "list"}:
-                        workspace_inspections += 1
-                    if entry["name"] == "workspace_file" and data.get("action") == "list":
-                        workspace_listed = True
-                        for item in data.get("entries", ()):
-                            if item.get("kind") != "file" or not isinstance(item.get("path"), str):
-                                continue
-                            relative = PurePath(item["path"])
-                            if relative.is_absolute() or ".." in relative.parts:
-                                continue
-                            rank = _example_filename(str(relative))
-                            if rank:
-                                base = PurePath(workspace_paths.get(entry["tool_call_id"], "."))
-                                example_candidates.append((rank, str(base / relative)))
+                    if entry["name"] == "workspace_file" and data.get("action") == "read":
+                        workspace_read = True
+                    if entry["name"] == "regex_example" and isinstance(data.get("example"), str):
+                        example = data["example"]
                     if entry["name"] == "regex_build" and isinstance(data.get("pattern"), str):
                         compiled_regex = (index, data["pattern"], data.get("example_matched") is True)
                     if entry["name"] == "workspace_file" and data.get("task_progress") is True:
@@ -651,19 +621,19 @@ class OrnithBackplane:
         has_examples = bool(request and re.search(r"\bexamples?\b", request, re.I)) or (
             continues_regex and bool(re.search(r"\bexamples?\b", earlier_request, re.I))
         )
-        can_compile = (regex_request and regex_check_failed and workspace_reads and not compiled_regex and compile_attempts < 2
+        can_compile = (regex_request and regex_check_failed and workspace_read and not compiled_regex and compile_attempts < 2
                        and any(tool["function"]["name"] == "regex_build" for tool in allowed))
-        compile_next = bool(can_compile and (not has_examples or regex_example_read))
-        read_example_next = bool(can_compile and has_examples and not regex_example_read
-                                 and (not workspace_listed or example_candidates) and workspace_inspections < 4
-                                 and any(tool["function"]["name"] == "workspace_file" for tool in allowed))
+        read_example_next = bool(can_compile and has_examples and "regex_example" not in result_names
+                                 and any(tool["function"]["name"] == "regex_example" for tool in allowed))
+        compile_next = bool(can_compile and not read_example_next)
         save_pattern_next = bool(compiled_regex and compiled_regex[2] and compiled_regex[0] > last_file_change
                                  and any(tool["function"]["name"] == "workspace_file" for tool in allowed))
         if compile_next:
             allowed = [tool for tool in allowed if tool["function"]["name"] == "regex_build"]
-            if has_examples:
-                allowed = [_require_regex_example(tool) for tool in allowed]
+            if example:
+                allowed = [_require_regex_example(tool, example) for tool in allowed]
                 rendered = _system_instruction(rendered, "Use regex_build with the observed valid line as example. "
+                                               f"Copy the example exactly: {example!r}. "
                                                "Mark only each varying field's exact span with its required kind. "
                                                "The tool preserves separators and fixed fields from the example. "
                                                "Use AA-0000 for two uppercase letters and four digits separated by a dash. "
@@ -672,15 +642,9 @@ class OrnithBackplane:
                 rendered = _system_instruction(rendered, "Use regex_build with the observed field order and the "
                                                "capture names in the specification.")
         elif read_example_next:
-            if example_candidates:
-                _, path = max(example_candidates)
-                arguments = {"action": "read", "path": path}
-            else:
-                arguments = {"action": "list", "path": example_directory}
-            allowed = [_constrain_tool(tool, arguments) for tool in allowed
-                       if tool["function"]["name"] == "workspace_file"]
-            rendered = _system_instruction(rendered, "Find a representative valid record before editing the regex. "
-                                           "Use the offered workspace_file action now.")
+            allowed = [tool for tool in allowed if tool["function"]["name"] == "regex_example"]
+            rendered = _system_instruction(rendered, "Call regex_example with an empty argument object to read "
+                                           "a representative valid record before editing the regex.")
         elif save_pattern_next:
             allowed = [_constrain_tool(tool, {"action": "write", "content": compiled_regex[1] + "\n"})
                        for tool in allowed if tool["function"]["name"] == "workspace_file"]
