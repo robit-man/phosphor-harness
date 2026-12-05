@@ -20,12 +20,13 @@ from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCal
 from training_suite.sophon_speech import validate_speech_text
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
-from .tools import VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tool
+from .tools import VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
 FAILURE_INSTRUCTIONS = (
     "Use the tool receipt to diagnose failure. For correct_arguments, fix the evidenced problem. "
     "For change_capability, consider the offered tools. For repeat_read_once, the same read may be retried once. "
+    "After a verified file change, rerun a failed shell verification to check the correction. "
     "For needs_location, ask for an updated location. For report_failure, state what failed or use an "
     "independent permitted tool when appropriate. Respect access controls. "
     "Speak plain text and omit URLs, markup, and command syntax."
@@ -104,6 +105,31 @@ def _system_instruction(messages, text):
     return [{"role": "system", "content": text}, *messages]
 
 
+def _compact_completed_turns(messages):
+    last_user = max((i for i, message in enumerate(messages) if message["role"] == "user"), default=0)
+    earlier = messages[:last_user]
+    compact = [message for message in earlier
+               if message["role"] != "tool" and not message.get("tool_calls")]
+    if len(compact) != len(earlier):
+        return [*compact, *messages[last_user:]]
+    user_turns = [i for i, message in enumerate(earlier) if message["role"] == "user"]
+    if not user_turns:
+        return messages
+    first_user = user_turns[0]
+    next_user = user_turns[1] if len(user_turns) > 1 else last_user
+    return [*messages[:first_user], *messages[next_user:]]
+
+
+def _context_rejected(response):
+    if response.status_code != 400:
+        return False
+    try:
+        message = response.json()["error"]["message"]
+    except (ValueError, KeyError, TypeError):
+        return False
+    return isinstance(message, str) and "exceeds the available context size" in message
+
+
 class OrnithBackplane:
     prior_audio = ()
 
@@ -123,11 +149,18 @@ class OrnithBackplane:
 
     def _chat(self, messages, *, max_tokens, **options):
         try:
-            response = self.client.post("/v1/chat/completions", json={
-                "model": self.model, "messages": messages, "max_tokens": max_tokens,
-                "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, **options,
-            })
-            response.raise_for_status()
+            while True:
+                response = self.client.post("/v1/chat/completions", json={
+                    "model": self.model, "messages": messages, "max_tokens": max_tokens,
+                    "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, **options,
+                })
+                if not _context_rejected(response):
+                    response.raise_for_status()
+                    break
+                compact = _compact_completed_turns(messages)
+                if len(compact) == len(messages):
+                    response.raise_for_status()
+                messages = compact
             choice = response.json()["choices"][0]
             if choice["finish_reason"] == "length":
                 raise OrnithTokenLimit("the response reached its token limit")
@@ -316,8 +349,9 @@ class OrnithBackplane:
         current = current_turn(messages, audio_index)
         rounds = [entry["tool_calls"] for entry in current if entry.get("tool_calls")]
         request = next((message["content"] for message in reversed(rendered) if message["role"] == "user"), None)
-        named = requested_tool(tools or [], request)
-        allowed = active_tools(tools or [], messages, audio_index, explicitly_requested=named)
+        named_tools = requested_tools(tools or [], request)
+        named = next(iter(named_tools)) if len(named_tools) == 1 else None
+        allowed = active_tools(tools or [], messages, audio_index, explicitly_requested=named_tools)
         first_sentence = re.split(r"[.!?](?:\s|$)", request, maxsplit=1)[0] if named else ""
         named_read = (named in _EXPLICIT_READ_ONLY and not rounds and not re.search(
             r"\b(?:if|unless|whether)\b", first_sentence, re.I,
@@ -325,10 +359,12 @@ class OrnithBackplane:
         empty_results = Counter()
         result_names = set()
         failed_calls = {}
+        failed_verifications = {}
+        last_file_change = -1
         password_prompts = set()
         discovery_succeeded = False
         recovery_tools = set()
-        for entry in current:
+        for index, entry in enumerate(current):
             if entry["role"] == "tool":
                 envelope = json.loads(entry["content"])
                 data = envelope.get("data")
@@ -341,6 +377,16 @@ class OrnithBackplane:
                     failed_calls[entry["tool_call_id"]] = data.get("retry_mode")
                     if entry["name"] == named and data.get("retry_mode") == "change_capability":
                         recovery_tools.update(data.get("alternative_tools", ()))
+                    if (entry["name"] == "shell" and data.get("intent") == "verify"
+                            and data.get("error") == "shell_exit_nonzero"):
+                        failed_verifications[entry["tool_call_id"]] = index
+                elif envelope.get("status") == "ok" and isinstance(data, dict):
+                    if entry["name"] == "workspace_file" and data.get("task_progress") is True:
+                        last_file_change = index
+                    effect = data.get("effect_receipt")
+                    if (entry["name"] == "shell" and data.get("intent") == "mutate_filesystem"
+                            and isinstance(effect, dict) and effect.get("filesystem_change_verified") is True):
+                        last_file_change = index
                 if entry["name"] == "tool_search":
                     discovery_succeeded |= bool(envelope.get("status") == "ok" and isinstance(data, dict)
                                                 and data.get("available_tools"))
@@ -397,8 +443,14 @@ class OrnithBackplane:
                 continue
             matching = [entry for entry in previous
                         if entry["function"] == {"name": call.name, "arguments": call.arguments}]
-            if not matching or len(matching) == 1 and failed_calls.get(matching[0]["id"]) == "repeat_read_once":
+            if not matching:
                 novel.append(call)
+            elif len(matching) == 1:
+                identifier = matching[0]["id"]
+                if (failed_calls.get(identifier) == "repeat_read_once"
+                        or call.name == "shell" and call.arguments.get("intent") == "verify"
+                        and failed_verifications.get(identifier, last_file_change) < last_file_change):
+                    novel.append(call)
         if turn.calls and not novel:
             return self._final_answer(rendered, max_new_tokens, cancelled,
                                       failure_text="The tool couldn't complete that request with the available information.")

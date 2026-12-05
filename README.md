@@ -119,11 +119,13 @@ Use `attach /path/to/document.pdf` with the same CLI options to index an operato
 
 Use `location --file /path/to/location.json` with the same CLI options to provide approximate location to the current session. A location object can contain a city, region, and country. Use `location --clear` to remove it. The tool reports unavailable when the session has no location.
 
-Tool failures retain the executor's reason, exit code, or approved alternatives. The model can correct invalid arguments or choose an indicated capability. A transient read can repeat the exact request once. A rejected schema is repaired before dispatch.
+Tool failures retain the executor's reason, exit code, or approved alternatives. The model can correct invalid arguments or choose an indicated capability. A transient read can repeat the exact request once. After a verified file change, the model can rerun the failed shell verification with the same arguments once. A rejected schema is repaired before dispatch.
 
-An explicit request naming a registered tool exposes that tool for the current turn. Clear requests to use a supported read-only tool require a native call with validated arguments. When that tool returns a capability error, the harness presents its suggested alternatives and typed discovery for the remainder of the recovery.
+Explicit requests naming registered tools expose those schemas for the current turn. A clear request to use a single supported read-only tool requires a native call with validated arguments. When that tool returns a capability error, the harness presents its suggested alternatives and typed discovery for the remainder of the recovery.
 
 The voice profile accepts `tool_timeout_s` for longer calls. A transport timeout may leave the outcome unknown, so verify command effects before requesting another execution.
+
+If the model server rejects a request at the context limit, the 9B backplane retries with a shorter conversation history. It keeps the system prompt, current request, and current tool receipts. Older tool transcripts are removed before older messages.
 
 ## Verification on Jetson AGX Orin
 

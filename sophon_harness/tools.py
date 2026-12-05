@@ -30,7 +30,10 @@ MAX_RESPONSE = 24 * 1024 * 1024
 MAX_RECEIPT = 12_000
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 _DEVICE_TOOLS = {"serial": "serial_io", "bluetooth_controllers": "bluetooth_io", "network": "network_io"}
-_TOOL_DIRECTIVE = re.compile(r"^\s*(?:please\s+)?(?:use|call|invoke|run)\s+(?:(?:your|the)\s+)?", re.I)
+_TOOL_DIRECTIVE = re.compile(
+    r"(?:^|[.!?,;]\s+|\b(?:and|then)\s+)\s*(?:please\s+)?(?:use|call|invoke|run)\s+(?:(?:your|the)\s+)?`?",
+    re.I,
+)
 _TOOL_ALIASES = {"safe_math_eval": "calculator"}
 
 
@@ -41,24 +44,26 @@ def current_turn(messages, audio_index):
     return messages[user_index + 1:]
 
 
-def requested_tool(definitions, request_text):
-    """Match an explicit request to use a tool at the start of the user's turn."""
-    if not isinstance(request_text, str) or not (directive := _TOOL_DIRECTIVE.match(request_text)):
-        return None
-    phrase = request_text[directive.end():].casefold().replace("_", " ")
+def requested_tools(definitions, request_text):
+    """Match registered tool names explicitly invoked in the user's current turn."""
+    if not isinstance(request_text, str):
+        return set()
+    phrases = [request_text[match.end():].casefold().replace("_", " ")
+               for match in _TOOL_DIRECTIVE.finditer(request_text)]
+    names = set()
     for item in definitions:
         name = item["function"]["name"]
         labels = (name.casefold().replace("_", " "), _TOOL_ALIASES.get(name))
-        if any(label and re.match(rf"{re.escape(label)}\b", phrase) for label in labels):
-            return name
-    return None
+        if any(re.match(rf"{re.escape(label)}\b", phrase)
+               for label in labels if label for phrase in phrases):
+            names.add(name)
+    return names
 
 
-def active_tools(definitions, messages, audio_index, *, explicitly_requested=None):
+def active_tools(definitions, messages, audio_index, *, explicitly_requested=()):
     """Retain exact typed schemas revealed during the current committed turn."""
     chosen = set(CORE_TOOLS)
-    if explicitly_requested:
-        chosen.add(explicitly_requested)
+    chosen.update(explicitly_requested)
     for message in current_turn(messages, audio_index):
         if message.get("role") != "tool":
             continue

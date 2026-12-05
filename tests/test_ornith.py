@@ -273,6 +273,71 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(calls, ["first", "second"])
         self.assertEqual(result[-1].text, "The clock is temporarily unavailable.")
 
+    def test_explicit_file_repair_can_rerun_failed_verification_once(self):
+        verification = {"command": "python3 check_pattern.py", "intent": "verify"}
+        write = {"action": "write", "path": "rule.txt", "content": "fixed"}
+        planned = iter((
+            ("shell", "first", verification), ("workspace_file", "repair", write),
+            ("shell", "rerun", verification), ("shell", "duplicate", verification),
+        ))
+        dispatched = []
+
+        def handler(request):
+            payload = json.loads(request.content)
+            if "tools" not in payload:
+                return completion(content="The check passed after the repair.")
+            self.assertEqual({schema["function"]["name"] for schema in payload["tools"]},
+                             {"shell", "workspace_file"})
+            name, identifier, arguments = next(planned)
+            return completion(finish="tool_calls", calls=[{"id": identifier, "type": "function", "function": {
+                "name": name, "arguments": json.dumps(arguments),
+            }}])
+
+        def dispatch(call, _):
+            dispatched.append(call.id)
+            if call.id == "first":
+                return NativeToolResult(call, "error", {"intent": "verify", "error": "shell_exit_nonzero",
+                                                       "retry_mode": "correct_arguments", "exit_code": 2})
+            if call.id == "repair":
+                return NativeToolResult(call, "ok", {"task_progress": True})
+            return NativeToolResult(call, "ok", {"exit_code": 0})
+
+        tools = [{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+                 for name in ("shell", "workspace_file", "terminal_session")]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            result = list(NativeTurnRuntime(model).run_committed_turn(
+                [{"role": "user", "content": "Use the shell to verify. If it fails, use workspace_file to "
+                 "repair the pattern, then use the shell to rerun the check."}],
+                tools=tools, dispatch=dispatch, speak=False, max_tool_rounds=6,
+            ))
+        self.assertEqual(dispatched, ["first", "repair", "rerun"])
+        self.assertEqual(result[-1].text, "The check passed after the repair.")
+
+    def test_context_recovery_retains_current_turn_receipts(self):
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content)["messages"])
+            if len(requests) < 3:
+                return httpx.Response(400, json={"error": {
+                    "message": "request (9032 tokens) exceeds the available context size (8192 tokens)",
+                }})
+            return completion(content="The current check passed.")
+
+        system = {"role": "system", "content": "Verify all results."}
+        old_user = {"role": "user", "content": "Check the old report."}
+        old_call = {"role": "assistant", "content": "", "tool_calls": [{"id": "old"}]}
+        old_receipt = {"role": "tool", "tool_call_id": "old", "content": "Old bulky output."}
+        old_answer = {"role": "assistant", "content": "The old report passed."}
+        current = [{"role": "user", "content": "Check the current report."},
+                   {"role": "assistant", "content": "", "tool_calls": [{"id": "current"}]},
+                   {"role": "tool", "tool_call_id": "current", "content": "Current verification passed."}]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            result = model._chat([system, old_user, old_call, old_receipt, old_answer, *current], max_tokens=160)
+        self.assertEqual(requests[1], [system, old_user, old_answer, *current])
+        self.assertEqual(requests[2], [system, *current])
+        self.assertEqual(result["content"], "The current check passed.")
+
 
 if __name__ == "__main__":
     unittest.main()
