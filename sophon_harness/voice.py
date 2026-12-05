@@ -199,13 +199,13 @@ def start_player(sink):
     )
 
 
-def respond_to_password(audio, pending, runtime, tools, language, sink):
+def password_status(pcm, pending, runtime, tools):
     handle, deadline = pending
     if time.monotonic() > deadline:
         status = "The password input expired. Ask me to check the terminal again."
     else:
         try:
-            password = spoken_password(runtime.backplane.recognize_password(pcm16(audio)))
+            password = spoken_password(runtime.backplane.recognize_password(pcm))
             if password is None:
                 status = "Password entry cancelled."
             elif tools.submit_password(handle, password):
@@ -214,6 +214,11 @@ def respond_to_password(audio, pending, runtime, tools, language, sink):
                 status = "I couldn't confirm password submission. Ask me to check the terminal."
         except (RuntimeError, OSError, ValueError):
             status = "I couldn't transcribe the password. Ask me to check the terminal again."
+    return status
+
+
+def respond_to_password(audio, pending, runtime, tools, language, sink):
+    status = password_status(pcm16(audio), pending, runtime, tools)
     player = start_player(sink)
     try:
         for frame in runtime.speech.frames(status, language):
@@ -341,9 +346,6 @@ def run_voice(args, profile, backplane, embed, metadata):
             return
         source = args.source or subprocess.check_output(["pactl", "get-default-source"], text=True).strip()
         sink = args.sink or subprocess.check_output(["pactl", "get-default-sink"], text=True).strip()
-        vad = SpeechDetector(args.vad)
-        history = deque(maxlen=6)
-        after_playback = False
         ready_file = getattr(args, "ready_file", None)
         if ready_file is not None:
             with start_player(sink) as player:
@@ -356,6 +358,16 @@ def run_voice(args, profile, backplane, embed, metadata):
             if ready_file is not None:
                 ready_file.touch()
 
+        if args.ornith_url and (args.duplex or profile.get("duplex", False)):
+            from .duplex_voice import run_microphone
+
+            run_microphone(source, sink, args.channels, args.channel, args.vad, profile, runtime, embed, tools,
+                           start_player, lambda pcm, pending: password_status(pcm, pending, runtime, tools),
+                           log, listening, with_aec=not args.echo_cancelled_input)
+            return
+        vad = SpeechDetector(args.vad)
+        history = deque(maxlen=6)
+        after_playback = False
         first_capture = listening
         while True:
             audio = capture_turn(source, vad, args.channels, args.channel, after_playback=after_playback,

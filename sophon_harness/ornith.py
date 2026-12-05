@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import asyncio
 from collections import Counter
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from io import BytesIO
 import json
@@ -129,6 +132,10 @@ class InvalidAcousticEvidence(ValueError):
 
 class OrnithTokenLimit(ValueError):
     """The response ran out of generation tokens before it could finish."""
+
+
+class OrnithTurnInterrupted(RuntimeError):
+    """The acoustic session superseded an in-flight request."""
 
 
 def _wave_bytes(pcm: bytes) -> bytes:
@@ -365,6 +372,8 @@ class OrnithBackplane:
         self.transcription_url = transcription_url
         self.model = model
         self.client = httpx.Client(base_url=url, timeout=90, trust_env=False, transport=transport)
+        self.transport = transport
+        self._cancel = ContextVar("ornith_cancel", default=None)
 
     def __enter__(self):
         return self
@@ -372,10 +381,40 @@ class OrnithBackplane:
     def __exit__(self, *exc):
         self.client.close()
 
+    @contextmanager
+    def interruptible(self, cancelled):
+        token = self._cancel.set(cancelled)
+        try:
+            yield
+        finally:
+            self._cancel.reset(token)
+
+    def _post(self, path, **options):
+        cancelled = self._cancel.get()
+        if cancelled is None:
+            return self.client.post(path, **options)
+
+        async def post():
+            async with httpx.AsyncClient(base_url=self.client.base_url, timeout=self.client.timeout,
+                                         trust_env=False, transport=self.transport) as client:
+                if cancelled.is_set():
+                    raise OrnithTurnInterrupted()
+                request = asyncio.create_task(client.post(path, **options))
+                while not request.done() and not cancelled.is_set():
+                    await asyncio.wait((request,), timeout=0.025)
+                if cancelled.is_set():
+                    request.cancel()
+                    with suppress(asyncio.CancelledError, httpx.HTTPError):
+                        await request
+                    raise OrnithTurnInterrupted()
+                return request.result()
+
+        return asyncio.run(post())
+
     def _chat(self, messages, *, max_tokens, **options):
         try:
             while True:
-                response = self.client.post("/v1/chat/completions", json={
+                response = self._post("/v1/chat/completions", json={
                     "model": self.model, "messages": messages, "max_tokens": max_tokens,
                     "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, **options,
                 })
@@ -446,7 +485,7 @@ class OrnithBackplane:
     def _perceive(self, turn):
         if self.transcription_url:
             try:
-                response = self.client.post(self.transcription_url, files={
+                response = self._post(self.transcription_url, files={
                     "file": ("utterance.wav", _wave_bytes(turn.pcm), "audio/wav"),
                 }, timeout=25)
                 response.raise_for_status()

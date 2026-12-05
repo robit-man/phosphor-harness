@@ -1,7 +1,8 @@
 import base64
+import asyncio
 from io import BytesIO
 import json
-from threading import Event
+from threading import Event, Thread
 import unittest
 import wave
 
@@ -26,6 +27,37 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
+    def test_interruption_cancels_a_backplane_http_request(self):
+        from sophon_harness.ornith import OrnithTurnInterrupted
+
+        started, cancelled, socket_closed = Event(), Event(), Event()
+        failures = []
+
+        async def handler(_request):
+            started.set()
+            try:
+                await asyncio.sleep(2)
+                return completion(content="The prior answer.")
+            finally:
+                socket_closed.set()
+
+        def generate():
+            try:
+                with model.interruptible(cancelled):
+                    model._chat([{"role": "user", "content": "An interrupted question."}], max_tokens=32)
+            except OrnithTurnInterrupted as error:
+                failures.append(error)
+
+        with OrnithBackplane("http://127.0.0.1:18215", "ornith", transport=httpx.MockTransport(handler)) as model:
+            thread = Thread(target=generate)
+            thread.start()
+            self.assertTrue(started.wait(1))
+            cancelled.set()
+            thread.join(1)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(socket_closed.is_set())
+        self.assertEqual(len(failures), 1)
+
     def test_dictated_lines_distinguish_editorial_capitalization_from_explicit_case(self):
         from sophon_harness.ornith import _dictated_lines
 

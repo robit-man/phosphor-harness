@@ -36,6 +36,8 @@ def main() -> None:
     run.add_argument("--channel", type=int, default=0)
     run.add_argument("--source")
     run.add_argument("--sink")
+    run.add_argument("--duplex", action="store_true", help="Keep the microphone open and cancel replies on spoken interruptions")
+    run.add_argument("--echo-cancelled-input", action="store_true", help="Duplex input already uses an echo canceller or isolated audio route")
     run.add_argument("--ready-file", type=Path, help=argparse.SUPPRESS)
     run.add_argument("--probe", type=Path, action="append", default=[])
     run.add_argument("--probe-only", action="store_true")
@@ -51,6 +53,8 @@ def main() -> None:
             parser.error("supply --memory-mib for Qwen 4B or --ornith-url for Ornith 9B")
         if args.image is not None and args.ornith_url is None:
             parser.error("--image requires the 9B backplane")
+        if (args.duplex or args.echo_cancelled_input) and args.ornith_url is None:
+            parser.error("local duplex audio requires the 9B backplane")
         sys.path.insert(0, str(args.suite.resolve(strict=True)))
         from .voice import start
         start(args)

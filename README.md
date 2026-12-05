@@ -105,6 +105,10 @@ sophon-harness --token-file runtime/state/portal.token \
 
 Speak into the microphone and pause for a response. Capture rearms after a short quiet interval following playback to reject the speaker's tail. Add `--probe /path/to/input.wav --probe-only` for an offline audio replay. Repeat `--probe` with `--probe-history` to replay a multi-turn conversation.
 
+The 9B profile accepts `"duplex": true` or `--duplex` for spoken interruptions. The microphone remains open through generation and playback. The harness uses a private PulseAudio echo-cancelled source and sink and keeps the configured system defaults. Use `--echo-cancelled-input` when an external echo canceller or isolated audio route already supplies the input.
+
+Duplex mode uses the pinned acoustic session's draft and commit controls. Speech that resumes before commit revises the draft with the retained audio. A barge-in cancels the active response, clears queued playback, and captures the new speech. An early interruption can merge the utterances before any tool starts. Tools and audible output wait for the committed turn. This profile uses Silero speech boundaries with the current backplane. The original speech model's learned turn and backchannel classification requires separate qualification.
+
 With the 9B profile, add `--image /path/to/image.png` to attach the current contents of a JPEG or PNG file at commit. The vision projector receives the image pixels alongside the transcribed request. The backplane carries the resulting visual evidence through that turn's structured tool calls. Keep the image at or below 8 MiB.
 
 ## Inspect and use tools
@@ -141,7 +145,7 @@ python scripts/run_transcription_worker.py --weights /path/to/local/whisper-chec
 - Ornith 9B answered six of seven recorded conversation turns correctly. It called the clock and calculator, returned 56 for eight times seven, and repeated a phrase only when asked to do so in this replay. It gave a wrong answer to the cow question. The earlier 4B replay answered two of the seven correctly and used a generation-only harness.
 - The separate spoken news replay called the headlines tool and produced a spoken answer. The documents replay discovered the typed search tool and reported the empty result. These tests exercised four paths through the 48-schema catalog. Other tools may require their own service setup and validation.
 - First non-silent PCM for the seven 9B replays ranged from 5.561 to 8.627 seconds after turn commit, with a median of 5.789 seconds. The live device uses the ReSpeaker microphone and its configured speaker output with the operator's existing voice profile.
-- The runtime captures a committed audio turn, runs the acoustic bridge, and then sends the transcript through Ornith's native chat template. This profile is turn-based. The microphone rearms after playback completes, so verbal barge-in is unavailable. Its 9B audio bridge results are separate from the original Sophon's full-duplex benchmark.
+- The 9B results above use the turn-based capture path. The runtime sends the transcript through the backplane's native chat template. Duplex evaluation measures spoken interruption and draft revision separately.
 
 ## Source and attribution
 
