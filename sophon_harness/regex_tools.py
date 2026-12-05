@@ -105,6 +105,8 @@ def _component(part):
         return re.escape(value)
     if kind == "choice":
         choices = part.get("choices")
+        if choices is None and "|" in value:
+            choices = value.split("|")
         if not isinstance(choices, list) or not 1 <= len(choices) <= 12 or any(
             not isinstance(choice, str) or len(choice) > 128 for choice in choices
         ):
@@ -138,6 +140,9 @@ def build_regex(arguments):
         if spans and not example:
             raise ValueError("provide the actual example when using spans")
         for part in parts:
+            if (spans and part.get("kind") == "literal" and part.get("capture") is None
+                    and part.get("value", part.get("span")) == part.get("span")):
+                continue
             fragment = _component(part)
             name = part.get("capture")
             if name is not None:

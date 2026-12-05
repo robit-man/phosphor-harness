@@ -41,6 +41,20 @@ _REQUESTED_OCCURRENCES = re.compile(
 )
 _OCCURRENCE_ERROR = re.compile(r"old_text occurrence mismatch: expected \d+, found (\d+)\Z")
 _REGEX_REQUEST = re.compile(r"\b(?:regex|regular expression)\b", re.I)
+_CAPTURE_REQUIREMENT = re.compile(
+    r"\b(?:named\s+group|capture\b[^.?!\n]{0,90}?\bgroup)\s+[`'\"]?([A-Za-z_][A-Za-z0-9_]{0,39})", re.I,
+)
+_SPAN_GUIDANCE = (
+    "In example mode, omit all literal separators, spaces, and fixed fields. Each part covers an entire varying value. "
+    "Example line: SKU=DX-914 QTY=37 AREA=west TAG='ready'. To allow different SKUs, quantities, east or west, "
+    "and single-quoted tags, send these parts: "
+    '[{"kind":"shape","span":"DX-914","value":"AA-000","capture":"sku"},'
+    '{"kind":"unsigned_integer","span":"37","capture":"qty"},'
+    '{"kind":"choice","span":"west","choices":["east","west"]},'
+    '{"kind":"quoted_text","span":"\'ready\'","value":"\'"}]. '
+    "A shape is a mask, not regex syntax. The compiler inserts fixed text from the example. For a date use "
+    "date_format and give the corresponding strftime layout. A quoted span includes its opening and closing quotes."
+)
 _FILE_TOOL_INSTRUCTIONS = (
     "For file and shell tasks, use relative workspace paths unless the user supplied an absolute path. "
     "The receipt's artifact paths are logs, not the shell working directory. Keep tool calls concise. "
@@ -546,6 +560,7 @@ class OrnithBackplane:
         regex_check_failed = False
         workspace_read = False
         example = None
+        required_captures = set()
         compile_attempts = 0
         compiled_regex = None
         for index, entry in enumerate(current):
@@ -571,10 +586,13 @@ class OrnithBackplane:
                 elif envelope.get("status") == "ok" and isinstance(data, dict):
                     if entry["name"] == "workspace_file" and data.get("action") == "read":
                         workspace_read = True
+                        if isinstance(data.get("content"), str):
+                            required_captures.update(_CAPTURE_REQUIREMENT.findall(data["content"]))
                     if entry["name"] == "regex_example" and isinstance(data.get("example"), str):
                         example = data["example"]
                     if entry["name"] == "regex_build" and isinstance(data.get("pattern"), str):
-                        compiled_regex = (index, data["pattern"], data.get("example_matched") is True)
+                        compiled_regex = (index, data["pattern"], data.get("example_matched") is True,
+                                          set(data.get("captures", ())))
                     if entry["name"] == "workspace_file" and data.get("task_progress") is True:
                         last_file_change = index
                     effect = data.get("effect_receipt")
@@ -621,26 +639,29 @@ class OrnithBackplane:
         has_examples = bool(request and re.search(r"\bexamples?\b", request, re.I)) or (
             continues_regex and bool(re.search(r"\bexamples?\b", earlier_request, re.I))
         )
-        can_compile = (regex_request and regex_check_failed and workspace_read and not compiled_regex and compile_attempts < 2
+        missing_captures = required_captures - compiled_regex[3] if compiled_regex else set()
+        can_compile = (regex_request and regex_check_failed and workspace_read and (not compiled_regex or missing_captures)
+                       and compile_attempts < 3
                        and any(tool["function"]["name"] == "regex_build" for tool in allowed))
         read_example_next = bool(can_compile and has_examples and "regex_example" not in result_names
                                  and any(tool["function"]["name"] == "regex_example" for tool in allowed))
         compile_next = bool(can_compile and not read_example_next)
-        save_pattern_next = bool(compiled_regex and compiled_regex[2] and compiled_regex[0] > last_file_change
+        save_pattern_next = bool(compiled_regex and not missing_captures and compiled_regex[2]
+                                 and compiled_regex[0] > last_file_change
                                  and any(tool["function"]["name"] == "workspace_file" for tool in allowed))
         if compile_next:
             allowed = [tool for tool in allowed if tool["function"]["name"] == "regex_build"]
             if example:
                 allowed = [_require_regex_example(tool, example) for tool in allowed]
                 rendered = _system_instruction(rendered, "Use regex_build with the observed valid line as example. "
-                                               f"Copy the example exactly: {example!r}. "
-                                               "Mark only each varying field's exact span with its required kind. "
-                                               "The tool preserves separators and fixed fields from the example. "
-                                               "Use AA-0000 for two uppercase letters and four digits separated by a dash. "
-                                               "quoted_text value is the quote character, not a regex.")
+                                               f"Copy the example exactly: {example!r}. {_SPAN_GUIDANCE}")
             else:
                 rendered = _system_instruction(rendered, "Use regex_build with the observed field order and the "
                                                "capture names in the specification.")
+            if required_captures:
+                rendered = _system_instruction(rendered, "The specification requires these exact capture names: "
+                                               + ", ".join(sorted(required_captures)) + ". Attach each name to the "
+                                               "span of the complete field it is meant to capture.")
         elif read_example_next:
             allowed = [tool for tool in allowed if tool["function"]["name"] == "regex_example"]
             rendered = _system_instruction(rendered, "Call regex_example with an empty argument object to read "
@@ -650,7 +671,7 @@ class OrnithBackplane:
                        for tool in allowed if tool["function"]["name"] == "workspace_file"]
             rendered = _system_instruction(rendered, "Save the compiled pattern to the regex file the user requested. "
                                            "Keep the validator and example files intact.")
-        elif compiled_regex:
+        elif compiled_regex and not missing_captures:
             rendered = _system_instruction(rendered, "Save the compiled pattern and rerun the user's validator "
                                            "if either step remains. Preserve the validator and its inputs. Report a "
                                            "completed check once the saved pattern passes.")
