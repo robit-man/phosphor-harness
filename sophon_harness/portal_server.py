@@ -13,6 +13,7 @@ import sys
 from unittest.mock import patch
 from uuid import UUID
 
+from .speak_thinking import read_setting, write_setting
 from .terminal_input import terminal_with_spoken_input
 
 
@@ -140,7 +141,7 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         path = request.path
         if path not in {"/api/tools", "/api/status", "/api/voice/camera-qr",
                         "/api/harness/attachments", "/api/harness/location", "/api/harness/camera",
-                        "/api/harness/terminal-password", "/api/harness/memory"} and not path.startswith(
+                        "/api/harness/terminal-password", "/api/harness/memory", "/api/harness/speak-thinking"} and not path.startswith(
             ("/api/tools/", "/api/mcp/servers", "/api/files/")
         ):
             abort(404)
@@ -191,6 +192,22 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
             abort(401)
         if not hmac.compare_digest(request.cookies.get("omni_portal_session", ""), owner):
             abort(403)
+
+    @app.route("/api/harness/speak-thinking", methods=["GET", "POST"])
+    def speak_thinking():
+        require_voice_session()
+        settings = state / "speak-thinking.json"
+        if request.method == "POST":
+            if not request.content_length or request.content_length > 1024:
+                abort(400)
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict) or set(data) - {"enabled"}:
+                abort(400)
+            if "enabled" in data:
+                if type(data["enabled"]) is not bool:
+                    abort(400)
+                write_setting(settings, data["enabled"])
+        return jsonify({"enabled": read_setting(settings), "durable": True})
 
     @app.get("/api/harness/memory")
     def voice_memory_status():

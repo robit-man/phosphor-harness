@@ -12,6 +12,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from .speak_thinking import SPEAK_THINKING_TOOL, TOOL_NAME as THINKING_TOOL
 from .news import NEWS_TOOL, get_headlines
 from .portal_server import read_token
 from .regex_tools import REGEX_BUILD_TOOL, REGEX_EXAMPLE_TOOL, REGEX_FIELDS_TOOL, build_regex, infer_workspace_field_regex, read_regex_example
@@ -180,6 +181,7 @@ class PortalTools:
         if "tool_search" not in tools:
             raise ValueError("the tool API does not expose typed tool discovery")
         tools.setdefault("get_news_headlines", NEWS_TOOL)
+        tools.setdefault(THINKING_TOOL, SPEAK_THINKING_TOOL)
         tools.setdefault("regex_build", REGEX_BUILD_TOOL)
         if "workspace_file" in tools:
             tools.setdefault("regex_example", REGEX_EXAMPLE_TOOL)
@@ -207,6 +209,9 @@ class PortalTools:
 
     def memory_status(self) -> dict:
         return self._request("GET", "/api/harness/memory", timeout=4)
+
+    def thinking_status(self) -> bool:
+        return self._request("GET", "/api/harness/speak-thinking", timeout=4).get("enabled") is True
 
     def remember_episode(self, episode: dict) -> dict:
         return self._request("POST", "/api/harness/memory", json=episode, timeout=4)
@@ -259,6 +264,11 @@ class PortalTools:
             return {"ok": False, "error": "unknown_tool"}
         if name == "get_news_headlines":
             return get_headlines(arguments)
+        if name == THINKING_TOOL:
+            try:
+                return self._request("POST", "/api/harness/speak-thinking", json=arguments, timeout=4)
+            except (httpx.HTTPError, ValueError):
+                return {"ok": False, "error": "progress_voice_setting_unavailable"}
         if name == "regex_build":
             return build_regex(arguments)
         if name == "regex_example":

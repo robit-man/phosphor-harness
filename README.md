@@ -113,6 +113,8 @@ Duplex mode uses the pinned acoustic session's draft and commit controls. Speech
 
 Set `"episodic_memory": true` in the duplex profile and run the local tool portal with `--episodic-memory`. Use `--episodic-memory-root` to point at the existing adapter's private owner store. The portal retains committed transcripts, spoken replies, and tool receipt summaries through the adapter's episode recorder. Natural recall requests search that store. An optional `--episodic-embeddings-cpu` mode uses the configured local Ollama embedding model on CPU for semantic retrieval.
 
+With duplex enabled, say “Let me hear your thoughts” or “Enable the thinking voice” to turn on progress cues. Say “Turn the thinking voice off” to disable them. The `speak-thinking` tool saves the setting across restarts. During reasoning, the same Talker and configured voice stream one short public progress cue. The harness plays frames as they arrive, lowers their bandwidth and gain, and scales tempo and pitch with the measured reasoning token rate. The cue uses timing metadata only. Speech interruption or a ready answer stops the cue. Enabled mode adds reasoning and cue generation, which can delay the final response. The acoustic bridge retries a setting command only when its first decode includes an extra sentence.
+
 With the 9B profile, add `--image /path/to/image.png` to attach the current contents of a JPEG or PNG file at commit. The vision projector receives the image pixels alongside the transcribed request. The backplane carries the resulting visual evidence through that turn's structured tool calls. Keep the image at or below 8 MiB.
 
 ## Inspect and use tools

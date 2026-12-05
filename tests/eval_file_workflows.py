@@ -463,15 +463,12 @@ def run(args):
                     wave = (args.recordings or args.output) / f"{step.name}.wav"
                     if args.recordings is not None:
                         wave = wave.resolve(strict=True)
-                    elif args.spoken_voice == "native":
-                        speech = SophonSpeech(profile["speech_worker_url"])
+                    else:
+                        speech = SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice"))
                         with wavefile.open(str(wave), "wb") as audio:
                             audio.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
                             for frame in speech.frames(step.prompt, profile["language"]):
                                 audio.writeframes(frame)
-                    else:
-                        subprocess.run(["espeak-ng", "-v", "en-us", "-s", "145", "-w", str(wave), step.prompt],
-                                       check=True)
                     media = AudioTurn(pcm16(read_wave(wave)))
                     original["content"] = ""
                 events = []
@@ -521,7 +518,7 @@ def main():
     parser.add_argument("--backplane-url", default="http://127.0.0.1:18215")
     parser.add_argument("--model", default="ornith-1.5-9b")
     parser.add_argument("--spoken", action="store_true")
-    parser.add_argument("--spoken-voice", choices=("espeak", "native"), default="espeak")
+    parser.add_argument("--spoken-voice", choices=("native",), default="native")
     parser.add_argument("--recordings", type=Path, help="directory containing one WAV named after each step")
     parser.add_argument("--fail-fast", action="store_true", help="skip dependent stages after an unrecovered failure")
     run(parser.parse_args())

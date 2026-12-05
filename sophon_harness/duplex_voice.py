@@ -7,8 +7,10 @@ import os
 import select
 import signal
 import subprocess
+from threading import Event
 import time
 
+import httpx
 import numpy as np
 from training_suite.models.native_turn import NativeAssistantTurn
 from training_suite.sophon_acoustic_session import (
@@ -19,6 +21,7 @@ from training_suite.sophon_vad import SophonVoiceBoundaries
 
 from .episode_recording import EpisodeRecorder
 from .pulse_audio import AudioRouteChanged, _inventory, echo_cancel, restore_capture, select_devices
+from .speak_thinking import LiveProgressCue, TOOL_NAME as THINKING_TOOL
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
 
@@ -76,6 +79,9 @@ class _Turn:
     first_pcm: bool = False
     ended: bool = False
     failed: bool = False
+    reasoning: tuple[float, float] | None = None
+    progress_cancelled: Event = field(default_factory=Event)
+    progress_cue: LiveProgressCue | None = None
 
     def close_segment(self):
         if self.speech and self.speech[-1].end is None:
@@ -112,7 +118,7 @@ class DuplexVoice:
     """Keep a single generation lane while input and speaker output remain independent."""
 
     def __init__(self, profile, runtime, embed, tools, boundary, player, password_reply, log, *,
-                 history=None, recorder=None):
+                 history=None, recorder=None, progress_enabled=False):
         self.profile, self.runtime, self.embed, self.tools = profile, runtime, embed, tools
         self.boundary, self.start_player, self.password_reply, self.log = boundary, player, password_reply, log
         self.history = history if history is not None else deque(maxlen=6)
@@ -124,6 +130,9 @@ class DuplexVoice:
             raise ValueError("playback_prebuffer_ms must be an integer between 0 and 1000")
         self.prebuffer_bytes = prebuffer_ms * PLAYBACK_BYTES_PER_SECOND // 1_000
         self.player = None
+        self.progress_enabled = progress_enabled
+        self.progress_player = None
+        self.progress_audio = bytearray()
         self.prefix = b""
         self.speaking = False
         self.number = 0
@@ -140,7 +149,12 @@ class DuplexVoice:
         if turn is None or turn.number != messages[-1].get("voice_turn"):
             return
         turn.pcm = (turn.prefix + media)[-960_000:]
-        with self.runtime.backplane.interruptible(cancelled):
+        def progress(rate):
+            if turn.committed_at is not None and not cancelled.is_set():
+                turn.reasoning = (time.monotonic(), rate)
+
+        options = {"progress": progress} if self.progress_enabled else {}
+        with self.runtime.backplane.interruptible(cancelled, **options):
             if turn.password is not None:
                 if await_commit() and not cancelled.is_set():
                     reply = self.password_reply(turn.pcm, turn.password)
@@ -156,8 +170,13 @@ class DuplexVoice:
                     max_tool_rounds=self.runtime.backplane.tool_rounds, language=self.profile["language"],
                 ):
                     turn.heard = model_audio.user_text or ""
-                    if isinstance(event, NativeAssistantTurn) and event.calls:
-                        turn.launched_tools = True
+                    if isinstance(event, NativeAssistantTurn):
+                        if event.text:
+                            turn.progress_cancelled.set()
+                            if turn.progress_cue is not None:
+                                turn.progress_cue.thread.join(timeout=0.10)
+                        if event.calls:
+                            turn.launched_tools = True
                     yield event
             finally:
                 turn.heard = model_audio.user_text or ""
@@ -173,6 +192,7 @@ class DuplexVoice:
         self.log(event="draft_started", generation=turn.generation)
 
     def _stop_player(self):
+        self._stop_progress()
         self.pending_audio.clear()
         if self.player is None:
             return
@@ -182,6 +202,58 @@ class DuplexVoice:
         player.stdin.close()
         player.wait(timeout=3)
 
+    def _stop_progress(self):
+        if self.turn is not None:
+            self.turn.progress_cancelled.set()
+        self.progress_audio.clear()
+        if self.progress_player is not None:
+            player, self.progress_player = self.progress_player, None
+            if player.poll() is None:
+                player.kill()
+            player.stdin.close()
+            player.wait(timeout=3)
+
+    def _play_progress(self, turn):
+        if turn.progress_cancelled.is_set() or turn.ended:
+            self._stop_progress()
+            return
+        if turn.progress_cue is None:
+            if turn.reasoning is None or time.monotonic() - turn.reasoning[0] >= 0.45:
+                return
+            turn.progress_cue = LiveProgressCue(self.runtime.speech, self.profile["language"],
+                                                turn.reasoning[1], turn.progress_cancelled)
+        cue = turn.progress_cue
+        if not self.progress_audio:
+            self.progress_audio.extend(cue.next_frame())
+        if not self.progress_audio:
+            if not cue.thread.is_alive():
+                if cue.failed:
+                    self.log(event="progress_voice_unavailable", generation=turn.generation)
+                if self.progress_player is not None and not self.progress_player.stdin.closed:
+                    self.progress_player.stdin.close()
+                if self.progress_player is None or self.progress_player.poll() is not None:
+                    self._stop_progress()
+            return
+        if self.progress_player is None:
+            try:
+                self.progress_player = self.start_player()
+                os.set_blocking(self.progress_player.stdin.fileno(), False)
+            except OSError:
+                self._stop_progress()
+                self.log(event="progress_voice_unavailable", generation=turn.generation)
+                return
+            self.log(event="progress_voice", generation=turn.generation, reasoning_tokens_per_second=round(cue.rate, 2),
+                     speed=round(cue.speed, 2), gain_db=-5,
+                     first_frame_s=round(time.monotonic() - cue.started, 3))
+        try:
+            written = os.write(self.progress_player.stdin.fileno(), self.progress_audio)
+        except BlockingIOError:
+            return
+        except BrokenPipeError:
+            self._stop_progress()
+            return
+        del self.progress_audio[:written]
+
     def _speech_started(self, resumed):
         old = self.turn
         self.session.speech_started()
@@ -189,6 +261,7 @@ class DuplexVoice:
         self.speaking = True
         if old is None:
             return
+        old.progress_cancelled.set()
         if old.committed_at is None:
             self.log(event="draft_revised", generation=old.generation)
             return
@@ -253,6 +326,8 @@ class DuplexVoice:
         elif isinstance(event, NativeToolResult):
             turn.messages.append(event.as_message())
             self.log(event="tool_result", name=event.call.name, status=event.status, generation=turn.generation)
+            if event.call.name == THINKING_TOOL and event.status == "ok" and isinstance(event.data, dict):
+                self.progress_enabled = event.data.get("enabled") is True
             if event.call.name == "terminal_session" and event.status == "ok" and isinstance(event.data, dict):
                 handle = event.data.get("terminal_password_prompt")
                 if isinstance(handle, str) and TERMINAL_HANDLE.fullmatch(handle):
@@ -278,6 +353,7 @@ class DuplexVoice:
         if self.pending_audio and (self.player is not None or turn.ended or waited
                                    or len(self.pending_audio) >= self.prebuffer_bytes):
             if self.player is None:
+                self._stop_progress()
                 self.player = self.start_player()
                 os.set_blocking(self.player.stdin.fileno(), False)
                 turn.playback_started = time.monotonic()
@@ -298,9 +374,12 @@ class DuplexVoice:
                          after_turn_commit_s=round(time.monotonic() - turn.committed_at, 3))
             turn.submitted += written
             del self.pending_audio[:written]
+        elif self.player is None:
+            self._play_progress(turn)
         if turn.ended and self.player is not None and not self.pending_audio and not self.player.stdin.closed:
             self.player.stdin.close()
         if turn.ended and (self.player is None or self.player.poll() is not None):
+            self._stop_progress()
             if not turn.failed and turn.first_pcm and (self.player is None or self.player.returncode == 0):
                 self._retain(turn.history())
                 if len(turn.prompts) == 1 and turn.messages and turn.messages[-1]["content"] == PASSWORD_REQUEST:
@@ -366,8 +445,13 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                 with echo_cancel(*physical, with_aec) as (microphone, speaker):
                     vad.reset()
                     detector = SophonVoiceBoundaries(vad.stream_probabilities, start_ms=128)
+                    try:
+                        progress_enabled = tools.thinking_status()
+                    except (httpx.HTTPError, ValueError):
+                        progress_enabled = False
                     loop = DuplexVoice(profile, runtime, embed, tools, detector, lambda: player(speaker),
-                                       password_reply, log, history=history, recorder=recorder)
+                                       password_reply, log, history=history, recorder=recorder,
+                                       progress_enabled=progress_enabled)
 
                     def verify_route(pid):
                         sources = _inventory("sources")

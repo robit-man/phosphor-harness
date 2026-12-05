@@ -13,6 +13,7 @@ from io import BytesIO
 import json
 import logging
 import re
+import time
 from urllib.parse import urlsplit
 import wave
 from uuid import uuid4
@@ -26,6 +27,7 @@ from training_suite.sophon_speech import validate_speech_text
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .regex_tools import tighten_quoted_escapes
+from .speak_thinking import ProgressChatStream, TOOL_NAME as THINKING_TOOL, requested_setting
 from .tools import FILE_TOOL_ROUNDS, VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
@@ -284,6 +286,17 @@ def _current_date_turn(receipts):
     return NativeAssistantTurn("", (NativeToolCall(uuid4().hex, "get_current_time", {}),))
 
 
+def _thinking_setting_turn(receipts, enabled):
+    for entry in reversed(receipts):
+        if entry["role"] == "tool" and entry.get("name") == THINKING_TOOL:
+            envelope = json.loads(entry["content"])
+            result = envelope.get("data") or {}
+            if envelope.get("status") == "ok" and result.get("enabled") is enabled and result.get("durable") is True:
+                return NativeAssistantTurn("The progress voice is " + ("on." if enabled else "off."), ())
+            return NativeAssistantTurn("I couldn't confirm the progress voice setting.", ())
+    return NativeAssistantTurn("", (NativeToolCall(uuid4().hex, THINKING_TOOL, {"enabled": enabled}),))
+
+
 @dataclass(frozen=True)
 class _ReplacementPrecondition:
     old: str
@@ -399,6 +412,7 @@ class OrnithBackplane:
         self.client = httpx.Client(base_url=url, timeout=90, trust_env=False, transport=transport)
         self.transport = transport
         self._cancel = ContextVar("ornith_cancel", default=None)
+        self._progress = ContextVar("ornith_progress", default=None)
 
     def __enter__(self):
         return self
@@ -407,12 +421,26 @@ class OrnithBackplane:
         self.client.close()
 
     @contextmanager
-    def interruptible(self, cancelled):
+    def interruptible(self, cancelled, *, progress=None):
         token = self._cancel.set(cancelled)
+        progress_token = self._progress.set(progress)
         try:
             yield
         finally:
             self._cancel.reset(token)
+            self._progress.reset(progress_token)
+
+    @staticmethod
+    async def _wait_connection(awaitable, cancelled):
+        request = asyncio.create_task(awaitable)
+        while not request.done() and not cancelled.is_set():
+            await asyncio.wait((request,), timeout=0.025)
+        if cancelled.is_set():
+            request.cancel()
+            with suppress(asyncio.CancelledError, httpx.HTTPError):
+                await request
+            raise OrnithTurnInterrupted()
+        return request.result()
 
     def _post(self, path, **options):
         cancelled = self._cancel.get()
@@ -424,25 +452,55 @@ class OrnithBackplane:
                                          trust_env=False, transport=self.transport) as client:
                 if cancelled.is_set():
                     raise OrnithTurnInterrupted()
-                request = asyncio.create_task(client.post(path, **options))
-                while not request.done() and not cancelled.is_set():
-                    await asyncio.wait((request,), timeout=0.025)
-                if cancelled.is_set():
-                    request.cancel()
-                    with suppress(asyncio.CancelledError, httpx.HTTPError):
-                        await request
-                    raise OrnithTurnInterrupted()
-                return request.result()
+                return await self._wait_connection(client.post(path, **options), cancelled)
 
         return asyncio.run(post())
 
-    def _chat(self, messages, *, max_tokens, **options):
+    def _stream_chat(self, payload, progress):
+        cancelled = self._cancel.get()
+
+        async def decode():
+            async with httpx.AsyncClient(base_url=self.client.base_url, timeout=self.client.timeout,
+                                         trust_env=False, transport=self.transport) as client:
+                request = client.build_request("POST", "/v1/chat/completions", json={
+                    **payload, "stream": True, "timings_per_token": True,
+                })
+                response = await self._wait_connection(client.send(request, stream=True), cancelled)
+                try:
+                    if not response.is_success:
+                        await self._wait_connection(response.aread(), cancelled)
+                        return response
+                    stream = ProgressChatStream(progress)
+                    lines = response.aiter_lines()
+                    while True:
+                        try:
+                            line = await self._wait_connection(lines.__anext__(), cancelled)
+                        except StopAsyncIteration:
+                            break
+                        if line == "data: [DONE]":
+                            break
+                        if line.startswith("data: "):
+                            stream.feed(json.loads(line[6:]))
+                    return httpx.Response(response.status_code, json=stream.response(), request=request)
+                finally:
+                    await response.aclose()
+
+        return asyncio.run(decode())
+
+    def _chat(self, messages, *, max_tokens, narrate_progress=False, request_timeout=None, **options):
+        progress = self._progress.get() if narrate_progress else None
+        if progress is not None:
+            options["chat_template_kwargs"] = {**options.get("chat_template_kwargs", {}), "enable_thinking": True}
+            options.setdefault("reasoning_budget_tokens", 64)
         try:
             while True:
-                response = self._post("/v1/chat/completions", json={
+                payload = {
                     "model": self.model, "messages": messages, "max_tokens": max_tokens,
                     "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, **options,
-                })
+                }
+                request_options = {} if request_timeout is None else {"timeout": request_timeout}
+                response = (self._stream_chat(payload, progress) if progress is not None else
+                            self._post("/v1/chat/completions", json=payload, **request_options))
                 if not _context_rejected(response):
                     response.raise_for_status()
                     break
@@ -504,6 +562,30 @@ class OrnithBackplane:
             return {"valid": False}
         return parse_tagged_audio_evidence("".join(f"<{name}>{result[name]}</{name}>" for name in properties))
 
+    def _confirm_spoken_setting(self, audio, command):
+        started = time.monotonic()
+        agreed = False
+        try:
+            message = self._chat([
+                {"role": "system", "content": "Check the entire audio. Set exact to true only if the spoken words "
+                 "match the supplied command and there is no additional spoken sentence."},
+                {"role": "user", "content": [audio, {"type": "text", "text": command}]},
+            ], max_tokens=20, request_timeout=2.5, cache_prompt=False, response_format={
+                "type": "json_schema", "json_schema": {"name": "spoken_command", "strict": True, "schema": {
+                    "type": "object", "properties": {"exact": {"type": "boolean"}},
+                    "required": ["exact"], "additionalProperties": False,
+                }},
+            })
+            agreed = _arguments(message.get("content")).get("exact") is True
+        except RuntimeError as error:
+            if not isinstance(error.__cause__, httpx.TimeoutException):
+                raise
+        except ValueError:
+            pass
+        logging.getLogger(__name__).info("Voice setting verification took %.3fs (confirmed=%s)",
+                                         time.monotonic() - started, agreed)
+        return agreed
+
     def recognize_password(self, pcm):
         return self._recognize(pcm)["speech_transcript"]
 
@@ -525,7 +607,12 @@ class OrnithBackplane:
             turn.pcm = b""
             return
         evidence = self._recognize(turn.pcm)
-        turn.user_text = _spoken_extensions(evidence["speech_transcript"])
+        transcript = evidence["speech_transcript"]
+        parts = re.split(r"(?<=[.!?])\s+", transcript, maxsplit=1)
+        if (len(parts) == 2 and requested_setting(parts[0]) is not None
+                and self._confirm_spoken_setting(_audio_part(turn.pcm), parts[0])):
+            transcript = parts[0]
+        turn.user_text = _spoken_extensions(transcript)
         if observation := evidence["audio_observation"]:
             turn.user_text += f"\n\nBackground sounds: {observation}"
         turn.pcm = b""
@@ -609,7 +696,7 @@ class OrnithBackplane:
             if cancelled.is_set():
                 return None
             try:
-                message = self._chat(rendered, max_tokens=max_new_tokens, **options)
+                message = self._chat(rendered, max_tokens=max_new_tokens, narrate_progress=True, **options)
                 if cancelled.is_set():
                     return None
                 turn = validate_visible_turn(self._decode(message, tools))
@@ -685,10 +772,13 @@ class OrnithBackplane:
         rounds = [entry["tool_calls"] for entry in current if entry.get("tool_calls")]
         requests = [message["content"] for message in rendered if message["role"] == "user"]
         request = requests[-1] if requests else None
-        date_query = request.partition("\n\nBackground sounds:")[0] if request and media and not media.visual_evidence else request
-        if (date_query and _DIRECT_DATE.fullmatch(date_query.strip().replace("’", "'").rstrip(" .?!"))
+        spoken_request = request.partition("\n\nBackground sounds:")[0] if request and media and not media.visual_evidence else request
+        if (spoken_request and _DIRECT_DATE.fullmatch(spoken_request.strip().replace("’", "'").rstrip(" .?!"))
                 and any(tool["function"]["name"] == "get_current_time" for tool in tools or ())):
             return _current_date_turn(current)
+        thinking_setting = requested_setting(spoken_request)
+        if thinking_setting is not None and any(tool["function"]["name"] == THINKING_TOOL for tool in tools or ()):
+            return _thinking_setting_turn(current, thinking_setting)
         named_tools = requested_tools(tools or [], request)
         recall_requested = bool(request and _RECALL_REQUEST.search(request) and not rounds
                                 and any(tool["function"]["name"] == "episodic_search" for tool in tools or ()))
