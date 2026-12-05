@@ -62,6 +62,7 @@ _REGEX_REQUEST = re.compile(r"\b(?:regex|regular expression)\b", re.I)
 _RERUN_VERIFICATION = re.compile(r"\b(?:re[- ]?run|repeat)\b[^.!?\n]{0,160}"
                                  r"\b(?:validat\w*|verif\w*|check\w*|test\w*)\b", re.I)
 _SHELL_STDIN_REQUEST = re.compile(r"\bstdin\s+(?:argument|field|parameter)\b", re.I)
+_LITERAL_STDIN_PIPE = re.compile(r"\A\s*printf\s+'([^']+)'\s*\|\s*(?![|&])")
 _SOURCE_FOR_SCRIPT = re.compile(r"\b(?:create|write)\s+[\w./-]+\.py\s+(?:to|that)\s+reads?\s+"
                                 r"([\w./-]+\.[A-Za-z0-9]{1,12})\b", re.I)
 _QUOTED_ESCAPE_READ = re.compile(r"\bread\s+([\w./-]+\.[A-Za-z0-9]{1,12})\s+and\s+repair\s+only\s+[^.!?\n]*\bquoted\b", re.I)
@@ -233,6 +234,22 @@ def _shell_context(content):
         data.pop("output_artifacts")
         return json.dumps(envelope)
     return content
+
+
+def _shell_stdin_arguments(arguments):
+    data = arguments.get("stdin")
+    if not isinstance(data, str) or not data.strip():
+        raise ValueError("put the requested input in stdin and read from standard input")
+    command = arguments["command"]
+    literal = data.rstrip("\n")
+    if "\n" not in literal or (literal not in command and literal.replace("\n", r"\n") not in command):
+        return arguments
+    prefix = _LITERAL_STDIN_PIPE.match(command)
+    if prefix and command[prefix.end():].strip() and not any(symbol in data for symbol in ("%", "\\")):
+        printed = prefix[1].replace(r"\n", "\n")
+        if printed in {data, data + "\n"}:
+            return {**arguments, "command": command[prefix.end():], "stdin": printed}
+    raise ValueError("put the input only in stdin and have the command read from standard input")
 
 
 @dataclass(frozen=True)
@@ -534,6 +551,7 @@ class OrnithBackplane:
                 turn = validate_visible_turn(self._decode(message, tools))
                 if require_tool and not turn.calls:
                     raise ValueError("the requested tool call was omitted")
+                calls = []
                 for call in turn.calls:
                     validate_visible_turn(NativeAssistantTurn(json.dumps(call.arguments), ()))
                     validator = Draft202012Validator(schemas[call.name], registry=Registry())
@@ -546,17 +564,13 @@ class OrnithBackplane:
                     if replacement is not None:
                         replacement.validate(call)
                     if require_stdin and call.name == "shell":
-                        stdin = call.arguments.get("stdin")
-                        data = stdin.strip() if isinstance(stdin, str) else ""
-                        command = call.arguments.get("command", "")
-                        embedded = "\n" in data and (data in command or data.replace("\n", r"\n") in command)
-                        if not data or embedded:
-                            raise ValueError("put the input only in stdin and have the command read from standard input")
+                        call = NativeToolCall(call.id, call.name, _shell_stdin_arguments(call.arguments))
                     if (dictated_content is not None and call.name == "workspace_file"
                             and call.arguments.get("action") == "write"
                             and call.arguments.get("content") != dictated_content):
                         raise ValueError(f"write the dictated lines with this exact content: {dictated_content!r}")
-                return turn
+                    calls.append(call)
+                return NativeAssistantTurn(turn.text, tuple(calls))
             except ValueError as error:
                 if cancelled.is_set():
                     return None

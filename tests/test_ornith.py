@@ -450,14 +450,13 @@ class OrnithTests(unittest.TestCase):
 
     def test_explicit_shell_stdin_field_stays_required(self):
         arguments = {"command": "sort", "stdin": "z\na\n"}
-        commands = iter(("printf 'z\\na\\n' | sort", "sort"))
 
         def handler(request):
             payload = json.loads(request.content)
             schema = payload["tools"][0]["function"]["parameters"]
             self.assertEqual(schema["required"], ["command", "stdin"])
             self.assertEqual(payload["tool_choice"], "required")
-            proposed = {**arguments, "command": next(commands)}
+            proposed = {**arguments, "command": "printf 'z\\na\\n' | sort"}
             return completion(finish="tool_calls", calls=[{
                 "id": "sort", "type": "function",
                 "function": {"name": "shell", "arguments": json.dumps(proposed)},
