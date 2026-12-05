@@ -81,6 +81,23 @@ class OrnithTests(unittest.TestCase):
                 model.complete_turn([{"role": "user", "content": ""}], media=AudioTurn(b""),
                                     audio_index=0, max_new_tokens=64, cancelled=Event())
 
+    def test_malformed_transcription_is_retried_without_exposing_a_tool_catalog(self):
+        requests = []
+        responses = iter([
+            completion(content="I can help with that."),
+            completion(content='{"speech_transcript":"List the networks.","audio_observation":""}'),
+        ])
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return next(responses)
+
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            evidence = model._recognize(b"\x01\x00")
+        self.assertEqual(evidence["speech_transcript"], "List the networks.")
+        self.assertEqual(requests[1]["response_format"]["type"], "json_schema")
+        self.assertTrue(all("tools" not in request and not request["cache_prompt"] for request in requests))
+
     def test_discovery_stays_available_and_duplicate_calls_finalize(self):
         payloads = []
 

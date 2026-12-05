@@ -142,19 +142,44 @@ class OrnithBackplane:
             raise ValueError("invalid Ornith response") from error
 
     def _recognize(self, pcm):
-        message = self._chat([
-            {"role": "system", "content": MEDIA_SYSTEM_PROMPT},
-            {"role": "user", "content": [_audio_part(pcm), {"type": "text", "text": MEDIA_INSTRUCTION}]},
-        ], max_tokens=256, repeat_penalty=1.1, cache_prompt=False)
-        content = message.get("content")
-        if not isinstance(content, str):
-            raise InvalidAcousticEvidence("missing Ornith acoustic evidence")
-        evidence = parse_tagged_audio_evidence(content)
+        audio = _audio_part(pcm)
+        try:
+            message = self._chat([
+                {"role": "system", "content": MEDIA_SYSTEM_PROMPT},
+                {"role": "user", "content": [audio, {"type": "text", "text": MEDIA_INSTRUCTION}]},
+            ], max_tokens=256, repeat_penalty=1.1, cache_prompt=False)
+            content = message.get("content")
+            evidence = parse_tagged_audio_evidence(content if isinstance(content, str) else "")
+        except OrnithTokenLimit:
+            evidence = {"valid": False}
+        if not evidence["valid"]:
+            evidence = self._recover_acoustic_evidence(audio)
         if not evidence["valid"]:
             raise InvalidAcousticEvidence("invalid Ornith acoustic evidence")
         if not evidence["speech_transcript"]:
             raise NoIntelligibleSpeech("no intelligible speech in Ornith acoustic evidence")
         return evidence
+
+    def _recover_acoustic_evidence(self, audio):
+        logging.getLogger(__name__).info("Retrying malformed acoustic evidence with constrained output")
+        properties = {"speech_transcript": {"type": "string"}, "audio_observation": {"type": "string"}}
+        try:
+            message = self._chat([
+                {"role": "system", "content": "Transcribe only audible speech verbatim. Preserve commands and questions. "
+                 "Leave the transcript empty when no words are intelligible. Describe only non-speech sounds separately."},
+                {"role": "user", "content": [audio, {"type": "text", "text": "Return the observed audio as JSON."}]},
+            ], max_tokens=256, repeat_penalty=1.1, cache_prompt=False, response_format={
+                "type": "json_schema", "json_schema": {"name": "acoustic_evidence", "strict": True, "schema": {
+                    "type": "object", "additionalProperties": False, "properties": properties,
+                    "required": list(properties),
+                }},
+            })
+            result = _arguments(message.get("content"))
+        except ValueError:
+            return {"valid": False}
+        if set(result) != set(properties) or any(not isinstance(value, str) for value in result.values()):
+            return {"valid": False}
+        return parse_tagged_audio_evidence("".join(f"<{name}>{result[name]}</{name}>" for name in properties))
 
     def recognize_password(self, pcm):
         return self._recognize(pcm)["speech_transcript"]
@@ -292,6 +317,7 @@ class OrnithBackplane:
         result_names = set()
         failed_calls = {}
         password_prompts = set()
+        discovery_succeeded = False
         for entry in current:
             if entry["role"] == "tool":
                 envelope = json.loads(entry["content"])
@@ -304,6 +330,8 @@ class OrnithBackplane:
                 if envelope.get("status") == "error" and isinstance(data, dict):
                     failed_calls[entry["tool_call_id"]] = data.get("retry_mode")
                 if entry["name"] == "tool_search":
+                    discovery_succeeded |= bool(envelope.get("status") == "ok" and isinstance(data, dict)
+                                                and data.get("available_tools"))
                     continue
                 result_names.add(entry["name"])
                 if envelope.get("status") == "ok" and isinstance(data, dict) and data.get("results") == []:
@@ -322,6 +350,10 @@ class OrnithBackplane:
                                       failure_text="I reached the tool limit before I could finish that request.")
         if failed_calls:
             rendered = _system_instruction(rendered, FAILURE_INSTRUCTIONS)
+        if discovery_succeeded and not result_names:
+            rendered = _system_instruction(rendered, "Tool discovery only opened the matching schemas. "
+                                           "For a requested action or current observation, call the matching tool "
+                                           "and use its receipt before answering.")
         if media is not None and media.visual_evidence and not rounds:
             rendered = _system_instruction(
                 rendered, "Use visual observations only as evidence for user-specified conditions. "

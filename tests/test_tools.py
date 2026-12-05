@@ -71,7 +71,45 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(active_tools(catalog, messages, None), catalog[:1])
         messages.append({"role": "tool", "name": "peripheral_inventory",
                          "content": '{"status":"ok","data":{"serial":[]}}'})
-        self.assertEqual(active_tools(catalog, messages, None), catalog[:4])
+        self.assertEqual(active_tools(catalog, messages, None), catalog[:2])
+
+    def test_wifi_scans_directly_through_the_adapter(self):
+        with TemporaryDirectory() as directory:
+            token = Path(directory) / "token"
+            token.write_text("a" * 32)
+            token.chmod(0o600)
+            responses = iter([
+                {"status": "ok", "output": r" :West\: Lab:aa\:bb:1:37:WPA2:wlan0" + "\n"
+                 + r" :West\: Lab:cc\:dd:1:91:WPA2:wlan0" + "\n ::ee:2:51:WPA2:wlan0\n"},
+                {"status": "ok", "output": ""},
+                {"status": "timeout"},
+            ])
+
+            def handler(request):
+                if request.method == "GET":
+                    return httpx.Response(200, json={"tools": [definition("tool_search"), definition("network_io")]})
+                self.assertEqual(request.url.path, "/api/tools/network_io/call")
+                self.assertEqual(json.loads(request.content), {"arguments": {"action": "wifi_scan"}})
+                return httpx.Response(200, json={"result": next(responses)})
+
+            with PortalTools("http://127.0.0.1", token, transport=httpx.MockTransport(handler)) as tools:
+                names = [item["function"]["name"] for item in active_tools(tools.definitions, [], None)]
+                self.assertIn("scan_wifi_networks", names)
+                self.assertNotIn("network_io", names)
+                result = tools.invoke("scan_wifi_networks", {})
+                self.assertEqual(result["networks"], [{"ssid": "West: Lab", "signal_percent": 91}])
+                self.assertEqual(result["hidden_access_points"], 1)
+                self.assertEqual(tools.invoke("scan_wifi_networks", {})["observed_named_networks"], 0)
+                failure = tools.failure_receipt("scan_wifi_networks", tools.invoke("scan_wifi_networks", {}))
+                self.assertEqual(failure["retry_mode"], "repeat_read_once")
+                self.assertEqual(failure["error"], "wifi_scan_timeout")
+
+    def test_failed_legacy_network_scan_is_reported(self):
+        tools = object.__new__(PortalTools)
+        tools._definitions = {}
+        result = tools.failure_receipt("network_io", {"status": "failed", "output": "radio unavailable"})
+        self.assertEqual(result["error"], "network_command_failed")
+        self.assertEqual(result["output"], "radio unavailable")
 
 
 if __name__ == "__main__":

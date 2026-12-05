@@ -14,21 +14,22 @@ import httpx
 
 from .news import NEWS_TOOL, get_headlines
 from .portal_server import read_token
+from .wifi import WIFI_SCAN_TOOL, wifi_observation
 
 CORE_TOOLS = (
     "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
-    "safe_math_eval",
-    "memory_write", "memory_read", "memory_search", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
+    "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
 )
 VOICE_TOOL_ROUNDS = 6
 REPEATABLE_READS = frozenset({
     "get_current_time", "get_system_snapshot", "get_user_location", "get_portal_capabilities",
     "safe_math_eval", "memory_read", "memory_search", "document_search", "session_search",
-    "tool_search", "web_search", "web_fetch", "get_news_headlines", "peripheral_inventory",
+    "tool_search", "web_search", "web_fetch", "get_news_headlines", "peripheral_inventory", "scan_wifi_networks",
 })
 MAX_RESPONSE = 24 * 1024 * 1024
 MAX_RECEIPT = 12_000
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
+_DEVICE_TOOLS = {"serial": "serial_io", "bluetooth_controllers": "bluetooth_io", "network": "network_io"}
 
 
 def current_turn(messages, audio_index):
@@ -57,7 +58,8 @@ def active_tools(definitions, messages, audio_index):
             if envelope.get("status") == "error" and data.get("retry_mode") == "change_capability":
                 chosen.update(name for name in data.get("alternative_tools", []) if isinstance(name, str))
             if message.get("name") == "peripheral_inventory" and envelope.get("status") == "ok":
-                chosen.update(("serial_io", "bluetooth_io", "network_io"))
+                observed = data.get("observed_device_categories", [])
+                chosen.update(tool for key, tool in _DEVICE_TOOLS.items() if key in data or key in observed)
     return [item for item in definitions if item["function"]["name"] in chosen]
 
 
@@ -136,6 +138,8 @@ class PortalTools:
         if "tool_search" not in tools:
             raise ValueError("the tool API does not expose typed tool discovery")
         tools.setdefault("get_news_headlines", NEWS_TOOL)
+        if "network_io" in tools:
+            tools.setdefault("scan_wifi_networks", WIFI_SCAN_TOOL)
         return tools
 
     @property
@@ -206,11 +210,18 @@ class PortalTools:
         if name == "request_camera_view":
             return {"ok": False, "error": "camera_requires_visual_session",
                     "message": "This camera request needs an active backplane with image input."}
+        standalone_wifi = name == "scan_wifi_networks"
+        if standalone_wifi and arguments:
+            return {"ok": False, "error": "ToolInputError", "message": "Call the Wi-Fi scan with an empty object."}
+        adapter_name = "network_io" if standalone_wifi else name
+        adapter_arguments = {"action": "wifi_scan"} if standalone_wifi else arguments
         try:
-            value = self._request("POST", f"/api/tools/{quote(name, safe='')}/call",
-                                  json={"arguments": arguments})["result"]
+            value = self._request("POST", f"/api/tools/{quote(adapter_name, safe='')}/call",
+                                  json={"arguments": adapter_arguments})["result"]
             if not isinstance(value, dict):
                 raise ValueError("expected an object tool receipt")
+            if standalone_wifi:
+                value = wifi_observation(value)
             receipt = _text_receipt(value, self.token)
             serialized = _json(receipt)
             if len(serialized) > MAX_RECEIPT:
@@ -219,6 +230,8 @@ class PortalTools:
                     "ok", "error", "message", "exit_code", "timed_out", "available",
                     "retryable", "disposition", "alternative_tools", "failure_scope",
                 ) if key in receipt}
+                if name == "peripheral_inventory":
+                    bounded["observed_device_categories"] = sorted(_DEVICE_TOOLS.keys() & receipt.keys())
                 bounded.update(truncated=True, receipt_preview=serialized[: MAX_RECEIPT // 3])
                 return bounded
             return receipt
@@ -240,6 +253,8 @@ class PortalTools:
             result["error"] = "location_unavailable"
         if name == "shell" and (result.get("timed_out") or result.get("exit_code", 0) != 0):
             result.setdefault("error", "shell_timeout" if result.get("timed_out") else "shell_exit_nonzero")
+        if name == "network_io" and result.get("status") in {"failed", "timeout", "unavailable"}:
+            result.setdefault("error", f"network_command_{result['status']}")
         if result.get("ok") is not False and not result.get("error"):
             return None
         error = result.get("error")
