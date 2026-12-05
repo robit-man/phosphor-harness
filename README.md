@@ -121,11 +121,20 @@ Use `location --file /path/to/location.json` with the same CLI options to provid
 
 Tool failures retain the executor's reason, exit code, or approved alternatives. The model can correct invalid arguments or choose an indicated capability. A transient read can repeat the exact request once. After a verified file change, the model can rerun the failed shell verification with the same arguments once. A rejected schema is repaired before dispatch.
 
+File replacement preserves an explicitly stated initial occurrence count and the requested literal text. Regex requests can use `regex_build` to assemble a Python pattern from typed parts. The model still writes the pattern and runs the requested validator through the workspace and shell tools.
+
 Explicit requests naming registered tools expose those schemas for the current turn. A clear request to use a single supported read-only tool requires a native call with validated arguments. When that tool returns a capability error, the harness presents its suggested alternatives and typed discovery for the remainder of the recovery.
 
 The voice profile accepts `tool_timeout_s` for longer calls. A transport timeout may leave the outcome unknown, so verify command effects before requesting another execution.
 
 If the model server rejects a request at the context limit, the 9B backplane retries with a shorter conversation history. It keeps the system prompt, current request, and current tool receipts. Older tool transcripts are removed before older messages.
+
+The 9B profile can set `transcription_url` to a loopback `/v1/audio/transcriptions` endpoint for ordinary user utterances. The bundled worker accepts a local Faster Whisper model path and requires an explicit device and compute type. This profile uses the selected worker's transcript for language and tool routing. The native acoustic bridge handles spoken terminal credentials.
+
+```bash
+python scripts/run_transcription_worker.py --weights /path/to/local/whisper-checkpoint \
+  --device cpu --compute-type int8
+```
 
 ## Verification on Jetson AGX Orin
 

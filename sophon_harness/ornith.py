@@ -20,7 +20,7 @@ from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCal
 from training_suite.sophon_speech import validate_speech_text
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
-from .tools import VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
+from .tools import FILE_TOOL_ROUNDS, VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
 FAILURE_INSTRUCTIONS = (
@@ -32,6 +32,25 @@ FAILURE_INSTRUCTIONS = (
     "Speak plain text and omit URLs, markup, and command syntax."
 )
 _EXPLICIT_READ_ONLY = {"safe_math_eval", "scan_wifi_networks", "get_current_time", "get_system_snapshot", "capture_view"}
+_FILE_TOOLS = {"shell", "workspace_file", "regex_build"}
+_LITERAL_REPLACEMENT = re.compile(r"\breplace\s+([\w-]+)\s+with\s+([\w-]+)\b", re.I)
+_COUNT_WORDS = dict(zip("one two three four five six seven eight nine ten".split(), range(1, 11)))
+_REQUESTED_OCCURRENCES = re.compile(
+    r"\b(?:expected\s+count(?:\s+of)?|requiring(?:\s+a\s+count\s+of)?|with\s+exactly|count\s+of)"
+    r"\s+(?:exactly\s+)?(\d{1,4}|" + "|".join(_COUNT_WORDS) + r")\b", re.I,
+)
+_FILE_TOOL_INSTRUCTIONS = (
+    "For file and shell tasks, use relative workspace paths unless the user supplied an absolute path. "
+    "The receipt's artifact paths are logs, not the shell working directory. Keep tool calls concise. "
+    "Interpret dictated slash, dot, and letter names as filename punctuation and spelling when clear. "
+    "When a check fails, use the specification and the reported failing case to make a correction, "
+    "then rerun the exact check. Once you have the relevant evidence, make the requested edit without further reads. "
+    "For a regex, construct it in the order of the input fields. Use the requested capture names only on the "
+    "corresponding fields and check a valid and invalid example before reporting success. "
+    "When available, use regex_build for typed components and quoted-text escaping, then save the returned pattern. "
+    "Use the verify intent for a shell check. A checksum must be verified against the saved manifest. "
+    "Keep source files intact unless the user asks to modify them. Report what the final receipt actually shows."
+)
 
 
 @dataclass
@@ -69,12 +88,16 @@ class OrnithTokenLimit(ValueError):
     """The response ran out of generation tokens before it could finish."""
 
 
-def _audio_part(pcm: bytes) -> dict:
+def _wave_bytes(pcm: bytes) -> bytes:
     output = BytesIO()
     with wave.open(output, "wb") as wav:
         wav.setparams((1, 2, 16_000, 0, "NONE", "not compressed"))
         wav.writeframes(pcm)
-    return {"type": "input_audio", "input_audio": {"data": base64.b64encode(output.getvalue()).decode("ascii")}}
+    return output.getvalue()
+
+
+def _audio_part(pcm: bytes) -> dict:
+    return {"type": "input_audio", "input_audio": {"data": base64.b64encode(_wave_bytes(pcm)).decode("ascii")}}
 
 
 def _arguments(raw: str) -> dict:
@@ -130,14 +153,65 @@ def _context_rejected(response):
     return isinstance(message, str) and "exceeds the available context size" in message
 
 
+def _shell_context(content):
+    envelope = json.loads(content)
+    data = envelope.get("data")
+    if isinstance(data, dict) and "output_artifacts" in data and not any(
+        data.get(key) for key in ("stdout_truncated", "stderr_truncated", "truncated")
+    ):
+        data.pop("output_artifacts")
+        return json.dumps(envelope)
+    return content
+
+
+@dataclass(frozen=True)
+class _ReplacementPrecondition:
+    old: str
+    new: str
+    initial_count: int | None
+
+    def validate(self, call):
+        args = call.arguments
+        if call.name != "workspace_file" or args.get("action") != "replace":
+            return
+        if (args.get("old_text"), args.get("new_text")) != (self.old, self.new):
+            raise ValueError(f"use the requested literal old_text {self.old!r} and new_text {self.new!r}")
+        if self.initial_count is not None and args.get("expected_occurrences", 1) != self.initial_count:
+            raise ValueError(f"set expected_occurrences to the user's initial count of {self.initial_count}")
+
+
+def _replacement_precondition(request, rounds):
+    if not request or not (literal := _LITERAL_REPLACEMENT.search(request)):
+        return None
+    count = _REQUESTED_OCCURRENCES.search(request[literal.end():literal.end() + 240])
+    if not count:
+        return None
+    value = count[1].lower()
+    expected = int(value) if value.isdecimal() else _COUNT_WORDS[value]
+    if not 1 <= expected <= 1000:
+        return None
+    attempted = any(call["function"]["name"] == "workspace_file"
+                    and call["function"]["arguments"].get("action") == "replace"
+                    for calls in rounds for call in calls)
+    return _ReplacementPrecondition(*literal.groups(), None if attempted else expected)
+
+
 class OrnithBackplane:
     prior_audio = ()
+    tool_rounds = FILE_TOOL_ROUNDS
 
-    def __init__(self, url: str, model: str, *, transport=None):
+    def __init__(self, url: str, model: str, *, transcription_url=None, transport=None):
         address = urlsplit(url)
         if (address.scheme != "http" or address.hostname not in {"127.0.0.1", "::1"}
                 or address.username is not None or address.path not in {"", "/"} or address.query or address.fragment):
             raise ValueError("Ornith requires an HTTP loopback server address")
+        if transcription_url is not None:
+            endpoint = urlsplit(transcription_url)
+            if (endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "::1"}
+                    or endpoint.username is not None or endpoint.path != "/v1/audio/transcriptions"
+                    or endpoint.query or endpoint.fragment):
+                raise ValueError("transcription_url must point to a loopback audio transcription endpoint")
+        self.transcription_url = transcription_url
         self.model = model
         self.client = httpx.Client(base_url=url, timeout=90, trust_env=False, transport=transport)
 
@@ -219,6 +293,22 @@ class OrnithBackplane:
         return self._recognize(pcm)["speech_transcript"]
 
     def _perceive(self, turn):
+        if self.transcription_url:
+            try:
+                response = self.client.post(self.transcription_url, files={
+                    "file": ("utterance.wav", _wave_bytes(turn.pcm), "audio/wav"),
+                }, timeout=25)
+                response.raise_for_status()
+                text = response.json()["text"]
+            except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
+                raise InvalidAcousticEvidence("configured transcription endpoint failed") from error
+            if not isinstance(text, str) or len(text) > 8192:
+                raise InvalidAcousticEvidence("invalid transcript from configured endpoint")
+            if not text.strip():
+                raise NoIntelligibleSpeech("no intelligible speech from configured endpoint")
+            turn.user_text = text.strip()
+            turn.pcm = b""
+            return
         evidence = self._recognize(turn.pcm)
         turn.user_text = evidence["speech_transcript"]
         if observation := evidence["audio_observation"]:
@@ -282,9 +372,20 @@ class OrnithBackplane:
                 return None
         return NativeAssistantTurn(failure_text, ())
 
-    def _structured_generation(self, rendered, tools, max_new_tokens, cancelled, *, require_tool=False):
+    def _structured_generation(self, rendered, tools, max_new_tokens, cancelled, *, require_tool=False,
+                               replacement=None):
         options = {"tools": tools, "tool_choice": "required" if require_tool else "auto"} if tools else {}
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
+        file_work = bool(_FILE_TOOLS.intersection(schemas))
+        if file_work:
+            rendered = _system_instruction(rendered, _FILE_TOOL_INSTRUCTIONS)
+            if "regex_build" in schemas:
+                options["reasoning_budget_tokens"] = 384
+                options["chat_template_kwargs"] = {"enable_thinking": True}
+                max_new_tokens = max(max_new_tokens, 1536)
+            else:
+                options["reasoning_budget_tokens"] = 96
+                max_new_tokens = max(max_new_tokens, 640)
         for attempt in range(2):
             if cancelled.is_set():
                 return None
@@ -301,6 +402,8 @@ class OrnithBackplane:
                     error = next(validator.iter_errors(call.arguments), None)
                     if error is not None:
                         raise ValueError(f"{call.name} failed its {error.validator} schema rule")
+                    if replacement is not None:
+                        replacement.validate(call)
                 return turn
             except ValueError as error:
                 if cancelled.is_set():
@@ -310,7 +413,7 @@ class OrnithBackplane:
                 )
                 if attempt == 0:
                     if isinstance(error, OrnithTokenLimit):
-                        max_new_tokens = max(max_new_tokens, min(512, max_new_tokens * 2))
+                        max_new_tokens = max(max_new_tokens, min(1024 if file_work else 512, max_new_tokens * 2))
                     rendered = _system_instruction(
                         rendered, f"The preceding generation was rejected before execution: {error}. "
                         "Emit one exact native tool call, or give a short plain-text answer when no tool is needed.",
@@ -334,6 +437,8 @@ class OrnithBackplane:
         rendered = []
         for index, original in enumerate(messages):
             message = dict(original)
+            if message["role"] == "tool" and message.get("name") == "shell":
+                message["content"] = _shell_context(message["content"])
             if index in heard:
                 message["content"] = heard[index].user_text
                 if index == audio_index and heard[index].visual_evidence:
@@ -351,6 +456,15 @@ class OrnithBackplane:
         request = next((message["content"] for message in reversed(rendered) if message["role"] == "user"), None)
         named_tools = requested_tools(tools or [], request)
         named = next(iter(named_tools)) if len(named_tools) == 1 else None
+        replacement = None
+        if named == "workspace_file" or (named is None and request and re.search(r"\bfile\b", request, re.I)
+                                         and any(tool["function"]["name"] == "workspace_file" for tool in tools or [])):
+            replacement = _replacement_precondition(request, rounds)
+            if replacement is not None:
+                named_tools.add("workspace_file")
+        regex_request = bool(request and re.search(r"\b(?:regex|regular expression)\b", request, re.I))
+        if regex_request:
+            named_tools.add("regex_build")
         allowed = active_tools(tools or [], messages, audio_index, explicitly_requested=named_tools)
         first_sentence = re.split(r"[.!?](?:\s|$)", request, maxsplit=1)[0] if named else ""
         named_read = (named in _EXPLICIT_READ_ONLY and not rounds and not re.search(
@@ -364,6 +478,9 @@ class OrnithBackplane:
         password_prompts = set()
         discovery_succeeded = False
         recovery_tools = set()
+        regex_check_failed = False
+        workspace_read = False
+        compiled_regex = False
         for index, entry in enumerate(current):
             if entry["role"] == "tool":
                 envelope = json.loads(entry["content"])
@@ -375,12 +492,18 @@ class OrnithBackplane:
                         password_prompts.add(handle)
                 if envelope.get("status") == "error" and isinstance(data, dict):
                     failed_calls[entry["tool_call_id"]] = data.get("retry_mode")
+                    if entry["name"] == "shell" and data.get("error") == "shell_exit_nonzero":
+                        regex_check_failed = True
                     if entry["name"] == named and data.get("retry_mode") == "change_capability":
                         recovery_tools.update(data.get("alternative_tools", ()))
                     if (entry["name"] == "shell" and data.get("intent") == "verify"
                             and data.get("error") == "shell_exit_nonzero"):
                         failed_verifications[entry["tool_call_id"]] = index
                 elif envelope.get("status") == "ok" and isinstance(data, dict):
+                    if entry["name"] == "workspace_file" and data.get("action") == "read":
+                        workspace_read = True
+                    if entry["name"] == "regex_build" and isinstance(data.get("pattern"), str):
+                        compiled_regex = True
                     if entry["name"] == "workspace_file" and data.get("task_progress") is True:
                         last_file_change = index
                     effect = data.get("effect_receipt")
@@ -405,7 +528,8 @@ class OrnithBackplane:
         )
         if len(result_names) == 1 and lookup_attempts >= 2 and sum(empty_results.values()) == lookup_attempts:
             return NativeAssistantTurn("I didn't find any matching results.", ())
-        if allowed and len(rounds) >= VOICE_TOOL_ROUNDS:
+        round_budget = FILE_TOOL_ROUNDS if any(item["function"]["name"] in _FILE_TOOLS for item in allowed) else VOICE_TOOL_ROUNDS
+        if allowed and len(rounds) >= round_budget:
             return self._final_answer(rendered, max_new_tokens, cancelled,
                                       failure_text="I reached the tool limit before I could finish that request.")
         if failed_calls:
@@ -423,13 +547,31 @@ class OrnithBackplane:
                 rendered, "Use visual observations only as evidence for user-specified conditions. "
                 "When the user's request requires a tool, emit its native call before reporting a result.",
             )
+        compile_next = (regex_request and regex_check_failed and workspace_read and "regex_build" not in result_names
+                        and any(tool["function"]["name"] == "regex_build" for tool in allowed))
+        if compile_next:
+            allowed = [tool for tool in allowed if tool["function"]["name"] == "regex_build"]
+            rendered = _system_instruction(rendered, "Use regex_build now to encode the regex specification "
+                                           "from the file receipt. Add every field in input order, include literal "
+                                           "field separators, and attach the requested names to the capture parts.")
+        elif compiled_regex:
+            rendered = _system_instruction(rendered, "Save the compiled pattern and rerun the user's validator "
+                                           "if either step remains. Preserve the validator and its inputs. Report a "
+                                           "completed check once the saved pattern passes.")
         if named_read:
             allowed = [tool for tool in allowed if tool["function"]["name"] == named]
         elif recovery_tools:
             allowed = [tool for tool in allowed if tool["function"]["name"] in recovery_tools | {"tool_search"}]
+        if replacement and replacement.initial_count is not None:
+            rendered = _system_instruction(rendered, f"Follow the requested order. Start with the workspace_file "
+                                           f"replace call using old_text {replacement.old!r}, new_text {replacement.new!r}, "
+                                           f"and expected_occurrences {replacement.initial_count}. If that call fails, "
+                                           "follow the user's retry instructions.")
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
-            require_tool=named_read or (media is not None and media.visual_requires_tool and not rounds),
+            require_tool=(compile_next or named_read or (replacement is not None and replacement.initial_count is not None)
+                          or (media is not None and media.visual_requires_tool and not rounds)),
+            replacement=replacement,
         )
         if turn is None:
             return None

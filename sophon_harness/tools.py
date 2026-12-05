@@ -14,6 +14,7 @@ import httpx
 
 from .news import NEWS_TOOL, get_headlines
 from .portal_server import read_token
+from .regex_tools import REGEX_BUILD_TOOL, build_regex
 from .wifi import WIFI_SCAN_TOOL, wifi_observation
 
 CORE_TOOLS = (
@@ -21,6 +22,7 @@ CORE_TOOLS = (
     "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
 )
 VOICE_TOOL_ROUNDS = 6
+FILE_TOOL_ROUNDS = 8
 REPEATABLE_READS = frozenset({
     "get_current_time", "get_system_snapshot", "get_user_location", "get_portal_capabilities",
     "safe_math_eval", "memory_read", "memory_search", "document_search", "session_search",
@@ -163,6 +165,7 @@ class PortalTools:
         if "tool_search" not in tools:
             raise ValueError("the tool API does not expose typed tool discovery")
         tools.setdefault("get_news_headlines", NEWS_TOOL)
+        tools.setdefault("regex_build", REGEX_BUILD_TOOL)
         if "network_io" in tools:
             tools.setdefault("scan_wifi_networks", WIFI_SCAN_TOOL)
         return tools
@@ -232,6 +235,8 @@ class PortalTools:
             return {"ok": False, "error": "unknown_tool"}
         if name == "get_news_headlines":
             return get_headlines(arguments)
+        if name == "regex_build":
+            return build_regex(arguments)
         if name == "request_camera_view":
             return {"ok": False, "error": "camera_requires_visual_session",
                     "message": "This camera request needs an active backplane with image input."}

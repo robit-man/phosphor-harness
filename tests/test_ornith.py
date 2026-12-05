@@ -26,6 +26,50 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
+    def test_configured_transcriber_receives_audio_and_failure_is_visible(self):
+        from sophon_harness.ornith import InvalidAcousticEvidence
+
+        responses = iter((httpx.Response(200, json={"text": "Open status dot TXT."}), httpx.Response(503)))
+        requests = []
+
+        def handler(request):
+            requests.append(str(request.url))
+            self.assertIn(b"RIFF", request.content)
+            return next(responses)
+
+        endpoint = "http://127.0.0.1:18216/v1/audio/transcriptions"
+        with OrnithBackplane("http://127.0.0.1:18215", "ornith", transcription_url=endpoint,
+                             transport=httpx.MockTransport(handler)) as model:
+            turn = AudioTurn(b"\x00" * 32)
+            model._perceive(turn)
+            self.assertEqual(turn.user_text, "Open status dot TXT.")
+            self.assertEqual(turn.pcm, b"")
+            with self.assertRaises(InvalidAcousticEvidence):
+                model._perceive(AudioTurn(b"\x00" * 32))
+        self.assertEqual(requests, [endpoint, endpoint])
+
+    def test_first_file_replace_preserves_requested_text_and_count(self):
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            args = {"action": "replace", "old_text": "draft\ndraft", "new_text": "final\nfinal"}
+            if len(requests) == 2:
+                args = {"action": "replace", "old_text": "draft", "new_text": "final", "expected_occurrences": 2}
+            return completion(finish="tool_calls", calls=[{"id": "update", "type": "function", "function": {
+                "name": "workspace_file", "arguments": json.dumps(args),
+            }}])
+
+        tool = {"type": "function", "function": {"name": "workspace_file", "parameters": {"type": "object"}}}
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model.complete_turn([{"role": "user", "content": "Use workspace file to replace draft with final "
+                                        "with an expected count of two."}], tools=[tool],
+                                       max_new_tokens=100, cancelled=Event())
+        self.assertEqual(turn.calls[0].arguments["old_text"], "draft")
+        self.assertEqual(turn.calls[0].arguments["expected_occurrences"], 2)
+        self.assertIn("expected_occurrences 2", requests[0]["messages"][0]["content"])
+        self.assertIn("use the requested literal old_text", requests[1]["messages"][0]["content"])
+
     def test_transcript_is_reused_for_tool_reinjection_and_history(self):
         payloads = []
         responses = iter([

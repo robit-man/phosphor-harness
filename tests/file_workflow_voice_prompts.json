@@ -1,0 +1,23 @@
+{
+  "folder-first": {
+    "write_draft": "Use workspace file to make two folders called draft and release. In the draft folder make a text file named status, extension T X T. Write amber on line one, amber on line two, and review on line three. End each line with a newline.",
+    "replace_after_occurrence_error": "Use workspace file on the status text file in draft. Replace amber with green, first with an expected count of exactly one. If the count check fails, read the draft and retry with the number you find. Keep the review line.",
+    "assemble_release": "Use the shell to copy the status text file from draft into release with the same name. Copy source dot T X T from the workspace into release as source dash copy dot T X T, then rename that copy to reference dot T X T. Keep the originals and declare the changed release paths.",
+    "verify_release": "Use the shell to store a standard S H A two fifty six checksum record for the release status text file. Save both the digest and filename to status dot S H A two five six in release. Then run the checksum program in check mode against that saved file in a separate call.",
+    "archive_release": "Use the shell from the workspace root to make release dot tar dot G Z. Include only the release folder and its contents. Keep the folder, then list the archive members with a second shell call."
+  },
+  "path-first": {
+    "write_draft": "Use workspace file and create the draft and release folders. In draft, write status dot T X T. That is status, spelled S T A T U S, with a dot T X T extension. Its lines are amber, amber, review, in that order. Terminate all three lines.",
+    "replace_after_occurrence_error": "Use workspace file replace on draft slash status dot T X T. Ask it to replace amber with green, with exactly one occurrence expected at first. If that fails, read the file and repeat the operation using the real count. Leave review alone.",
+    "assemble_release": "Use the shell to copy draft slash status dot T X T to release slash status dot T X T. Copy the root source dot T X T to release slash source dash copy dot T X T. Move that copy to reference dot T X T inside release. Preserve both originals and declare the release file changes.",
+    "verify_release": "Use the shell to write the usual S H A two five six sum line for release slash status dot T X T to release slash status dot S H A two five six. Use the saved record, with its filename and digest, in a separate checksum verification call.",
+    "archive_release": "Use the shell, with relative paths, to put just the release folder and its files in release dot tar dot G Z. Leave the original folder in place and use a separate call to list the archive."
+  },
+  "goal-first": {
+    "write_draft": "Start a draft and a release in this workspace. Use workspace file to create both directories. The draft must have status dot T X T, containing three newline-terminated lines. The first two say amber. The third says review.",
+    "replace_after_occurrence_error": "Use workspace file to replace amber with green in the draft status file. Exercise the occurrence check first by requiring a count of one. Read the actual contents when it fails, use the correct occurrence count in your retry, and keep review exactly as written.",
+    "assemble_release": "Use the shell to prepare the release folder. Copy the draft status text file into release with the same name. Copy source dot T X T into release under the temporary name source dash copy dot T X T and rename it to reference dot T X T. Preserve the source files. Declare the changed destination paths.",
+    "verify_release": "Use the shell to save a standard S H A two five six manifest in release, named status dot S H A two five six. It must record the release status dot T X T file. Verify that saved manifest with a second shell call.",
+    "archive_release": "Use the shell to package the release folder into release dot tar dot G Z in the current workspace. Keep the unpacked folder, include only that folder in the archive, and list the archived files in a separate command."
+  }
+}

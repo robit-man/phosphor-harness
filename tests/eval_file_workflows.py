@@ -19,10 +19,10 @@ import wave as wavefile
 from unittest.mock import patch
 
 from sophon_harness.portal_server import make_app
-from sophon_harness.tools import PortalTools, VOICE_TOOL_ROUNDS
+from sophon_harness.tools import PortalTools
 
 
-COMMANDS = ("tool_search", "shell", "workspace_file")
+COMMANDS = ("tool_search", "shell", "workspace_file", "regex_build")
 ROWS = "alpha 2\nbeta 4\nalpha 5\ndelta 3\n"
 TOTALS = "alpha 7\nbeta 4\ndelta 3\n"
 STATUS_BEFORE = "amber\namber\nreview\n"
@@ -347,29 +347,39 @@ def regex_case(root, *, initial_rule="(?P<ticket>[A-Z]{2}-[0-9]{4}", failure_cod
     ]
 
 
-def regex_semantic_case(root):
+def regex_semantic_case(root, *, full=False):
     broad = r".*id=(?P<ticket>[A-Z]{2}-[0-9]{4}).*dur=(?P<ms>[0-9]+)ms.*"
-    return regex_case(root, initial_rule=broad, failure_code=3)[:2]
+    steps = regex_case(root, initial_rule=broad, failure_code=3)
+    return steps if full else steps[:2]
 
 
-def regex_escape_case(root):
+def regex_escape_case(root, *, full=False):
     permissive_escape = REFERENCE_RULE.replace(r'\\["\\]', r'\\.')
-    repair, followup, *_ = regex_case(root, initial_rule=permissive_escape, failure_code=3)
-    return [replace(repair, prompt=(
+    repair, followup, *report = regex_case(root, initial_rule=permissive_escape, failure_code=3)
+    steps = [replace(repair, prompt=(
         "Use the shell with verify intent to run python3 check_pattern.py. If it fails, "
         "use workspace_file to read rule.txt and repair only the quoted note part of the pattern. "
         "The note must allow escaped quote and escaped backslash, plus ordinary characters. "
         "Then use the shell with verify intent to rerun the same validator."
     )), followup]
+    return steps + report if full else steps
 
 
 def regex_export_case(root):
     return regex_case(root, initial_rule=REFERENCE_RULE)[2:]
 
 
+def regex_fields_case(root):
+    partial = (REFERENCE_RULE.replace("env=prod", "env=(?:prod|test)")
+               .replace("result=ok", "result=ok(?:ay)?").replace("0|[1-9][0-9]*", "[0-9]+"))
+    return regex_case(root, initial_rule=partial, failure_code=3)
+
+
 CASES = {"shell": shell_case, "release": release_case, "regex": regex_case,
          "regex_semantic": regex_semantic_case, "regex_escape": regex_escape_case,
-         "regex_export": regex_export_case}
+         "regex_export": regex_export_case, "regex_fields": regex_fields_case,
+         "regex_semantic_full": lambda root: regex_semantic_case(root, full=True),
+         "regex_escape_full": lambda root: regex_escape_case(root, full=True)}
 
 
 def inside(root, value):
@@ -429,7 +439,8 @@ def run(args):
     try:
         with patch("portal.tools.subprocess.Popen", isolate_shell(workspace, popen)), PortalTools(
                 f"http://127.0.0.1:{server.effective_port}", state / "portal.token", tool_timeout_s=35,
-        ) as portal, OrnithBackplane(args.backplane_url, args.model) as model:
+        ) as portal, OrnithBackplane(args.backplane_url, args.model,
+                                   transcription_url=profile.get("transcription_url")) as model:
             runtime = NativeTurnRuntime(model)
             native_dispatch = portal.dispatch
 
@@ -449,8 +460,10 @@ def run(args):
                 original = {"role": "user", "content": step.prompt}
                 media = None
                 if args.spoken:
-                    wave = args.output / f"{step.name}.wav"
-                    if args.spoken_voice == "native":
+                    wave = (args.recordings or args.output) / f"{step.name}.wav"
+                    if args.recordings is not None:
+                        wave = wave.resolve(strict=True)
+                    elif args.spoken_voice == "native":
                         speech = SophonSpeech(profile["speech_worker_url"])
                         with wavefile.open(str(wave), "wb") as audio:
                             audio.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
@@ -466,7 +479,7 @@ def run(args):
                 try:
                     for event in runtime.run_committed_turn(
                         [*history, original], media=media, tools=tool_list, dispatch=dispatch, speak=False,
-                        max_new_tokens=profile["max_new_tokens"], max_tool_rounds=VOICE_TOOL_ROUNDS,
+                        max_new_tokens=profile["max_new_tokens"], max_tool_rounds=model.tool_rounds,
                         tool_timeout_s=37,
                     ):
                         events.append(event)
@@ -482,15 +495,18 @@ def run(args):
                                             "heard": original["content"]}) + "\n")
                 disk_ok = step.check_disk(workspace)
                 receipts_ok = step.check_receipts(calls)
+                passed = bool(disk_ok and receipts_ok and final and not failure)
                 print(json.dumps({
                     "case": args.case, "step": step.name, "input": "speech" if args.spoken else "text",
-                    "passed": bool(disk_ok and receipts_ok and final and not failure),
+                    "passed": passed,
                     "disk_verified": disk_ok, "required_receipts": receipts_ok,
                     "seconds": round(time.monotonic() - second, 2), "error": failure,
                     "calls": [{"tool": e.call.name, "status": e.status, "action": e.call.arguments.get("action"),
                                "error": e.data.get("error"), "exit_code": e.data.get("exit_code")}
                               for e in calls],
                 }), flush=True)
+                if args.fail_fast and not passed and step.name != "regex_compile_and_repair":
+                    break
     finally:
         server.close()
 
@@ -506,6 +522,8 @@ def main():
     parser.add_argument("--model", default="ornith-1.5-9b")
     parser.add_argument("--spoken", action="store_true")
     parser.add_argument("--spoken-voice", choices=("espeak", "native"), default="espeak")
+    parser.add_argument("--recordings", type=Path, help="directory containing one WAV named after each step")
+    parser.add_argument("--fail-fast", action="store_true", help="skip dependent stages after an unrecovered failure")
     run(parser.parse_args())
 
 

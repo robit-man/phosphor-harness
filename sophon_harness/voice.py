@@ -245,7 +245,8 @@ def conduct_turn(audio, history, profile, runtime, embed, tools, *, sink=None, f
     try:
         for event in tools.run_committed_turn(
             runtime, messages, media=media, cancelled=cancel,
-            max_new_tokens=profile["max_new_tokens"], max_tool_rounds=VOICE_TOOL_ROUNDS,
+            max_new_tokens=profile["max_new_tokens"],
+            max_tool_rounds=getattr(runtime.backplane, "tool_rounds", VOICE_TOOL_ROUNDS),
             language=profile["language"],
         ):
             if isinstance(event, NativeAssistantTurn):
@@ -302,9 +303,11 @@ def start(args):
         def embed(pcm, _cancel):
             return AudioTurn(pcm, image=image_part(args.image) if args.image is not None else None)
 
-        with OrnithBackplane(args.ornith_url, args.ornith_model) as backplane:
+        transcription_url = profile.get("transcription_url")
+        with OrnithBackplane(args.ornith_url, args.ornith_model, transcription_url=transcription_url) as backplane:
             run_voice(args, profile, backplane, embed, {
-                "backplane": args.ornith_model, "audio_path": "trained_transcript_bridge",
+                "backplane": args.ornith_model,
+                "audio_path": "configured_transcription_worker" if transcription_url else "trained_transcript_bridge",
                 "image_attached": args.image is not None,
             })
         return

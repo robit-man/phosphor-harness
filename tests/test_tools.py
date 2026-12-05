@@ -36,7 +36,8 @@ class ToolTests(unittest.TestCase):
 
             with PortalTools("http://127.0.0.1:18214", token,
                              transport=httpx.MockTransport(handler)) as tools:
-                self.assertEqual(len(tools.definitions), 4)
+                self.assertEqual({item["function"]["name"] for item in tools.definitions},
+                                 {"tool_search", "get_current_time", "shell", "get_news_headlines", "regex_build"})
                 self.assertEqual(tools.invoke("get_current_time", {}), {"value": 323})
                 original = {"command": "printf fixture", "intent": "inspect"}
                 self.assertEqual(tools.invoke("shell", original), {"value": 323})
