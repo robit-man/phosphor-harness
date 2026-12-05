@@ -17,12 +17,14 @@ export PYTHONPATH="$code${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUNBUFFERED=1
 pids=()
 cleanup() {
+    unlink "$state/voice.ready" 2>/dev/null || :
     for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || :; done
     wait || :
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT HUP
 
+unlink "$state/voice.ready" 2>/dev/null || :
 start() {
     "$@" &
     pids+=("$!")
@@ -51,7 +53,6 @@ with ExitStack() as stack:
             raise SystemExit(f"Phosphor needs free loopback port {port}: {error}")
 PY
 mkdir -p "$state/workspace"
-unlink "$state/voice.ready" 2>/dev/null || :
 start "$tools_python" -m sophon_harness.portal_server \
     --adapters "$sources/qwen_omni_adapters" --state "$state" --workspace "$state/workspace" "${camera[@]}"
 ready http://127.0.0.1:18214/api/status "${pids[-1]}" 401

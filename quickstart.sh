@@ -107,10 +107,15 @@ else
 fi
 
 use_broker=no
-if need docker && docker gpu --help >/dev/null 2>&1; then
-    docker gpu discover
-    [[ "$gpu" == GPU-* ]] || fail "the GPU broker requires a physical GPU UUID"
-    use_broker=yes
+if need docker; then
+    if broker_status=$(docker gpu discover 2>&1); then
+        printf '%s\n' "$broker_status"
+        [[ "$gpu" == GPU-* ]] || fail "the GPU broker requires a physical GPU UUID"
+        use_broker=yes
+    elif [[ -d /usr/local/share/ollama-unify || ( "$broker_status" != *'unknown command: docker gpu'* &&
+            "$broker_status" != *"'gpu' is not a docker command"* ) ]]; then
+        fail "GPU broker discovery failed: $broker_status"
+    fi
 elif [[ -d /usr/local/share/ollama-unify ]]; then
     fail "this host requires docker gpu and its broker"
 fi
