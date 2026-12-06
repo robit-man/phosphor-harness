@@ -342,7 +342,9 @@ def start(args):
 
 
 def run_voice(args, profile, backplane, embed, metadata):
-    runtime = NativeTurnRuntime(backplane, SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice")))
+    duplex = bool(args.ornith_url and (args.duplex or profile.get("duplex", False)))
+    speech = SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice"), exclude_consumer_wait=duplex)
+    runtime = NativeTurnRuntime(backplane, speech)
     replay_history = deque(maxlen=6)
     with PortalTools(args.tools_url, args.token_file, tool_timeout_s=profile.get("tool_timeout_s", 20)) as tools:
         log(event="voice_ready", catalog_size=len(tools.definitions), **metadata)
@@ -364,7 +366,7 @@ def run_voice(args, profile, backplane, embed, metadata):
             if ready_file is not None:
                 ready_file.touch()
 
-        if args.ornith_url and (args.duplex or profile.get("duplex", False)):
+        if duplex:
             from .duplex_voice import run_microphone
 
             if hashlib.sha256(args.vad.read_bytes()).hexdigest() != SOPHON_VAD_SHA256:
