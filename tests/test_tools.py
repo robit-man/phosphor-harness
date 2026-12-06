@@ -137,6 +137,18 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(result["weekday"], "Monday")
         self.assertEqual(result["formatted_date"], "Monday, January 20, 2025")
         self.assertEqual(result["time"], "08:35:00")
+        self.assertEqual(result["formatted_time"], "8:35 AM")
+        self.assertEqual(result["formatted_time_with_seconds"], "8:35:00 AM")
+
+    def test_full_clock_receipt_preserves_local_wall_time_and_precision(self):
+        from sophon_harness.grounded_tasks import format_clock_receipt
+
+        value = {"date": "2026-12-06", "time": "2026-12-06T15:07:22-08:00", "timezone": "PST"}
+        self.assertEqual(format_clock_receipt(value), {
+            "weekday": "Sunday", "formatted_date": "Sunday, December 6, 2026",
+            "formatted_time": "3:07 PM", "formatted_time_with_seconds": "3:07:22 PM",
+        })
+        self.assertNotIn("formatted_time", format_clock_receipt({"time": "unavailable"}))
 
     def test_images_and_portal_token_do_not_enter_text_context(self):
         with TemporaryDirectory() as directory:

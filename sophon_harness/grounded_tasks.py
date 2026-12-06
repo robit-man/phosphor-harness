@@ -1,7 +1,7 @@
 """Completion evidence for named browser links and fresh device-clock requests."""
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, time
 import json
 
 from .learned_skills import FOLLOW_LINK, _label
@@ -53,6 +53,26 @@ def _mentions_label(request, label):
     return normalized_words(label) in normalized_words(request)
 
 
+def format_clock_receipt(data):
+    """Derive the display fields from a successful adapter clock reading."""
+    fields = {}
+    if isinstance(raw_date := data.get("date"), str):
+        local_date = date.fromisoformat(raw_date)
+        fields.update(weekday=local_date.strftime("%A"),
+                      formatted_date=f"{local_date:%A, %B} {local_date.day}, {local_date.year}")
+    if isinstance(raw_time := data.get("time"), str):
+        try:
+            local_time = time.fromisoformat(raw_time)
+        except ValueError:
+            try:
+                local_time = datetime.fromisoformat(raw_time).timetz()
+            except ValueError:
+                return fields
+        fields.update(formatted_time=local_time.strftime("%I:%M %p").lstrip("0"),
+                      formatted_time_with_seconds=local_time.strftime("%I:%M:%S %p").lstrip("0"))
+    return fields
+
+
 def _clock_value(data, field):
     try:
         local_date = date.fromisoformat(data["date"])
@@ -61,13 +81,13 @@ def _clock_value(data, field):
         if field == "weekday":
             return local_date.strftime("%A")
         if field == "date":
-            return f"{local_date:%A, %B} {local_date.day}, {local_date.year}"
+            return format_clock_receipt({"date": data["date"]})["formatted_date"]
         if field == "timezone":
             return data["timezone"]
-        clock = datetime.fromisoformat(data["time"])
-        spoken_time = clock.strftime("%I:%M %p").lstrip("0")
+        fields = format_clock_receipt(data)
+        spoken_time = fields["formatted_time"]
         if field == "date_time":
-            return f"{local_date:%A, %B} {local_date.day}, {local_date.year}, at {spoken_time}"
+            return f"{fields['formatted_date']}, at {spoken_time}"
         return spoken_time
     except (KeyError, TypeError, ValueError):
         return None

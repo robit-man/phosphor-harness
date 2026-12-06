@@ -104,9 +104,10 @@ TOOL_RECEIPT_GUIDANCE = (
     "Check the tool result before reporting an outcome, and use any failure receipt to recover or explain the blocker."
 )
 CLOCK_GUIDANCE = (
-    f"For a current date, time, or time zone, call {CLOCK} during the current turn. Use the receipt's "
-    "formatted date verbatim when giving the full date, including its verified weekday. A previous answer does not "
-    "check the current clock."
+    f"For a current date, time, or time zone, call {CLOCK} during the current turn. A previous answer does not "
+    "check the current clock. Use the receipt's formatted_date for the full date, formatted_time for the time, "
+    "and formatted_time_with_seconds when seconds were requested. State the requested information once. "
+    "Include the timezone or UTC offset when the user asks for it."
 )
 SPOKEN_PROGRESS_GUIDANCE = (
     f"Use the {THINKING_TOOL} tool when the user asks to change or check the device's spoken progress setting. "

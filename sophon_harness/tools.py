@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-from datetime import date
 import hashlib
 import json
 from pathlib import Path
@@ -14,6 +13,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from .bluetooth import bluetooth_observation
+from .grounded_tasks import CLOCK, format_clock_receipt
 from .learned_skills import BrowserLearningTurn, FOLLOW_LINK, SkillStore, follow_link
 from .speak_thinking import TOOL_NAME as THINKING_TOOL
 from .news import get_headlines
@@ -285,12 +285,8 @@ class PortalTools:
             adapter_arguments = {"action": "scan", "timeout_s": 5}
         try:
             value = self._adapter_result(adapter_name, adapter_arguments)
-            if name == "get_current_time" and isinstance(value.get("date"), str):
-                local_date = date.fromisoformat(value["date"])
-                value["weekday"] = local_date.strftime("%A")
-                value["formatted_date"] = (
-                    f"{value['weekday']}, {local_date.strftime('%B')} {local_date.day}, {local_date.year}"
-                )
+            if name == CLOCK and value.get("ok") is not False and not value.get("error"):
+                value.update(format_clock_receipt(value))
             if browser_receipt is not None and name == "browser_interact":
                 browser_receipt(arguments, value)
             if standalone_wifi:
