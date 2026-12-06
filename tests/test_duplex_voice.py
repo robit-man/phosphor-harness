@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 
 try:
-    from sophon_harness.duplex_voice import DuplexVoice
+    from sophon_harness.duplex_voice import INTERRUPTED_TURN_CONTEXT, DuplexVoice
     from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
     from training_suite.sophon_acoustic_session import INPUT_FRAME_BYTES
     from training_suite.sophon_runtime import NativeToolResult, NativeTurnRuntime
@@ -28,12 +28,14 @@ class _Backplane:
     def __init__(self, with_tool):
         self.with_tool = with_tool
         self.inputs = []
+        self.messages = []
         self.staged = Event()
 
     def interruptible(self, _cancelled):
         return nullcontext()
 
     def complete_turn(self, messages, *, media, tools, audio_index, max_new_tokens, cancelled):
+        self.messages.append(messages)
         if self.with_tool and messages[-1]["role"] == "user":
             self.inputs.append(media.pcm)
             self.staged.set()
@@ -146,6 +148,39 @@ class DuplexVoiceTests(unittest.TestCase):
         self.assertTrue(backplane.staged.wait(1))
         self.assertEqual(backplane.inputs[-1], frame(1) + frame(2) + frame(3) + frame(4))
         self.assertTrue(next(event for event in events if event["event"] == "barge_in")["merged"])
+        self.assertNotIn(INTERRUPTED_TURN_CONTEXT, backplane.messages[-1][0]["content"])
+
+    def test_interrupted_history_includes_tool_receipts_and_marks_the_next_revised_draft(self):
+        loop, backplane, _, tools, events = self.make_loop({
+            0: [SpeechBoundary("speech_started", 0)],
+            1: [SpeechBoundary("draft", 1, 1), SpeechBoundary("commit", 1, 1)],
+            2: [SpeechBoundary("speech_started", 2)],
+            3: [SpeechBoundary("draft", 3, 3)],
+            4: [SpeechBoundary("speech_resumed", 4)],
+            5: [SpeechBoundary("draft", 5, 5)],
+            6: [SpeechBoundary("commit", 6, 5)],
+        }, with_tool=True)
+        loop.feed(0, frame(1))
+        loop.feed(1, frame(2))
+        self.play_until(loop, lambda: loop.player is not None)
+        self.assertEqual(tools.dispatches, ["clock"])
+        backplane.staged.clear()
+        loop.feed(2, frame(3))
+        loop.feed(3, frame(4))
+        self.assertTrue(backplane.staged.wait(1))
+        backplane.staged.clear()
+        loop.feed(4, frame(5))
+        loop.feed(5, frame(6))
+        self.assertTrue(backplane.staged.wait(1))
+        self.assertEqual(tools.dispatches, ["clock"])
+        revised = backplane.messages[-1]
+        self.assertIn(INTERRUPTED_TURN_CONTEXT, revised[0]["content"])
+        self.assertTrue(any(message["role"] == "tool" and message["tool_call_id"] == "clock"
+                            for message in revised))
+        self.assertEqual([event["follows_interruption"] for event in events if event["event"] == "draft_started"],
+                         [False, True, True])
+        loop.feed(6, frame(0))
+        self.assertFalse(loop.follows_interruption)
 
     def test_playback_accumulates_short_chunks_before_starting(self):
         loop, _, speech, _, events = self.make_loop({

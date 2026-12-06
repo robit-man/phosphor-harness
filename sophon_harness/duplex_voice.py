@@ -29,6 +29,11 @@ from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
 
 PLAYBACK_BYTES_PER_SECOND = 48_000
+INTERRUPTED_TURN_CONTEXT = (
+    "An earlier response was interrupted. Use its retained history to resolve references. "
+    "Continue that work only if the current user request asks you to resume it. "
+    "Retained tool receipts describe actions completed before the interruption."
+)
 PLAYBACK_LOW_WATER_SECONDS = 0.04
 MERGE_WINDOW_SECONDS = 2.0
 PREROLL_FRAMES = 20
@@ -91,6 +96,7 @@ class _Turn:
     failure_stage: str | None = None
     progress_cancelled: Event = field(default_factory=Event)
     reasoning_speech: LiveReasoningSpeech | None = None
+    follows_interruption: bool = False
 
     def close_segment(self):
         if self.speech and self.speech[-1].end is None:
@@ -151,6 +157,7 @@ class DuplexVoice:
         self.progress_queued_until = None
         self.log_voice_diagnostics = profile.get("log_voice_diagnostics") is True
         self.prefix = b""
+        self.follows_interruption = False
         self.speaking = False
         self.number = 0
         self.session = AcousticTurnSession(self._generate, lambda pcm, _cancel: pcm, max_output_events=8)
@@ -235,13 +242,18 @@ class DuplexVoice:
 
     def _draft(self, through):
         self.number += 1
-        messages = [{"role": "system", "content": self.profile["system_prompt"]}]
+        instructions = self.profile["system_prompt"]
+        if self.follows_interruption:
+            instructions = f"{instructions}\n\n{INTERRUPTED_TURN_CONTEXT}"
+        messages = [{"role": "system", "content": instructions}]
         for previous in self.history:
             messages.extend(previous)
         messages.append({"role": "user", "content": "", "voice_turn": self.number})
-        turn = self.turn = _Turn(self.number, self.prefix, password=self.tools.password_request)
+        turn = self.turn = _Turn(self.number, self.prefix, password=self.tools.password_request,
+                                 follows_interruption=self.follows_interruption)
         turn.generation = self.session.speech_stopped(messages, through_seq=through)
-        self.log(event="draft_started", generation=turn.generation)
+        self.log(event="draft_started", generation=turn.generation,
+                 follows_interruption=turn.follows_interruption)
 
     def _stop_player(self):
         self._stop_progress()
@@ -343,8 +355,11 @@ class DuplexVoice:
                      and now - old.committed_at < MERGE_WINDOW_SECONDS)
         if merge:
             self.prefix = old.pcm
+            self.follows_interruption = old.follows_interruption
         else:
-            self._retain(old.history(interrupted=True, now=now))
+            retained = old.history(interrupted=True, now=now)
+            self._retain(retained)
+            self.follows_interruption = bool(retained)
         self.log(event="barge_in", generation=old.generation, merged=merge, resumed=resumed)
 
     def _retain(self, messages):
@@ -367,6 +382,7 @@ class DuplexVoice:
                     self.tools.password_request = None
                 self.session.commit(turn.generation)
                 self.prefix = b""
+                self.follows_interruption = False
                 self.speaking = False
                 self.log(event="turn_committed", generation=turn.generation)
         if not self.speaking:
