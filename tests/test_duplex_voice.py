@@ -10,6 +10,7 @@ try:
     from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
     from training_suite.sophon_acoustic_session import INPUT_FRAME_BYTES
     from training_suite.sophon_runtime import NativeToolResult, NativeTurnRuntime
+    from training_suite.sophon_speech import SophonSpeechDeadlineExceeded
     from training_suite.sophon_vad import SpeechBoundary
 except ModuleNotFoundError as error:
     if error.name != "training_suite":
@@ -157,3 +158,23 @@ class DuplexVoiceTests(unittest.TestCase):
         speech.more.set()
         self.play_until(loop, lambda: loop.player is not None)
         self.assertIn("first_non_silent_pcm", [event["event"] for event in events])
+
+    def test_synthesis_failure_retains_generation_and_type_after_playback_starts(self):
+        loop, _, speech, _, events = self.make_loop({
+            0: [SpeechBoundary("speech_started", 0), SpeechBoundary("draft", 0, 0), SpeechBoundary("commit", 0, 0)],
+        }, with_tool=False)
+
+        def frames(*_, **_options):
+            yield b"\x11\x11" * 960
+            raise SophonSpeechDeadlineExceeded("The worker exceeded its deadline.")
+
+        speech.frames = frames
+        loop.feed(0, frame(1))
+        self.play_until(loop, lambda: any(event["event"] == "turn_failed" for event in events))
+        typed = next(event for event in events if event["event"] == "voice_synthesis_failed")
+        terminal = next(event for event in events if event["event"] == "turn_failed")
+        self.assertEqual(typed["error_type"], "SophonSpeechDeadlineExceeded")
+        self.assertEqual(typed["pcm_bytes_received"], 1920)
+        self.assertEqual(terminal["failure_stage"], "speech_synthesis")
+        self.assertEqual(terminal["generation"], typed["generation"])
+        self.assertEqual(terminal["speaker_exit_code"], 0)

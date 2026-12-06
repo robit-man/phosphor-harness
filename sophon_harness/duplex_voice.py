@@ -83,7 +83,7 @@ class _Turn:
     first_generated_pcm: bool = False
     first_pcm: bool = False
     ended: bool = False
-    failed: bool = False
+    failure_stage: str | None = None
     progress_cancelled: Event = field(default_factory=Event)
     reasoning_speech: LiveReasoningSpeech | None = None
 
@@ -375,10 +375,12 @@ class DuplexVoice:
             self.pending_audio.extend(event.pcm)
             return
         if isinstance(event, NativeSpeechFailure):
-            turn.failed = True
+            turn.failure_stage = "speech_synthesis"
             turn.segment_complete = True
+            self.log(event="voice_synthesis_failed", generation=turn.generation,
+                     error_type=getattr(event, "error_type", None), pcm_bytes_received=turn.received)
             return
-        if not turn.failed:
+        if turn.failure_stage is None:
             turn.close_segment()
         if isinstance(event, NativeAssistantTurn):
             message = event.as_message()
@@ -422,7 +424,8 @@ class DuplexVoice:
                     turn.prompts.add(handle)
         elif isinstance(event, AcousticTurnDone):
             turn.ended = True
-            turn.failed |= event.status != "ok"
+            if event.status != "ok" and turn.failure_stage is None:
+                turn.failure_stage = "acoustic_session"
 
     def play(self):
         turn = self.turn
@@ -462,7 +465,8 @@ class DuplexVoice:
             except BrokenPipeError:
                 self._speech_started(False)
                 self.speaking = False
-                self.log(event="turn_failed", error_type="PlaybackPipeClosed")
+                self.log(event="turn_failed", generation=turn.generation, error_type="PlaybackPipeClosed",
+                         failure_stage="speaker_pipe")
                 return
             if not turn.first_pcm and np.any(np.abs(np.frombuffer(
                 self.pending_audio[:written & ~1], dtype="<i2",
@@ -480,14 +484,21 @@ class DuplexVoice:
             self.player.stdin.close()
         if turn.ended and (self.player is None or self.player.poll() is not None):
             self._stop_progress()
-            if not turn.failed and turn.first_pcm and (self.player is None or self.player.returncode == 0):
+            player_status = self.player.returncode if self.player is not None else None
+            failure_stage = turn.failure_stage
+            if failure_stage is None and player_status not in (None, 0):
+                failure_stage = "speaker_process"
+            if failure_stage is None and not turn.first_pcm:
+                failure_stage = "no_audible_pcm"
+            if failure_stage is None:
                 self._retain(turn.history())
                 if len(turn.prompts) == 1 and turn.messages and turn.messages[-1]["content"] == PASSWORD_REQUEST:
                     self.tools.password_request = next(iter(turn.prompts)), time.monotonic() + 75
                 self.log(event="turn_complete", generation=turn.generation, retained_turns=len(self.history))
             else:
                 self._retain(turn.history(interrupted=True, now=time.monotonic()))
-                self.log(event="turn_failed", generation=turn.generation, error_type="DuplexTurnFailed")
+                self.log(event="turn_failed", generation=turn.generation, error_type="DuplexTurnFailed",
+                         failure_stage=failure_stage, speaker_exit_code=player_status)
             self.player = None
             self.session.playback_finished(turn.generation)
             self.turn = None
