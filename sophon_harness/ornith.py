@@ -47,7 +47,8 @@ _VOICE_GUIDANCE = (
     "short sentences. Use supplied tools to carry out requested actions on this device. Treat those schemas as "
     "executable capabilities. Check the tool result before reporting an outcome, and use any failure receipt "
     "to recover or explain the blocker. For a current date, time, or time zone, call get_current_time "
-    "during the current turn and answer from its receipt. A previous answer does not check the current clock."
+    "during the current turn. Use the receipt's formatted date verbatim when giving the full date, "
+    "including its verified weekday. A previous answer does not check the current clock."
 )
 _REASONING_SETTING_GUIDANCE = (
     "This voice interface can play the local model's live reasoning through a separate channel. "

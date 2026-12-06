@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import date
 import hashlib
 import json
 from pathlib import Path
@@ -326,6 +327,12 @@ class PortalTools:
             adapter_arguments = {"action": "scan", "timeout_s": 5}
         try:
             value = self._adapter_result(adapter_name, adapter_arguments)
+            if name == "get_current_time" and isinstance(value.get("date"), str):
+                local_date = date.fromisoformat(value["date"])
+                value["weekday"] = local_date.strftime("%A")
+                value["formatted_date"] = (
+                    f"{value['weekday']}, {local_date.strftime('%B')} {local_date.day}, {local_date.year}"
+                )
             if browser_receipt is not None and name == "browser_interact":
                 browser_receipt(arguments, value)
             if standalone_wifi:

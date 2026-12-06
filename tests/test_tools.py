@@ -89,6 +89,28 @@ class ToolTests(unittest.TestCase):
                 self.assertEqual(tools.invoke("shell", original), {"value": 323})
                 self.assertEqual(dispatched, [{}, original])
 
+    def test_clock_receipt_includes_the_calendar_weekday(self):
+        with TemporaryDirectory() as directory:
+            token = Path(directory) / "token"
+            token.write_text("a" * 32)
+            token.chmod(0o600)
+
+            def handler(request):
+                if request.method == "GET":
+                    return httpx.Response(200, json={"tools": [
+                        definition("tool_search"), definition("get_current_time"),
+                    ]})
+                return httpx.Response(200, json={"result": {
+                    "date": "2025-01-20", "time": "08:35:00",
+                }})
+
+            with PortalTools("http://127.0.0.1:18214", token,
+                             transport=httpx.MockTransport(handler)) as tools:
+                result = tools.invoke("get_current_time", {})
+        self.assertEqual(result["weekday"], "Monday")
+        self.assertEqual(result["formatted_date"], "Monday, January 20, 2025")
+        self.assertEqual(result["time"], "08:35:00")
+
     def test_images_and_portal_token_do_not_enter_text_context(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
