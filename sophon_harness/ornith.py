@@ -8,7 +8,6 @@ from collections import Counter
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import date
 from io import BytesIO
 import json
 import logging
@@ -57,7 +56,7 @@ _REASONING_SETTING_GUIDANCE = (
     "Use the speak-thinking tool to change or check that setting and acknowledge its result. The runtime handles "
     "the audio stream. When the user wants an explanation of an answer, give the explanation in ordinary speech."
 )
-_EXPLICIT_READ_ONLY = {"safe_math_eval", "scan_wifi_networks", "get_current_time", "get_system_snapshot", "capture_view"}
+_EXPLICIT_READ_ONLY = {"scan_wifi_networks", "capture_view"}
 _FILE_TOOLS = {"shell", "workspace_file", "regex_build", "regex_example", "regex_infer_fields", "regex_save"}
 _REGEX_SAVE_TOOL = {"type": "function", "function": {
     "name": "regex_save",
@@ -87,11 +86,6 @@ _REGEX_REQUEST = re.compile(r"\b(?:regex|regular expression)\b", re.I)
 _RERUN_VERIFICATION = re.compile(r"\b(?:re[- ]?run|repeat)\b[^.!?\n]{0,160}"
                                  r"\b(?:validat\w*|verif\w*|check\w*|test\w*)\b", re.I)
 _SHELL_STDIN_REQUEST = re.compile(r"\bstdin\s+(?:argument|field|parameter)\b", re.I)
-_DIRECT_DATE = re.compile(
-    r"(?:what(?:'s| is)|tell me|can you tell me) (?:the )?(?:current |today's )?date(?: today| right now)?"
-    r"|(?:can you tell me )?what (?:day|date) is (?:it(?: today)?|today)"
-    r"|(?:can you tell me )?what (?:the date is today|today's date is)", re.I,
-)
 _RECALL_REQUEST = re.compile(
     r"\b(?:do you remember|can you recall|what did (?:i|we) (?:say|discuss|talk about|tell you)|"
     r"(?:find|search|recall) (?:our |my )?(?:past|earlier|previous) (?:conversation|discussion))\b", re.I,
@@ -290,20 +284,6 @@ def _shell_stdin_arguments(arguments):
         if printed in {data, data + "\n"}:
             return {**arguments, "command": command[prefix.end():], "stdin": printed}
     raise ValueError("put the input only in stdin and have the command read from standard input")
-
-
-def _current_date_turn(receipts):
-    for entry in reversed(receipts):
-        if entry["role"] == "tool" and entry.get("name") == "get_current_time":
-            envelope = json.loads(entry["content"])
-            try:
-                if envelope.get("status") == "ok":
-                    current = date.fromisoformat(envelope["data"]["date"])
-                    return NativeAssistantTurn(f"Today is {current:%A, %B} {current.day}, {current.year}.", ())
-            except (TypeError, ValueError, KeyError):
-                pass
-            return NativeAssistantTurn("I couldn't read the current date from the device clock.", ())
-    return NativeAssistantTurn("", (NativeToolCall(uuid4().hex, "get_current_time", {}),))
 
 
 @dataclass(frozen=True)
@@ -700,7 +680,9 @@ class OrnithBackplane:
                                            "clock_first": task.clock_first,
                                            "proposed_links": [str(label)[:160] for label in proposal.get("links", [])[:3]]
                                            if isinstance(proposal.get("links"), list) else []})
-        if not (task.links or task.clock != "none") or cancelled.is_set():
+        # Standalone reads use the model's ordinary structured decision and receipt.
+        # The planner only owns ordered browser workflows.
+        if not task.links or cancelled.is_set():
             return None
         progress = task.progress(current)
         if candidates := task.repair_candidates(progress, request):
@@ -794,7 +776,7 @@ class OrnithBackplane:
                 turn = self._decode(message, tools)
                 if (diagnostics := self._diagnostics.get()) is not None:
                     diagnostics(event="voice_native_decision", calls=turn.calls,
-                                tool_choice=options.get("tool_choice"), attempt=attempt + 1)
+                                tool_choice=options.get("tool_choice"), tools=sorted(schemas), attempt=attempt + 1)
                 turn = validate_visible_turn(turn)
                 if require_tool and not turn.calls:
                     raise ValueError("the requested tool call was omitted")
@@ -886,9 +868,6 @@ class OrnithBackplane:
         rounds = [entry["tool_calls"] for entry in current if entry.get("tool_calls")]
         requests = [message["content"] for message in rendered if message["role"] == "user"]
         request = requests[-1] if requests else None
-        if (request and _DIRECT_DATE.fullmatch(request.strip().replace("’", "'").rstrip(" .?!"))
-                and any(tool["function"]["name"] == "get_current_time" for tool in tools or ())):
-            return _current_date_turn(current)
         if media is not None and audio_index is not None:
             if media.audio_observation:
                 rendered[audio_index]["content"] += "\n\nAcoustic observation: " + json.dumps(media.audio_observation)

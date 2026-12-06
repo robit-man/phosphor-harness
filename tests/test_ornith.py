@@ -91,23 +91,56 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(decision["calls"], turn.calls)
         self.assertEqual(decision["tool_choice"], "auto")
 
-    def test_current_date_is_spoken_from_the_clock_receipt(self):
+    def test_current_date_is_model_selected_and_spoken_from_the_clock_receipt(self):
+        from sophon_harness.grounded_tasks import GroundedTask
+
         schema = {"type": "function", "function": {"name": "get_current_time", "parameters": {"type": "object"}}}
+        calculator = {"type": "function", "function": {"name": "safe_math_eval", "parameters": {"type": "object"}}}
         calls = []
+        payloads = []
+        tool_call = {"id": "model-clock", "type": "function",
+                     "function": {"name": "get_current_time", "arguments": "{}"}}
 
         def dispatch(call, _cancelled):
-            calls.append(call.name)
+            calls.append(call.id)
             return NativeToolResult(call, "ok", {"date": "2026-12-05", "time": "2026-12-05T10:44:44-08:00"})
 
-        def handler(_request):
-            self.fail("the device date should come from the clock receipt")
+        def handler(request):
+            payload = json.loads(request.content)
+            payloads.append(payload)
+            if len(payloads) == 1:
+                return completion(content='{"links":[],"clock":"date","clock_first":false}')
+            self.assertEqual(payload["tool_choice"], "auto")
+            self.assertEqual(payload["tools"], [schema, calculator])
+            if len(payloads) == 2:
+                return completion(calls=[tool_call], finish="tool_calls")
+            self.assertEqual(payload["messages"][-1]["tool_call_id"], "model-clock")
+            self.assertEqual(json.loads(payload["messages"][-1]["content"])["data"]["date"], "2026-12-05")
+            return completion(content="Today is Saturday, December 5, 2026.")
 
+        media = AudioTurn(b"", "What's today's date?", grounded_task=GroundedTask())
         with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
             events = list(NativeTurnRuntime(model).run_committed_turn([
-                {"role": "user", "content": "What's today's date?"},
-            ], tools=[schema], dispatch=dispatch, speak=False))
-        self.assertEqual(calls, ["get_current_time"])
+                {"role": "user", "content": ""},
+            ], tools=[schema, calculator], dispatch=dispatch, media=media, speak=False))
+        self.assertEqual(calls, ["model-clock"])
         self.assertEqual(events[-1].text, "Today is Saturday, December 5, 2026.")
+
+    def test_spoken_clock_example_is_not_dispatched_from_planner_output(self):
+        from sophon_harness.grounded_tasks import GroundedTask
+
+        schema = {"type": "function", "function": {"name": "get_current_time", "parameters": {"type": "object"}}}
+        replies = iter([
+            completion(content='{"links":[],"clock":"date","clock_first":false}'),
+            completion(content="Could you tell me today's date?"),
+        ])
+        media = AudioTurn(b"", "Say a polite line asking for today's date.", grounded_task=GroundedTask())
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(lambda _: next(replies))) as model:
+            turn = model.complete_turn([{"role": "user", "content": ""}],
+                                       tools=[schema], media=media, audio_index=0,
+                                       max_new_tokens=160, cancelled=Event())
+        self.assertFalse(turn.calls)
+        self.assertEqual(turn.text, "Could you tell me today's date?")
 
     def test_interruption_cancels_a_backplane_http_request(self):
         from sophon_harness.ornith import OrnithTurnInterrupted
@@ -437,7 +470,7 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(budgets, [160, 320])
         self.assertEqual([call.id for call in turn.calls], ["complete"])
 
-    def test_explicit_calculator_request_keeps_native_args_and_excludes_other_schemas(self):
+    def test_explicit_calculator_request_leaves_selection_and_arguments_with_the_model(self):
         requests = []
 
         def handler(request):
@@ -451,8 +484,8 @@ class OrnithTests(unittest.TestCase):
         with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
             turn = model.complete_turn([{"role": "user", "content": "Use the calculator to multiply 13 by 17."}],
                                        tools=tools, max_new_tokens=160, cancelled=Event())
-        self.assertEqual(requests[0]["tool_choice"], "required")
-        self.assertEqual([schema["function"]["name"] for schema in requests[0]["tools"]], ["safe_math_eval"])
+        self.assertEqual(requests[0]["tool_choice"], "auto")
+        self.assertEqual(requests[0]["tools"], tools)
         self.assertEqual(turn.calls[0].arguments, {"expression": "13 * 17"})
 
     def test_native_image_survives_tool_continuation(self):
