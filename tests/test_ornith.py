@@ -77,13 +77,19 @@ class OrnithTests(unittest.TestCase):
                 "function": {"name": "get_current_time", "arguments": "{}"},
             }], finish="tool_calls")
 
+        events = []
+        cancelled = Event()
         with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
-            turn = model.complete_turn([
-                {"role": "user", "content": "Follow Plan and read its title, then check the device clock."},
-                {"role": "assistant", "content": "", "tool_calls": [click.as_message_call()]},
-                receipt.as_message(),
-            ], tools=[FOLLOW_LINK_SCHEMA, clock], max_new_tokens=100, cancelled=Event())
+            with model.interruptible(cancelled, diagnostics=lambda **fields: events.append(fields)):
+                turn = model.complete_turn([
+                    {"role": "user", "content": "Follow Plan and read its title, then check the device clock."},
+                    {"role": "assistant", "content": "", "tool_calls": [click.as_message_call()]},
+                    receipt.as_message(),
+                ], tools=[FOLLOW_LINK_SCHEMA, clock], max_new_tokens=100, cancelled=cancelled)
         self.assertEqual([call.name for call in turn.calls], ["get_current_time"])
+        decision = next(event for event in events if event.get("event") == "voice_native_decision")
+        self.assertEqual(decision["calls"], turn.calls)
+        self.assertEqual(decision["tool_choice"], "auto")
 
     def test_current_date_is_spoken_from_the_clock_receipt(self):
         schema = {"type": "function", "function": {"name": "get_current_time", "parameters": {"type": "object"}}}

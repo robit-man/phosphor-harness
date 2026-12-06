@@ -791,7 +791,11 @@ class OrnithBackplane:
                 )
                 if cancelled.is_set():
                     return None
-                turn = validate_visible_turn(self._decode(message, tools))
+                turn = self._decode(message, tools)
+                if (diagnostics := self._diagnostics.get()) is not None:
+                    diagnostics(event="voice_native_decision", calls=turn.calls,
+                                tool_choice=options.get("tool_choice"), attempt=attempt + 1)
+                turn = validate_visible_turn(turn)
                 if require_tool and not turn.calls:
                     raise ValueError("the requested tool call was omitted")
                 calls = []

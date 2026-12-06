@@ -3,6 +3,7 @@
 from collections import deque
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
+from hashlib import sha256
 import os
 import select
 import signal
@@ -31,6 +32,10 @@ PLAYBACK_BYTES_PER_SECOND = 48_000
 PLAYBACK_LOW_WATER_SECONDS = 0.04
 MERGE_WINDOW_SECONDS = 2.0
 PREROLL_FRAMES = 20
+
+
+def _call_reference(call):
+    return {"name": call.name, "id_sha256": sha256(call.id.encode()).hexdigest()}
 
 
 @contextmanager
@@ -173,9 +178,11 @@ class DuplexVoice:
                      transcript=(model_audio.user_text or "")[:4096],
                      acoustic_observation=model_audio.audio_observation[:2048])
 
-        def diagnostics(**fields):
+        def diagnostics(*, event="voice_model_request", calls=None, **fields):
             log_transcript()
-            self.log(event="voice_model_request", generation=turn.generation,
+            if calls is not None:
+                fields["calls"] = [_call_reference(call) for call in calls]
+            self.log(event=event, generation=turn.generation,
                      committed=turn.committed_at is not None, **fields)
 
         def progress(text, rate):
@@ -391,7 +398,9 @@ class DuplexVoice:
                 turn.playback_queued_until = None
                 turn.speech.append(_Speech(message, turn.received))
             if event.calls:
-                self.log(event="tool_call", names=[call.name for call in event.calls], generation=turn.generation)
+                self.log(event="tool_call", names=[call.name for call in event.calls], generation=turn.generation,
+                         **({"calls": [_call_reference(call) for call in event.calls]}
+                            if self.log_voice_diagnostics else {}))
         elif isinstance(event, NativeToolResult):
             turn.segment_complete = True
             turn.messages.append(event.as_message())
@@ -400,6 +409,7 @@ class DuplexVoice:
             if event.status == "error" and isinstance(error := data.get("error"), str) and error.isascii() and error.isidentifier():
                 detail["error_code"] = error
             if self.log_voice_diagnostics:
+                detail["id_sha256"] = _call_reference(event.call)["id_sha256"]
                 action = event.call.arguments.get("action")
                 if isinstance(action, str) and len(action) <= 48 and action.isascii() and action.isidentifier():
                     detail["action"] = action
