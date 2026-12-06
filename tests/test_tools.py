@@ -7,7 +7,7 @@ import unittest
 
 import httpx
 
-from sophon_harness.tool_catalog import adapter_catalog, published_tool_definitions, voice_tool_instructions
+from sophon_harness.tool_catalog import FOLLOW_LINK, adapter_catalog, published_tool_definitions, voice_tool_instructions
 from sophon_harness.tools import PortalTools, active_tools
 
 
@@ -38,6 +38,12 @@ class ToolTests(unittest.TestCase):
         instructions = voice_tool_instructions(initial)
         self.assertIn("current turn", instructions)
         self.assertIn("matching failure receipt", instructions)
+
+    def test_discovered_browser_link_schema_is_preserved_when_skill_is_promoted(self):
+        link = definition(FOLLOW_LINK)
+        catalog = adapter_catalog([definition("tool_search"), definition("browser_interact"), link])
+        shown = published_tool_definitions(catalog, promoted_browser_links=True)
+        self.assertEqual([item for item in shown if item["function"]["name"] == FOLLOW_LINK], [link])
 
     def test_browser_navigation_requires_speaker_url_or_prior_tool_observation(self):
         from training_suite.models.native_turn import NativeToolCall

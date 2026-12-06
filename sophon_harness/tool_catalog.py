@@ -88,7 +88,8 @@ def published_tool_definitions(tools, *, promoted_browser_links=False):
         index = list(tools).index("browser_interact")
         browser = definitions[index]
         function = browser["function"]
-        definitions[index:index + 1] = [FOLLOW_LINK_SCHEMA, {**browser, "function": {
+        link = [] if FOLLOW_LINK in tools else [FOLLOW_LINK_SCHEMA]
+        definitions[index:index + 1] = [*link, {**browser, "function": {
             **function, "description": (
                 f"For a link named on the current page, use {FOLLOW_LINK}. "
                 "Use navigate only with a URL supplied or grounded by a tool result. "
