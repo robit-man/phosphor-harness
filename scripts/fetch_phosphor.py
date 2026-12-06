@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 REPO = "cudabenchmarktest/Phosphor"
-REVISION = "4ed4e90776be8785ee3faa92d9dc80f62ddee2e0"
+REVISION = "3b83fc1271aac584988ec4a244e45beafb2eb933"
 CHECKSUMS = Path(__file__).with_name("phosphor-weights.sha256")
 
 
