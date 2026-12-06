@@ -430,6 +430,10 @@ class PortalTools:
         media = options.get("media")
         cancelled = options.get("cancelled")
         browser_learning = BrowserLearningTurn(self._browser, self.skills)
+        if options.get("language", "en") == "en" and hasattr(media, "grounded_task"):
+            from .grounded_tasks import GroundedTask
+
+            media.grounded_task = GroundedTask()
 
         def dispatch(call, cancelled):
             request = getattr(media, "user_text", None) or messages[-1].get("content", "")

@@ -25,6 +25,7 @@ from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCal
 from training_suite.sophon_speech import validate_speech_text
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
+from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
 from .learned_skills import FOLLOW_LINK
 from .regex_tools import tighten_quoted_escapes
 from .speak_thinking import ProgressChatStream, TOOL_NAME as THINKING_TOOL
@@ -137,6 +138,7 @@ class AudioTurn:
     visual_evidence: str | None = None
     visual_requires_tool: bool = False
     audio_observation: str = ""
+    grounded_task: GroundedTask | None = None
 
 
 def image_part(path) -> dict:
@@ -676,8 +678,83 @@ class OrnithBackplane:
                 return None
         return NativeAssistantTurn(failure_text, ())
 
+    def _grounded_turn(self, task, request, rendered, current, tools, cancelled):
+        available = {tool["function"]["name"]: tool for tool in tools}
+        if not task.checked:
+            task.checked = True
+            if not available.keys() & {FOLLOW_LINK, CLOCK}:
+                return None
+            proposal = {}
+            try:
+                message = self._chat([
+                    {"role": "system", "content": TASK_INSTRUCTIONS},
+                    {"role": "user", "content": request},
+                ], max_tokens=128, response_format=TASK_FORMAT)
+                proposal = _arguments(message.get("content"))
+                task.adopt(proposal, request, available)
+            except (ValueError, RuntimeError):
+                logging.getLogger(__name__).info("Could not read a structured plan for the spoken turn")
+            if not cancelled.is_set() and (diagnostics := self._diagnostics.get()) is not None:
+                diagnostics(tools=[], tool_choice=None, streaming=False, workflows=[],
+                            grounded_plan={"links": len(task.links), "clock": task.clock,
+                                           "clock_first": task.clock_first,
+                                           "proposed_links": [str(label)[:160] for label in proposal.get("links", [])[:3]]
+                                           if isinstance(proposal.get("links"), list) else []})
+        if not (task.links or task.clock != "none") or cancelled.is_set():
+            return None
+        progress = task.progress(current)
+        if candidates := task.repair_candidates(progress, request):
+            task.repair_attempted = True
+            checked_links = task.links[:len(task.links) - len(progress.links)]
+            instruction = (
+                TASK_INSTRUCTIONS + " The browser verified these initial labels: " +
+                json.dumps(checked_links, ensure_ascii=False) +
+                ". The next planned label could not be found. These labels are visible and occurred in the request: " +
+                json.dumps(candidates, ensure_ascii=False) +
+                ". Correct the complete sequence only when the user clearly requested a visible candidate next. "
+                "Keep the verified prefix. If no candidate is intended, return the empty plan."
+            )
+            try:
+                message = self._chat([
+                    {"role": "system", "content": instruction},
+                    {"role": "user", "content": request},
+                ], max_tokens=128, response_format=TASK_FORMAT)
+                task.repair_links(_arguments(message.get("content")), progress, candidates, request)
+            except (ValueError, RuntimeError):
+                logging.getLogger(__name__).info("Could not repair the grounded link plan")
+            if cancelled.is_set():
+                return None
+            progress = task.progress(current)
+        while (name := progress.next_tool) is not None:
+            if name == FOLLOW_LINK:
+                remaining = json.dumps(progress.links, ensure_ascii=False)
+                instruction = ("Follow the remaining spoken links in order: " + remaining +
+                               ". Generate one native browser tool call. You may send the whole remaining list "
+                               "as label and then_follow, or send only its first link.")
+            else:
+                instruction = ("Read the current device clock with its native tool. The requested field is " +
+                               progress.clock + ".")
+            turn = self._structured_generation(
+                _system_instruction(rendered, instruction), [available[name]], 256, cancelled,
+                require_tool=True, task_progress=progress, workflow=("grounded_task",),
+            )
+            if turn is not None or cancelled.is_set():
+                return turn
+            task.blocked_tools.add(name)
+            progress = task.progress(current)
+        return self._grounded_reply(progress)
+
+    @staticmethod
+    def _grounded_reply(progress):
+        reply = progress.response()
+        try:
+            validate_speech_text(reply)
+            return validate_visible_turn(NativeAssistantTurn(reply, ()))
+        except ValueError:
+            return NativeAssistantTurn("The tool returned a result I couldn't read aloud safely.", ())
+
     def _structured_generation(self, rendered, tools, max_new_tokens, cancelled, *, require_tool=False,
-                               replacement=None, dictated_content=None, require_stdin=False, workflow=()):
+                               replacement=None, dictated_content=None, require_stdin=False, workflow=(), task_progress=None):
         options = {"tools": tools, "tool_choice": "required" if require_tool else "auto"} if tools else {}
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
         if THINKING_TOOL in schemas:
@@ -708,15 +785,20 @@ class OrnithBackplane:
             if cancelled.is_set():
                 return None
             try:
-                message = self._chat(rendered, max_tokens=max_new_tokens, narrate_progress=True,
-                                     workflow=workflow, **options)
+                message = self._chat(
+                    rendered, max_tokens=max_new_tokens, narrate_progress=task_progress is None or attempt == 0,
+                    workflow=workflow, **options,
+                )
                 if cancelled.is_set():
                     return None
                 turn = validate_visible_turn(self._decode(message, tools))
                 if require_tool and not turn.calls:
                     raise ValueError("the requested tool call was omitted")
                 calls = []
-                for call in turn.calls:
+                # Only the first proposed action can advance a sequential plan. A later
+                # hop with identical arguments still needs its own verified execution.
+                proposed_calls = turn.calls[:1] if task_progress is not None else turn.calls
+                for call in proposed_calls:
                     validate_visible_turn(NativeAssistantTurn(json.dumps(call.arguments), ()))
                     validator = Draft202012Validator(schemas[call.name], registry=Registry())
                     error = next(validator.iter_errors(call.arguments), None)
@@ -725,6 +807,8 @@ class OrnithBackplane:
                             field = error.absolute_path[-1]
                             raise ValueError(f"set {call.name}.{field} to {error.validator_value!r}")
                         raise ValueError(f"{call.name} failed its {error.validator} schema rule")
+                    if task_progress is not None:
+                        task_progress.validate_call(call)
                     if replacement is not None:
                         replacement.validate(call)
                     if require_stdin and call.name == "shell":
@@ -734,20 +818,33 @@ class OrnithBackplane:
                             and call.arguments.get("content") != dictated_content):
                         raise ValueError(f"write the dictated lines with this exact content: {dictated_content!r}")
                     calls.append(call)
-                return NativeAssistantTurn(turn.text, tuple(calls))
+                return NativeAssistantTurn("" if task_progress is not None else turn.text, tuple(calls))
             except ValueError as error:
                 if cancelled.is_set():
                     return None
                 logging.getLogger(__name__).warning(
-                    "Structured generation rejected (attempt %d, reason %s)", attempt + 1, type(error).__name__,
+                    "Structured generation rejected (attempt %d, reason %s)", attempt + 1,
+                    str(error) if task_progress is not None else type(error).__name__,
                 )
                 if attempt == 0:
                     if isinstance(error, OrnithTokenLimit):
                         max_new_tokens = max(max_new_tokens, min(1024 if file_work else 512, max_new_tokens * 2))
+                    retry = "Emit one exact native tool call, or give a short plain-text answer when no tool is needed."
+                    if task_progress is not None:
+                        name = task_progress.next_tool
+                        arguments = {}
+                        if name == FOLLOW_LINK:
+                            arguments["label"] = task_progress.links[0]
+                            if len(task_progress.links) > 1:
+                                arguments["then_follow"] = list(task_progress.links[1:])
+                        retry = f"Emit the native function {name} with these grounded arguments: " + json.dumps(
+                            arguments, ensure_ascii=False,
+                        ) + "."
                     rendered = _system_instruction(
-                        rendered, f"The preceding generation was rejected before execution: {error}. "
-                        "Emit one exact native tool call, or give a short plain-text answer when no tool is needed.",
+                        rendered, f"The preceding generation was rejected before execution: {error}. " + retry,
                     )
+        if task_progress is not None:
+            return None
         return NativeAssistantTurn("I couldn't form a valid tool request for that turn.", ())
 
     def complete_turn(self, messages, *, media=None, tools=None, audio_index=None, max_new_tokens, cancelled):
@@ -792,6 +889,13 @@ class OrnithBackplane:
             if media.audio_observation:
                 rendered[audio_index]["content"] += "\n\nAcoustic observation: " + json.dumps(media.audio_observation)
             rendered = _system_instruction(rendered, _VOICE_GUIDANCE)
+        if request and media is not None and media.grounded_task is not None and not media.visual_evidence:
+            if task_turn := self._grounded_turn(
+                media.grounded_task, request, rendered, current, tools or [], cancelled,
+            ):
+                return task_turn
+            if cancelled.is_set():
+                return None
         named_tools = requested_tools(tools or [], request)
         recall_requested = bool(request and _RECALL_REQUEST.search(request) and not rounds
                                 and any(tool["function"]["name"] == "episodic_search" for tool in tools or ()))

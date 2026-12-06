@@ -149,6 +149,8 @@ Explicit requests naming registered tools expose those schemas for the current t
 
 Direct requests for today's date use the local clock tool and speak the calendar date from its receipt.
 
+For English audio turns, the 9B backplane can extract an ordered list of visible links and a local clock reading from the request before it acts. The browser portion uses the learned link tool when it is available. A verified intermediate link leaves later links pending, and a browser result cannot satisfy a clock request. The model emits the native calls and the harness checks them against the pending work. The reply uses the verified title and clock fields. A missing label can trigger one repair using labels Chrome observed and the user named. When the label remains ambiguous, the harness asks for clarification using the observed choices. Other requests continue through the regular tool loop.
+
 The automatic installer chooses an Orin context budget from available unified memory before loading the voice models. `--manual --context TOKENS` sets a fixed window. Other platforms default to 8,192 tokens unless a size is supplied.
 
 The voice profile accepts `tool_timeout_s` for longer calls. A transport timeout may leave the outcome unknown, so verify command effects before requesting another execution.
