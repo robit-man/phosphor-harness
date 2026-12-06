@@ -40,7 +40,7 @@ def test_suppresses_early_final_and_verifies_two_identical_labels_plus_clock():
         requests.append(payload)
         index = len(requests)
         if index == 1:
-            return _completion(content='{"links":["Continue","Continue"],"clock":"month","clock_first":false}')
+            return _completion(content='{"links":["Continue","Continue"],"clock":"month","clock_first":false,"covers_request":true}')
         if index == 2:
             return _completion(content="The page is already open.")
         if index == 5:
@@ -69,7 +69,7 @@ def test_ambiguous_observation_stops_clicking_and_asks_for_the_visible_label():
     def handler(http):
         requests.append(json.loads(http.content))
         if len(requests) == 1:
-            return _completion(content='{"links":["Flights"],"clock":"none","clock_first":false}')
+            return _completion(content='{"links":["Flights"],"clock":"none","clock_first":false,"covers_request":true}')
         return _completion(tool=FOLLOW_LINK, arguments={"label": "Flights"}, identifier="find")
 
     def dispatch(call, _cancel):
@@ -84,7 +84,7 @@ def test_ambiguous_observation_stops_clicking_and_asks_for_the_visible_label():
 def test_draft_cannot_execute_a_planned_tool_before_commit():
     def handler(http):
         if "response_format" in json.loads(http.content):
-            return _completion(content='{"links":["Tickets"],"clock":"none","clock_first":false}')
+            return _completion(content='{"links":["Tickets"],"clock":"none","clock_first":false,"covers_request":true}')
         return _completion(tool=FOLLOW_LINK, arguments={"label": "Tickets"}, identifier="planned")
 
     def uncommitted(*_):
@@ -95,9 +95,28 @@ def test_draft_cannot_execute_a_planned_tool_before_commit():
 
 def test_unquoted_link_plan_cannot_adopt_a_fabricated_label():
     task = GroundedTask()
-    task.adopt({"links": ["Danger"], "clock": "none", "clock_first": False},
+    task.adopt({"links": ["Danger"], "clock": "none", "clock_first": False, "covers_request": True},
                "Follow Tickets", {FOLLOW_LINK})
     assert not task.links
+
+
+def test_partial_grounded_plan_yields_to_general_native_tool_generation():
+    requests = []
+
+    def handler(http):
+        payload = json.loads(http.content)
+        requests.append(payload)
+        if len(requests) == 1:
+            return _completion(content='{"links":[],"clock":"time","clock_first":false,"covers_request":false}')
+        assert payload["tool_choice"] == "auto"
+        return _completion(content="I can address both parts.")
+
+    def unexpected_dispatch(*_args):
+        raise AssertionError("no tool was generated")
+
+    events = _run("Check the time and explain how tides work.", handler, unexpected_dispatch)
+    assert len(requests) == 2
+    assert events[-1].text == "I can address both parts."
 
 
 def test_replans_from_browser_evidence_without_repeating_an_earlier_effect():
@@ -108,10 +127,10 @@ def test_replans_from_browser_evidence_without_repeating_an_earlier_effect():
         requests.append(json.loads(http.content))
         index = len(requests)
         if index == 1:
-            return _completion(content='{"links":["Tickets","open Ferry"],"clock":"none","clock_first":false}')
+            return _completion(content='{"links":["Tickets","open Ferry"],"clock":"none","clock_first":false,"covers_request":true}')
         if index == 4:
             assert "browser verified these initial labels" in requests[-1]["messages"][0]["content"]
-            return _completion(content='{"links":["Tickets","Ferry"],"clock":"none","clock_first":false}')
+            return _completion(content='{"links":["Tickets","Ferry"],"clock":"none","clock_first":false,"covers_request":true}')
         label = {2: "Tickets", 3: "open Ferry", 5: "Ferry"}[index]
         return _completion(tool=FOLLOW_LINK, arguments={"label": label}, identifier=str(index))
 
@@ -136,7 +155,7 @@ def test_failed_browser_generation_leaves_independent_clock_step_runnable():
         requests.append(json.loads(http.content))
         index = len(requests)
         if index == 1:
-            return _completion(content='{"links":["Harbor"],"clock":"month","clock_first":false}')
+            return _completion(content='{"links":["Harbor"],"clock":"month","clock_first":false,"covers_request":true}')
         if index < 4:
             return _completion(content="A claim without a tool call.")
         return _completion(tool=CLOCK, arguments={}, identifier="clock")
@@ -158,7 +177,7 @@ def test_parallel_duplicate_native_calls_only_advance_one_ordered_step():
         requests.append(json.loads(http.content))
         index = len(requests)
         if index == 1:
-            return _completion(content='{"links":["Continue","Continue"],"clock":"none","clock_first":false}')
+            return _completion(content='{"links":["Continue","Continue"],"clock":"none","clock_first":false,"covers_request":true}')
         reply = _completion(tool=FOLLOW_LINK, arguments={"label": "Continue"}, identifier=f"next-{index}")
         if index == 2:
             body = reply.json()
@@ -181,9 +200,9 @@ def test_parallel_duplicate_native_calls_only_advance_one_ordered_step():
 def test_repair_retains_later_requested_links_omitted_from_revised_plan():
     request = "In the browser window, open Gallery, then Tickets."
     task = GroundedTask()
-    task.adopt({"links": ["browser window", "Gallery", "Tickets"], "clock": "none", "clock_first": False},
+    task.adopt({"links": ["browser window", "Gallery", "Tickets"], "clock": "none", "clock_first": False, "covers_request": True},
                request, {FOLLOW_LINK})
     progress = task.progress(())
-    task.repair_links({"links": ["Gallery"], "clock": "none", "clock_first": False},
+    task.repair_links({"links": ["Gallery"], "clock": "none", "clock_first": False, "covers_request": True},
                       progress, ("Gallery",), request)
     assert task.progress(()).links == ("Gallery", "Tickets")

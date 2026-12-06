@@ -10,8 +10,10 @@ CLOCK = "get_current_time"
 CLOCK_FIELDS = ("none", "date", "time", "date_time", "weekday", "month", "timezone")
 TASK_FORMAT = {"type": "json_schema", "json_schema": {
     "name": "requested_observations", "strict": True, "schema": {
-        "type": "object", "additionalProperties": False, "required": ["links", "clock", "clock_first"],
+        "type": "object", "additionalProperties": False,
+        "required": ["links", "clock", "clock_first", "covers_request"],
         "properties": {
+            "covers_request": {"type": "boolean"},
             "links": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
             "clock": {"type": "string", "enum": list(CLOCK_FIELDS)},
             "clock_first": {"type": "boolean"},
@@ -27,14 +29,16 @@ TASK_INSTRUCTIONS = (
     "whether a link exists. Independently set clock to the requested part of the local clock. "
     "Use none when the user did not request the current local date or time. "
     "Set clock_first true only when the user wants the clock before navigation. "
-    "When a request includes work outside these actions, return an empty plan for the entire request. "
-    "An unsupported chain of more than three links also needs an empty plan. "
+    "Set covers_request true only if these actions and reporting their results cover every instruction. "
+    "Set it false if any instruction needs a different capability, including looking up external information, "
+    "performing a calculation, producing a document, or taking an action outside browser links or the clock. "
+    "A request for more than three links is also outside this plan. "
     'Example request: Follow Library, then choose Periodicals, and read the local weekday. '
-    'Example JSON: {"links":["Library","Periodicals"],"clock":"weekday","clock_first":false}. '
+    'Example JSON: {"links":["Library","Periodicals"],"clock":"weekday","clock_first":false,"covers_request":true}. '
     'Example request: In the browser, follow the Advance link twice. '
-    'Example JSON: {"links":["Advance","Advance"],"clock":"none","clock_first":false}. '
+    'Example JSON: {"links":["Advance","Advance"],"clock":"none","clock_first":false,"covers_request":true}. '
     'Example request: Write a shopping list to a file, then tell me the time. '
-    'Example JSON: {"links":[],"clock":"none","clock_first":false}. '
+    'Example JSON: {"links":[],"clock":"time","clock_first":false,"covers_request":false}. '
     "Return one JSON object."
 )
 
@@ -80,7 +84,8 @@ class GroundedTask:
 
     def adopt(self, proposal, request, available):
         labels, clock = proposal.get("links"), proposal.get("clock")
-        if (not isinstance(labels, list) or len(labels) > 3 or clock not in CLOCK_FIELDS
+        if (proposal.get("covers_request") is not True
+                or not isinstance(labels, list) or len(labels) > 3 or clock not in CLOCK_FIELDS
                 or type(proposal.get("clock_first")) is not bool):
             return
         if any(not isinstance(label, str) or not 1 <= len(_label(label)) <= 160

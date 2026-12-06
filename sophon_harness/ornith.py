@@ -889,14 +889,15 @@ class OrnithBackplane:
             if media.audio_observation:
                 rendered[audio_index]["content"] += "\n\nAcoustic observation: " + json.dumps(media.audio_observation)
             rendered = _system_instruction(rendered, _VOICE_GUIDANCE)
-        if request and media is not None and media.grounded_task is not None and not media.visual_evidence:
+        named_tools = requested_tools(tools or [], request)
+        if (request and media is not None and media.grounded_task is not None and not media.visual_evidence
+                and named_tools <= {CLOCK, FOLLOW_LINK}):
             if task_turn := self._grounded_turn(
                 media.grounded_task, request, rendered, current, tools or [], cancelled,
             ):
                 return task_turn
             if cancelled.is_set():
                 return None
-        named_tools = requested_tools(tools or [], request)
         recall_requested = bool(request and _RECALL_REQUEST.search(request) and not rounds
                                 and any(tool["function"]["name"] == "episodic_search" for tool in tools or ()))
         if recall_requested:
