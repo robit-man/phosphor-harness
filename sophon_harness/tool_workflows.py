@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import json
 
 from .learned_skills import FOLLOW_LINK
-from .tools import CORE_TOOLS
+from .tool_catalog import CORE_TOOLS
 
 
 @dataclass(frozen=True)

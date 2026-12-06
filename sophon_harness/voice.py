@@ -30,6 +30,7 @@ from .playback_rearm import PlaybackRearm
 from .speak_thinking import start_reasoning_player
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE, spoken_password
 from .tools import VOICE_TOOL_ROUNDS, PortalTools, active_tools
+from .tool_catalog import voice_tool_instructions
 
 RATE = 16_000
 FRAME = 512
@@ -180,6 +181,10 @@ class VoiceBackplane(NativeAudioBackplane):
     def complete_turn(self, messages, *, media=None, tools=None, audio_index=None,
                       max_new_tokens, cancelled):
         allowed = active_tools(tools or [], messages, audio_index)
+        guidance = voice_tool_instructions(allowed)
+        if guidance and messages and messages[0]["role"] == "system":
+            system, *history = messages
+            messages = [{**system, "content": f"{system['content']}\n\n{guidance}"}, *history]
         with torch.inference_mode():
             packed = self.pack(messages, media, tools=allowed, audio_index=audio_index)
             ids = self.generate(packed, max_new_tokens=max_new_tokens, cancelled=cancelled)

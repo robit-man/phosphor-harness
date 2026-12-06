@@ -29,6 +29,7 @@ from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
 from .learned_skills import FOLLOW_LINK
 from .regex_tools import tighten_quoted_escapes
 from .speak_thinking import ProgressChatStream, TOOL_NAME as THINKING_TOOL
+from .tool_catalog import CLOCK_GUIDANCE, EXPLICIT_READ_TOOLS, FILE_TOOLS, SPOKEN_PROGRESS_GUIDANCE, TOOL_RECEIPT_GUIDANCE
 from .tool_workflows import workflow_context
 from .tools import FILE_TOOL_ROUNDS, VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
@@ -45,20 +46,8 @@ FAILURE_INSTRUCTIONS = (
 _VOICE_GUIDANCE = (
     "Speak naturally to the person in the current exchange and answer their latest words directly. "
     "Use acoustic observations as context when they matter to the request. Keep everyday replies to one or two "
-    "short sentences. Use supplied tools to carry out requested actions on this device. Treat those schemas as "
-    "executable capabilities. Check the tool result before reporting an outcome, and use any failure receipt "
-    "to recover or explain the blocker. For a current date, time, or time zone, call get_current_time "
-    "during the current turn. Use the receipt's formatted date verbatim when giving the full date, "
-    "including its verified weekday. A previous answer does not check the current clock."
+    f"short sentences. {TOOL_RECEIPT_GUIDANCE} {CLOCK_GUIDANCE}"
 )
-_REASONING_SETTING_GUIDANCE = (
-    "This voice interface can play the local model's live reasoning through a separate channel. "
-    "Requests to make that stream audible or available are requests about a supported device setting. "
-    "Use the speak-thinking tool to change or check that setting and acknowledge its result. The runtime handles "
-    "the audio stream. When the user wants an explanation of an answer, give the explanation in ordinary speech."
-)
-_EXPLICIT_READ_ONLY = {"safe_math_eval", "scan_wifi_networks", "get_current_time", "get_system_snapshot", "capture_view"}
-_FILE_TOOLS = {"shell", "workspace_file", "regex_build", "regex_example", "regex_infer_fields", "regex_save"}
 _REGEX_SAVE_TOOL = {"type": "function", "function": {
     "name": "regex_save",
     "description": "Write the compiled pattern from this turn to the requested workspace file.",
@@ -758,7 +747,7 @@ class OrnithBackplane:
         options = {"tools": tools, "tool_choice": "required" if require_tool else "auto"} if tools else {}
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
         if THINKING_TOOL in schemas:
-            rendered = _system_instruction(rendered, _REASONING_SETTING_GUIDANCE)
+            rendered = _system_instruction(rendered, SPOKEN_PROGRESS_GUIDANCE)
         if FOLLOW_LINK in schemas and "browser_navigation" not in workflow:
             rendered = _system_instruction(
                 rendered, "For a named link on the currently open browser page, use "
@@ -767,7 +756,7 @@ class OrnithBackplane:
                 "put the subsequent labels in then_follow. Use direct URL navigation for an address supplied "
                 "by the user or grounded in an observation. A snapshot only observes the page.",
             )
-        file_work = bool(_FILE_TOOLS.intersection(schemas))
+        file_work = bool(FILE_TOOLS.intersection(schemas))
         if file_work:
             rendered = _system_instruction(rendered, _FILE_TOOL_INSTRUCTIONS)
             if schemas.keys() == {"regex_build"}:
@@ -921,7 +910,7 @@ class OrnithBackplane:
                 named_tools.update({"shell", "workspace_file"})
         allowed = active_tools(tools or [], messages, audio_index, explicitly_requested=named_tools)
         first_sentence = re.split(r"[.!?](?:\s|$)", request, maxsplit=1)[0] if named else ""
-        named_read = (named in _EXPLICIT_READ_ONLY and not rounds and not re.search(
+        named_read = (named in EXPLICIT_READ_TOOLS and not rounds and not re.search(
             r"\b(?:if|unless|whether)\b", first_sentence, re.I,
         ) and not (media is not None and media.visual_evidence))
         empty_results = Counter()
@@ -1005,7 +994,7 @@ class OrnithBackplane:
         )
         if len(result_names) == 1 and lookup_attempts >= 2 and sum(empty_results.values()) == lookup_attempts:
             return NativeAssistantTurn("I didn't find any matching results.", ())
-        round_budget = FILE_TOOL_ROUNDS if any(item["function"]["name"] in _FILE_TOOLS for item in allowed) else VOICE_TOOL_ROUNDS
+        round_budget = FILE_TOOL_ROUNDS if any(item["function"]["name"] in FILE_TOOLS for item in allowed) else VOICE_TOOL_ROUNDS
         if allowed and len(rounds) >= round_budget:
             return self._final_answer(rendered, max_new_tokens, cancelled,
                                       failure_text="I reached the tool limit before I could finish that request.")
@@ -1137,7 +1126,7 @@ class OrnithBackplane:
                                                "read completed. Retry the same replacement now using the observed "
                                                f"expected_occurrences {replacement.expected_count}.")
         dictated_content = _dictated_lines(request) if media is not None else None
-        if media is not None and any(tool["function"]["name"] in _FILE_TOOLS for tool in allowed):
+        if media is not None and any(tool["function"]["name"] in FILE_TOOLS for tool in allowed):
             rendered = _system_instruction(rendered, "Transcript capitalization can come from the recognizer. "
                                            "For ordinary words dictated as standalone file lines, write lowercase "
                                            "unless the speaker expressly asks for capitalization. Preserve explicit "

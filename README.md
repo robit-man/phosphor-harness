@@ -63,6 +63,8 @@ In a CUDA-enabled model environment, install this repository and the inference d
 
 Ornith uses the published Q4_K_M language weights and combined BF16 projector. The same loaded 9B model first transcribes committed audio with the trained projector, then responds to the transcript or emits native structured calls. Only visible assistant text reaches the original Sophon Talker. The 9B profile inherits the same tool catalog and six-turn history.
 
+The harness loads adapter tool schemas from the authenticated portal. New adapter tools are discoverable through `tool_search`. Add initial visibility, safe read retries, or workspace handling in `sophon_harness/tool_catalog.py` when a tool needs a harness policy. The same module registers local extensions and provides receipt, clock, and spoken-progress instructions for Ornith and Prism.
+
 Download the pinned weights and verify their sizes and SHA-256 digests. The script fetches the Ornith model, its projector, and the original Sophon speech assets.
 
 ```bash

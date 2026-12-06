@@ -13,31 +13,20 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from .bluetooth import BLUETOOTH_SCAN_TOOL, bluetooth_observation
-from .learned_skills import BrowserLearningTurn, FOLLOW_LINK, FOLLOW_LINK_SCHEMA, SkillStore, follow_link
-from .speak_thinking import SPEAK_THINKING_TOOL, TOOL_NAME as THINKING_TOOL
-from .news import NEWS_TOOL, get_headlines
+from .bluetooth import bluetooth_observation
+from .learned_skills import BrowserLearningTurn, FOLLOW_LINK, SkillStore, follow_link
+from .speak_thinking import TOOL_NAME as THINKING_TOOL
+from .news import get_headlines
 from .portal_server import read_token
-from .regex_tools import REGEX_BUILD_TOOL, REGEX_EXAMPLE_TOOL, REGEX_FIELDS_TOOL, build_regex, infer_workspace_field_regex, read_regex_example
-from .wifi import WIFI_SCAN_TOOL, wifi_observation
+from .regex_tools import build_regex, infer_workspace_field_regex, read_regex_example
+from .tool_catalog import CORE_TOOLS, REPEATABLE_READS, adapter_catalog, published_tool_definitions
+from .tool_catalog import voice_tool_instructions as voice_tool_instructions
+from .wifi import wifi_observation
 
-CORE_TOOLS = (
-    "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
-    "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
-    "browser_interact", "scan_bluetooth_devices", FOLLOW_LINK,
-    THINKING_TOOL,
-)
 VOICE_TOOL_ROUNDS = 6
 FILE_TOOL_ROUNDS = 8
-REPEATABLE_READS = frozenset({
-    "get_current_time", "get_system_snapshot", "get_user_location", "get_portal_capabilities",
-    "safe_math_eval", "memory_read", "memory_search", "document_search", "session_search",
-    "tool_search", "web_search", "web_fetch", "get_news_headlines", "peripheral_inventory", "scan_wifi_networks",
-    "scan_bluetooth_devices",
-})
 MAX_RESPONSE = 24 * 1024 * 1024
 MAX_RECEIPT = 12_000
-_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 _DEVICE_TOOLS = {"serial": "serial_io", "bluetooth_controllers": "bluetooth_io", "network": "network_io"}
 _TOOL_DIRECTIVE = re.compile(
     r"(?:^|[.!?,;]\s+|\b(?:and|then)\s+)\s*(?:please\s+)?(?:use|call|invoke|run)\s+(?:(?:your|the)\s+)?`?",
@@ -181,43 +170,12 @@ class PortalTools:
 
     def _discover(self) -> dict[str, dict]:
         result = self._request("GET", "/api/tools")
-        tools = {}
-        for definition in result["tools"]:
-            function = definition["function"]
-            name = function["name"]
-            if (definition["type"] != "function" or not _NAME.fullmatch(name)
-                    or name in tools or function["parameters"]["type"] != "object"):
-                raise ValueError("invalid or duplicate adapter tool definition")
-            tools[name] = definition
-        if "tool_search" not in tools:
-            raise ValueError("the tool API does not expose typed tool discovery")
-        tools.setdefault("get_news_headlines", NEWS_TOOL)
-        tools.setdefault(THINKING_TOOL, SPEAK_THINKING_TOOL)
-        tools.setdefault("regex_build", REGEX_BUILD_TOOL)
-        if "workspace_file" in tools:
-            tools.setdefault("regex_example", REGEX_EXAMPLE_TOOL)
-            tools.setdefault("regex_infer_fields", REGEX_FIELDS_TOOL)
-        if "network_io" in tools:
-            tools.setdefault("scan_wifi_networks", WIFI_SCAN_TOOL)
-        if "bluetooth_io" in tools:
-            tools.setdefault("scan_bluetooth_devices", BLUETOOTH_SCAN_TOOL)
-        return tools
+        return adapter_catalog(result["tools"])
 
     @property
     def definitions(self) -> list[dict]:
-        definitions = list(self._definitions.values())
-        if "browser_interact" in self._definitions and self.skills.status()["promoted"]:
-            index = list(self._definitions).index("browser_interact")
-            browser = definitions[index]
-            function = browser["function"]
-            definitions[index:index + 1] = [FOLLOW_LINK_SCHEMA, {**browser, "function": {
-                **function, "description": (
-                    "For a link named on the current page, use follow_verified_browser_link. "
-                    "Use navigate only with a URL supplied or grounded by a tool result. "
-                    + function.get("description", "")
-                ),
-            }}]
-        return definitions
+        promoted = "browser_interact" in self._definitions and bool(self.skills.status()["promoted"])
+        return published_tool_definitions(self._definitions, promoted_browser_links=promoted)
 
     def _adapter_result(self, name, arguments):
         value = self._request("POST", f"/api/tools/{quote(name, safe='')}/call",

@@ -7,6 +7,7 @@ import unittest
 
 import httpx
 
+from sophon_harness.tool_catalog import adapter_catalog, published_tool_definitions, voice_tool_instructions
 from sophon_harness.tools import PortalTools, active_tools
 
 
@@ -18,6 +19,26 @@ def definition(name):
 
 
 class ToolTests(unittest.TestCase):
+    def test_new_adapter_tool_is_discoverable_without_a_second_definition(self):
+        extra = definition("read_fixture_state")
+        extra["function"]["parameters"]["properties"] = {"name": {"type": "string"}}
+        discovered = [definition("tool_search"), extra]
+        catalog = published_tool_definitions(adapter_catalog(discovered))
+        self.assertIn(extra, catalog)
+        self.assertNotIn(extra, active_tools(catalog, [], None))
+        found = {"role": "tool", "name": "tool_search",
+                 "content": '{"status":"ok","data":{"allowlisted_only":true,"available_tools":["read_fixture_state"]}}'}
+        self.assertIn(extra, active_tools(catalog, [{"role": "user", "content": "Check the fixture."}, found], None))
+
+    def test_instruction_mentions_only_available_capabilities(self):
+        initial = [definition("tool_search")]
+        self.assertNotIn("get_current_time", voice_tool_instructions(initial))
+        self.assertNotIn("speak-thinking", voice_tool_instructions(initial))
+        initial.extend([definition("get_current_time"), definition("speak-thinking")])
+        instructions = voice_tool_instructions(initial)
+        self.assertIn("current turn", instructions)
+        self.assertIn("matching failure receipt", instructions)
+
     def test_browser_navigation_requires_speaker_url_or_prior_tool_observation(self):
         from training_suite.models.native_turn import NativeToolCall
 

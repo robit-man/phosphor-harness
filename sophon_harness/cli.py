@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 import sys
 
-from .tools import CORE_TOOLS, PortalTools
+from .tool_catalog import CORE_TOOLS
+from .tools import PortalTools
 
 
 def main() -> None:
