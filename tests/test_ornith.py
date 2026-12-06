@@ -142,6 +142,31 @@ class OrnithTests(unittest.TestCase):
         self.assertFalse(turn.calls)
         self.assertEqual(turn.text, "Could you tell me today's date?")
 
+    def test_spoken_dialogue_guidance_leaves_words_and_tool_selection_to_the_decoder(self):
+        clock = {"type": "function", "function": {"name": "get_current_time", "parameters": {"type": "object"}}}
+        recorded = []
+
+        def handler(request):
+            payload = json.loads(request.content)
+            recorded.append(payload)
+            guidance = payload["messages"][0]["content"]
+            self.assertIn("say the supplied words", guidance)
+            self.assertIn("claims about real events and device actions", guidance)
+            return completion(content="The lift has arrived.")
+
+        request = "For the training film, read the line: The lift has arrived."
+        media = AudioTurn(b"", request)
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model.complete_turn([{"role": "system", "content": "Speak clearly."},
+                                        {"role": "user", "content": ""}],
+                                       tools=[clock], media=media, audio_index=1,
+                                       max_new_tokens=160, cancelled=Event())
+        self.assertEqual(recorded[0]["messages"][-1]["content"], request)
+        self.assertEqual(recorded[0]["tool_choice"], "auto")
+        self.assertEqual(recorded[0]["tools"], [clock])
+        self.assertEqual(turn.text, "The lift has arrived.")
+        self.assertFalse(turn.calls)
+
     def test_interruption_cancels_a_backplane_http_request(self):
         from sophon_harness.ornith import OrnithTurnInterrupted
 
