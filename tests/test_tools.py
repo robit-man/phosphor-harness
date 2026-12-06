@@ -149,6 +149,7 @@ class ToolTests(unittest.TestCase):
             "formatted_time": "3:07 PM", "formatted_time_with_seconds": "3:07:22 PM",
         })
         self.assertNotIn("formatted_time", format_clock_receipt({"time": "unavailable"}))
+        self.assertEqual(format_clock_receipt({"time": "15:07-08:00"}), {"formatted_time": "3:07 PM"})
 
     def test_images_and_portal_token_do_not_enter_text_context(self):
         with TemporaryDirectory() as directory:

@@ -68,8 +68,11 @@ def format_clock_receipt(data):
                 local_time = datetime.fromisoformat(raw_time).timetz()
             except ValueError:
                 return fields
-        fields.update(formatted_time=local_time.strftime("%I:%M %p").lstrip("0"),
-                      formatted_time_with_seconds=local_time.strftime("%I:%M:%S %p").lstrip("0"))
+        fields["formatted_time"] = local_time.strftime("%I:%M %p").lstrip("0")
+        clock_text = raw_time.replace(" ", "T").rsplit("T", 1)[-1]
+        clock_digits = clock_text.split("+", 1)[0].split("-", 1)[0].rstrip("Z").split(".", 1)[0].replace(":", "")
+        if len(clock_digits) >= 6:
+            fields["formatted_time_with_seconds"] = local_time.strftime("%I:%M:%S %p").lstrip("0")
     return fields
 
 
