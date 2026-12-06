@@ -77,14 +77,14 @@ class _Tools:
 
 @unittest.skipIf(DuplexVoice is None, "requires the pinned Fine-Tuning Suite source")
 class DuplexVoiceTests(unittest.TestCase):
-    def make_loop(self, boundaries, *, with_tool, prebuffer_ms=0):
+    def make_loop(self, boundaries, *, with_tool, prebuffer_ms=0, profile=None):
         backplane, speech, tools = _Backplane(with_tool), _Speech(), _Tools()
         runtime = NativeTurnRuntime(backplane, speech)
         events = []
         detector = SimpleNamespace(feed=lambda seq, _pcm: boundaries.get(seq, ()))
         loop = DuplexVoice(
             {"max_new_tokens": 64, "language": "en", "system_prompt": "Reply briefly.",
-             "playback_prebuffer_ms": prebuffer_ms},
+             "playback_prebuffer_ms": prebuffer_ms, **(profile or {})},
             runtime, lambda pcm, _cancelled: SimpleNamespace(pcm=pcm, user_text="Audible input."),
             tools, detector, lambda: subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL),
             password_reply=lambda *_: self.fail("unexpected password turn"), log=lambda **fields: events.append(fields),
@@ -178,3 +178,24 @@ class DuplexVoiceTests(unittest.TestCase):
         self.assertEqual(terminal["failure_stage"], "speech_synthesis")
         self.assertEqual(terminal["generation"], typed["generation"])
         self.assertEqual(terminal["speaker_exit_code"], 0)
+
+    def test_receipt_effects_require_explicit_live_validation_and_success(self):
+        call = NativeToolCall("private-native-id", "get_system_snapshot", {})
+        result = {"platform": {"system": "Linux", "hostname": "private-hostname"}}
+        for validate, status, password, recorded in (
+            (False, "ok", None, False),
+            (True, "error", None, False),
+            (True, "ok", "password-request", False),
+            (True, "ok", None, True),
+        ):
+            loop, _, _, _, events = self.make_loop({}, with_tool=False, profile={
+                "log_voice_diagnostics": True, "live_validation_audio": validate,
+            })
+            turn = SimpleNamespace(
+                generation=5, password=password, failure_stage=None, messages=[], close_segment=lambda: None,
+            )
+            loop._event(turn, NativeToolResult(call, status, result))
+            receipt = events[-1]
+            self.assertEqual("arguments_sha256" in receipt, recorded)
+            self.assertEqual(receipt.get("validation_effect"), {"system": "Linux"} if recorded else None)
+            self.assertNotIn("private-hostname", str(receipt))
