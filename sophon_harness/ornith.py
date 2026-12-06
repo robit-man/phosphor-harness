@@ -43,13 +43,15 @@ FAILURE_INSTRUCTIONS = (
 )
 # Adapted from the pinned Qwen Omni Adapters live-call system prompt.
 _VOICE_GUIDANCE = (
-    "Speak naturally to the person in the current exchange and answer their latest words directly. "
-    "Use acoustic observations as context when they matter to the request. Keep everyday replies to one or two "
-    "short sentences. Use supplied tools to carry out requested actions on this device. Treat those schemas as "
-    "executable capabilities. Check the tool result before reporting an outcome, and use any failure receipt "
-    "to recover or explain the blocker. For a current date, time, or time zone, call get_current_time "
-    "during the current turn. Use the receipt's formatted date verbatim when giving the full date, "
-    "including its verified weekday. A previous answer does not check the current clock."
+    "Speak naturally and respond to what the person wants from you in this turn. "
+    "Treat lines supplied for reading, performance, translation, or discussion as material for that request. "
+    "Follow delivery cues in the spoken reply. Use acoustic observations as context when they matter. "
+    "Use tools for real actions or observations the caller wants you to perform now. Check the receipt "
+    "before reporting the outcome and use any failure receipt to recover or explain the blocker. "
+    "When the caller asks for the actual current date, time, or time zone, call get_current_time in this turn. "
+    "Use the receipt's formatted date verbatim when giving the full date, including its verified weekday. "
+    "For everyday replies and simple tool results, give the requested substance in one or two short spoken "
+    "sentences. Honor requests that ask for more detail."
 )
 _REASONING_SETTING_GUIDANCE = (
     "This voice interface can play the local model's live reasoning through a separate channel. "
