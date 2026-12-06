@@ -46,8 +46,8 @@ _VOICE_GUIDANCE = (
     "Use acoustic observations as context when they matter to the request. Keep everyday replies to one or two "
     "short sentences. Use supplied tools to carry out requested actions on this device. Treat those schemas as "
     "executable capabilities. Check the tool result before reporting an outcome, and use any failure receipt "
-    "to recover or explain the blocker. For a current date, time, or time zone, use get_current_time "
-    "and answer from the device clock receipt."
+    "to recover or explain the blocker. For a current date, time, or time zone, call get_current_time "
+    "during the current turn and answer from its receipt. A previous answer does not check the current clock."
 )
 _REASONING_SETTING_GUIDANCE = (
     "This voice interface can play the local model's live reasoning through a separate channel. "
@@ -1053,10 +1053,10 @@ class OrnithBackplane:
                                  ". Use the most recent evidence for the requested action. "
                                  "A discovery result can satisfy a discovery request. "
                                  "An execution error can require a different observed input or a clear blocker.")
+                if steps[-1].get("final_action") is True:
+                    instructions += (" The browser has verified its own last action. Complete any other actions "
+                                     "the user requested before reporting their results.")
             rendered = _system_instruction(rendered, instructions)
-        if steps and steps[-1].get("final_action") is True:
-            return self._final_answer(rendered, max_new_tokens, cancelled, verified_browser=True,
-                                      failure_text="The browser verified the page, but I couldn't read its title.")
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
             require_tool=(verify_next or stdin_next or inspect_source_next or compile_next or read_example_next or save_pattern_next

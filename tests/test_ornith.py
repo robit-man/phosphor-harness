@@ -58,7 +58,7 @@ class OrnithTests(unittest.TestCase):
         self.assertNotIn("tools", calls[1])
         self.assertEqual(calls[1]["response_format"]["json_schema"]["name"], "spoken_tool_result")
 
-    def test_model_requested_terminal_browser_result_uses_spoken_reply_generation(self):
+    def test_final_browser_action_keeps_other_requested_tools_available(self):
         from sophon_harness.learned_skills import FOLLOW_LINK, FOLLOW_LINK_SCHEMA
         from training_suite.models.native_turn import NativeToolCall
 
@@ -66,21 +66,24 @@ class OrnithTests(unittest.TestCase):
         receipt = NativeToolResult(click, "ok", {
             "title": "Garden Plan", "skill_effect_verified": True, "final_action": True,
         })
+        clock = {"type": "function", "function": {"name": "get_current_time", "parameters": {"type": "object"}}}
 
         def handler(request):
             payload = json.loads(request.content)
-            self.assertNotIn("tools", payload)
-            self.assertEqual(payload["response_format"]["json_schema"]["name"], "spoken_tool_result")
-            return completion(content='{"reply":"Garden Plan."}')
+            self.assertIn(clock, payload["tools"])
+            self.assertIn("Complete any other actions", payload["messages"][0]["content"])
+            return completion(calls=[{
+                "id": "clock-check", "type": "function",
+                "function": {"name": "get_current_time", "arguments": "{}"},
+            }], finish="tool_calls")
 
         with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
             turn = model.complete_turn([
-                {"role": "user", "content": "Follow the Plan link and read its title."},
+                {"role": "user", "content": "Follow Plan and read its title, then check the device clock."},
                 {"role": "assistant", "content": "", "tool_calls": [click.as_message_call()]},
                 receipt.as_message(),
-            ], tools=[FOLLOW_LINK_SCHEMA], max_new_tokens=100, cancelled=Event())
-        self.assertEqual(turn.text, "Garden Plan.")
-        self.assertEqual(turn.calls, ())
+            ], tools=[FOLLOW_LINK_SCHEMA, clock], max_new_tokens=100, cancelled=Event())
+        self.assertEqual([call.name for call in turn.calls], ["get_current_time"])
 
     def test_current_date_is_spoken_from_the_clock_receipt(self):
         schema = {"type": "function", "function": {"name": "get_current_time", "parameters": {"type": "object"}}}

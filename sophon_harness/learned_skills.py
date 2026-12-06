@@ -33,7 +33,7 @@ FOLLOW_LINK_SCHEMA = {
             },
             "final_action": {
                 "type": "boolean",
-                "description": "Set true if this is the last requested tool action and only a spoken report remains.",
+                "description": "Set true if this is the last requested browser action. Other requested tools can still run.",
             },
         }, "required": ["label"], "additionalProperties": False},
     },
