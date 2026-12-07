@@ -4,6 +4,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 import os
+from secrets import token_hex
 import select
 import signal
 import socket
@@ -22,7 +23,9 @@ from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame
 from training_suite.sophon_vad import SophonVoiceBoundaries
 
 from .episode_recording import EpisodeRecorder
-from .pulse_audio import AudioRouteChanged, _inventory, echo_cancel, restore_capture, select_devices
+from .pulse_audio import (
+    CAPTURE_ID_PROPERTY, AudioRouteChanged, _inventory, echo_cancel, restore_capture, select_devices,
+)
 from .speak_thinking import LiveReasoningSpeech, REASONING_GAIN_DB, REASONING_PITCH_SEMITONES, TOOL_NAME as THINKING_TOOL
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
@@ -491,9 +494,10 @@ def _live_validation_audio(enabled, log):
 
 
 def _capture_stream(source, channels, channel, loop, verify_route, ready, replay):
+    capture_id = token_hex(16)
     command = ["parec", "--raw", "--device", source, "--format=s16le", "--rate=16000",
                f"--channels={channels}", "--latency-msec=35", "--client-name=Phosphor microphone",
-               "--stream-name=Phosphor duplex input"]
+               "--stream-name=Phosphor duplex input", f"--property={CAPTURE_ID_PROPERTY}={capture_id}"]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as capture:
         try:
             size = INPUT_FRAME_BYTES * channels
@@ -504,7 +508,7 @@ def _capture_stream(source, channels, channel, loop, verify_route, ready, replay
             while True:
                 now = time.monotonic()
                 if now >= check_at:
-                    verify_route(capture.pid)
+                    verify_route(capture_id)
                     check_at = now + 0.35
                 if select.select([fd], [], [], 0.015)[0]:
                     payload = os.read(fd, size - len(pending))
@@ -557,11 +561,11 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                                        progress_enabled=progress_enabled,
                                        reasoning_player=lambda: (reasoning_player or player)(speaker))
 
-                    def verify_route(pid):
+                    def verify_route(capture_id):
                         sources = _inventory("sources")
                         if select_devices(source, sink, sources) != physical:
                             raise AudioRouteChanged("the selected audio device changed")
-                        if restore_capture(pid, microphone, sources):
+                        if restore_capture(capture_id, microphone, sources):
                             log(event="microphone_route_restored", source=microphone)
 
                     def listening():
