@@ -6,6 +6,9 @@ import os
 import subprocess
 
 
+CAPTURE_ID_PROPERTY = "phosphor.capture.id"
+
+
 class AudioRouteChanged(RuntimeError):
     """A configured PulseAudio device or capture stream needs to reconnect."""
 
@@ -46,14 +49,15 @@ def select_devices(source, sink, sources=None):
     return microphone, speaker
 
 
-def restore_capture(pid, name, sources=None):
+def restore_capture(capture_id, name, sources=None):
     if sources is None:
         sources = _inventory("sources")
     target = next((source["index"] for source in sources if source["name"] == name), None)
-    capture = next((stream for stream in _inventory("source-outputs")
-                    if stream.get("properties", {}).get("application.process.id") == str(pid)), None)
-    if target is None or capture is None:
+    captures = [stream for stream in _inventory("source-outputs")
+                if stream.get("properties", {}).get(CAPTURE_ID_PROPERTY) == capture_id]
+    if target is None or len(captures) != 1:
         raise AudioRouteChanged("the microphone stream disappeared")
+    capture, = captures
     if capture["source"] == target:
         return False
     _pactl("move-source-output", str(capture["index"]), name)
