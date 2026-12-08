@@ -347,8 +347,9 @@ if [[ "$changed" == yes ]]; then systemctl --user try-restart phosphor.service; 
 if [[ "$upgrade" == no ]]; then
     systemctl --user enable --now phosphor.service
     if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+        # Close the setup lock descriptor in the long-running tray.
         nohup /usr/bin/python3 "$root/current/sophon_harness/tray.py" "$root" \
-            </dev/null >>"$state/tray.log" 2>&1 &
+            9>&- </dev/null >>"$state/tray.log" 2>&1 &
     fi
 elif ! systemctl --user is-active --quiet phosphor.service; then
     printf 'Phosphor %s installed.\n' "$runtime_version"
