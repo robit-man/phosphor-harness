@@ -1,5 +1,9 @@
+import base64
+import fcntl
+import hashlib
 import io
 import json
+import subprocess
 import tarfile
 
 import pytest
@@ -43,7 +47,8 @@ def test_install_keeps_existing_update_preference_and_arguments(tmp_path, monkey
     assert json.loads((tmp_path / "installed.json").read_text()) == {
         "version": "0.4.15", "args": ["--weights", str(tmp_path / "weights"), "--context", "4096"],
     }
-    assert "OnCalendar=daily" in (config / "systemd/user" / control.TIMER).read_text()
+    timer = (config / "systemd/user" / control.TIMER).read_text()
+    assert "OnCalendar=*:0/15" in timer and "Persistent=true" in timer
     assert "phosphor" in (config / "autostart/phosphor-tray.desktop").read_text().lower()
 
 
@@ -81,3 +86,60 @@ def test_voice_icon_events_follow_local_and_prism_playback(tmp_path):
                          ("client.playback_drained", "listening"), ("microphone_reconnecting", "waiting")):
         publish_activity(tmp_path, event)
         assert json.loads((tmp_path / "state/voice-activity.json").read_text())["phase"] == phase
+
+
+def fake_release(monkeypatch, version="0.4.22"):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+        for name, body in (("package/package.json", json.dumps({"name": "phosphor-harness", "version": version})),
+                           ("package/quickstart.sh", "exit 0\n")):
+            data = body.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    tarball = stream.getvalue()
+    integrity = "sha512-" + base64.b64encode(hashlib.sha512(tarball).digest()).decode()
+    url = f"https://registry.npmjs.org/phosphor-harness/-/phosphor-harness-{version}.tgz"
+    latest = json.dumps({"name": "phosphor-harness", "version": version,
+                         "dist": {"tarball": url, "integrity": integrity}}).encode()
+    monkeypatch.setattr(update, "fetch", lambda target, _limit: tarball if target == url else latest)
+
+
+def record_commands(monkeypatch, active):
+    commands = []
+
+    def run(command, check=False):
+        commands.append(command)
+        if command[:3] == ["systemctl", "--user", "is-active"]:
+            return subprocess.CompletedProcess(command, 0 if active.pop(0) else 3)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(update.subprocess, "run", run)
+    return commands
+
+
+def test_updater_waits_while_another_setup_holds_the_lock(tmp_path, monkeypatch):
+    (tmp_path / "installed.json").write_text('{"version":"0.4.21","args":[]}')
+    fake_release(monkeypatch)
+    commands = record_commands(monkeypatch, [])
+    with (tmp_path / "setup.lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        update.update(tmp_path)
+    assert commands == []
+
+
+def test_updater_restarts_voice_that_was_running_before_the_update(tmp_path, monkeypatch):
+    (tmp_path / "installed.json").write_text('{"version":"0.4.21","args":[]}')
+    fake_release(monkeypatch)
+    commands = record_commands(monkeypatch, [True, False])
+    update.update(tmp_path)
+    assert commands[1][:2] == ["bash", commands[1][1]] and commands[1][-1] == "--update-install"
+    assert commands[-1] == ["systemctl", "--user", "start", "--no-block", update.SERVICE]
+
+
+def test_updater_leaves_a_stopped_voice_service_stopped(tmp_path, monkeypatch):
+    (tmp_path / "installed.json").write_text('{"version":"0.4.21","args":[]}')
+    fake_release(monkeypatch)
+    commands = record_commands(monkeypatch, [False])
+    update.update(tmp_path)
+    assert not any(command[:3] == ["systemctl", "--user", "start"] for command in commands)

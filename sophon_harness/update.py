@@ -1,6 +1,7 @@
 """Install newer Phosphor Harness releases from the public npm registry."""
 
 import base64
+import fcntl
 import hashlib
 import io
 import json
@@ -21,6 +22,7 @@ else:
 REGISTRY = "registry.npmjs.org"
 PACKAGE = "phosphor-harness"
 MAX_PACKAGE_BYTES = 16 * 1024 * 1024
+SERVICE = "phosphor.service"
 
 
 def fetch(url, limit):
@@ -62,6 +64,24 @@ def unpack_package(data, folder):
     return folder / "package"
 
 
+def setup_running(root):
+    """Report whether another installer or update holds the setup lock."""
+    lock = root / "setup.lock"
+    if not lock.exists():
+        return False
+    with lock.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    return False
+
+
+def service_active():
+    return subprocess.run(["systemctl", "--user", "is-active", "--quiet", SERVICE], check=False).returncode == 0
+
+
 def update(root):
     current = read_json(root / "installed.json")
     metadata = json.loads(fetch(f"https://{REGISTRY}/{PACKAGE}/latest", 256 * 1024))
@@ -84,12 +104,19 @@ def update(root):
         manifest = read_json(package / "package.json")
         if manifest["name"] != PACKAGE or manifest["version"] != version:
             raise ValueError("The downloaded package does not match the npm release.")
+        if setup_running(root):
+            print(f"Another Phosphor setup is running; {version} will install at the next check.", flush=True)
+            return
+        was_active = service_active()
         print(f"Updating Phosphor from {current['version']} to {version}.", flush=True)
         subprocess.run(
             ["bash", str(package / "quickstart.sh"), *current["args"],
              "--manual", "--root", str(root), "--update-install"],
             check=True,
         )
+        if was_active and not service_active():
+            print("Restarting the Phosphor voice service, which was running before the update.", flush=True)
+            subprocess.run(["systemctl", "--user", "start", "--no-block", SERVICE], check=True)
 
 
 if __name__ == "__main__":

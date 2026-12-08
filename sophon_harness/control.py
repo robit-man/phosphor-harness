@@ -163,11 +163,12 @@ ExecStart=/usr/bin/python3 {systemd_arg(updater)} {systemd_arg(root)}
 TimeoutStartSec=2h
 """)
     write_file(units / TIMER, """[Unit]
-Description=Check daily for Phosphor Harness updates
+Description=Check every 15 minutes for Phosphor Harness updates
 
 [Timer]
-OnCalendar=daily
-RandomizedDelaySec=2h
+OnBootSec=2min
+OnCalendar=*:0/15
+RandomizedDelaySec=60
 Persistent=true
 
 [Install]

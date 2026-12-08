@@ -342,7 +342,8 @@ else unlink "$generated"; fi
 timer_install=$("$python" "$code/sophon_harness/control.py" install-desktop \
     "$root" "$code" "${XDG_CONFIG_HOME:-$HOME/.config}" "$runtime_version" "${install_request[@]}")
 systemctl --user daemon-reload
-if [[ "$timer_install" == new ]]; then systemctl --user enable --now phosphor-update.timer; fi
+if [[ "$timer_install" == new ]]; then systemctl --user enable --now phosphor-update.timer
+else systemctl --user try-restart phosphor-update.timer; fi
 if [[ "$changed" == yes ]]; then systemctl --user try-restart phosphor.service; fi
 if [[ "$upgrade" == no ]]; then
     systemctl --user enable --now phosphor.service
