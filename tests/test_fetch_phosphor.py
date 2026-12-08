@@ -68,3 +68,33 @@ def test_invalid_update_leaves_installed_voice_available(existing_bundle, monkey
 
     assert voice.read_bytes() == b"previous conditioning"
     assert not (weights / ".previous").exists()
+
+
+def test_legacy_install_downloads_only_the_missing_speech_base(existing_bundle, monkeypatch):
+    weights, voice, unchanged, expected = existing_bundle
+    expected["speech/default.safetensors"] = content_hash(voice.read_bytes())
+    ref = "speech/base/config.json"
+    config = b"pinned base config"
+    expected[ref] = content_hash(config)
+    requested = []
+
+    def info(repo, *, revision, **kwargs):
+        assert (repo, revision) == (fetch_phosphor.SPEECH_BASE_REPO, fetch_phosphor.SPEECH_BASE_REVISION)
+        return SimpleNamespace(siblings=[SimpleNamespace(rfilename=ref, size=len(config))])
+
+    def download(repo, *, revision, local_dir, allow_patterns, **kwargs):
+        requested.append((repo, revision, allow_patterns))
+        target = local_dir / ref
+        target.parent.mkdir(parents=True)
+        target.write_bytes(config)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda: SimpleNamespace(model_info=info))
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    backplane_inode = unchanged.stat().st_ino
+    voice_inode = voice.stat().st_ino
+
+    fetch_phosphor.install(weights, expected)
+
+    assert requested == [(fetch_phosphor.SPEECH_BASE_REPO, fetch_phosphor.SPEECH_BASE_REVISION, [ref])]
+    fetch_phosphor.verify(weights, expected)
+    assert (unchanged.stat().st_ino, voice.stat().st_ino) == (backplane_inode, voice_inode)

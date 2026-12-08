@@ -25,16 +25,24 @@ def main() -> None:
         raise RuntimeError("the Talker needs one scoped CUDA device")
     if args.orin and torch.cuda.get_device_capability(0) != (8, 7):
         raise RuntimeError("the Orin profile needs an SM87 CUDA device")
+    device_bytes = torch.cuda.get_device_properties(0).total_memory
+    memory_budget = min(device_bytes, args.memory_mib * 1024**2) if args.memory_mib else device_bytes
     if args.memory_mib:
-        device_bytes = torch.cuda.get_device_properties(0).total_memory
-        torch.cuda.set_per_process_memory_fraction(min(1, args.memory_mib * 1024**2 / device_bytes))
+        torch.cuda.set_per_process_memory_fraction(memory_budget / device_bytes)
 
     os.environ["SOPHON_MODEL_DIR"] = str(args.speech_weights.resolve(strict=True))
-    if args.orin:
-        os.environ.update(
-            S220_SLOTS="1", S220_PREP_WARM="0", S220_KVC_WARM="0", S220_AD_GRAPH="0",
-            S220_HIFT_GRAPH="0", S220_E2B_ALL="0", E2V2_KVCG="0",
-        )
+    # A desktop Talker shares VRAM with the backplane. The default 16-slot
+    # warmup can exhaust a 16 GiB device before microphone capture starts.
+    if args.orin or memory_budget <= 16 * 1024**3:
+        single_session = {
+            "S220_SLOTS": "1", "S220_PREP_WARM": "0", "S220_KVC_WARM": "0", "S220_AD_GRAPH": "0",
+            "S220_HIFT_GRAPH": "0", "S220_E2B_ALL": "0", "E2V2_KVCG": "0",
+        }
+        if args.orin:
+            os.environ.update(single_session)
+        else:
+            for key, value in single_session.items():
+                os.environ.setdefault(key, value)
     args.source = args.source.resolve(strict=True)
     entry = args.source / "sophon_expressive/talker220_server.py"
     entry.resolve(strict=True)

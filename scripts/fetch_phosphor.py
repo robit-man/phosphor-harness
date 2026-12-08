@@ -8,6 +8,9 @@ from tempfile import TemporaryDirectory
 
 REPO = "cudabenchmarktest/Phosphor"
 REVISION = "3b83fc1271aac584988ec4a244e45beafb2eb933"
+SPEECH_BASE_REPO = "cudabenchmarktest/Phosphor-Prism"
+SPEECH_BASE_REVISION = "6d07a915a5b10dd955482f0af9346ae649b0f1f1"
+SPEECH_BASE_PREFIX = "speech/base/"
 CHECKSUMS = Path(__file__).with_name("phosphor-weights.sha256")
 
 
@@ -39,14 +42,28 @@ def install(directory, expected):
     changed = {name: digest for name, digest in expected.items() if current[name] != digest}
     if changed:
         directory.parent.mkdir(parents=True, exist_ok=True)
-        files = HfApi().model_info(REPO, revision=REVISION, files_metadata=True, token=False).siblings
-        sizes = {item.rfilename: item.size for item in files}
-        if shutil.disk_usage(directory.parent).free < sum(sizes[name] for name in changed) + 1024 ** 3:
+        sources = (
+            (REPO, REVISION, [name for name in changed if not name.startswith(SPEECH_BASE_PREFIX)]),
+            (SPEECH_BASE_REPO, SPEECH_BASE_REVISION, [name for name in changed if name.startswith(SPEECH_BASE_PREFIX)]),
+        )
+        api = HfApi()
+        downloads = []
+        required_bytes = 0
+        for repo, revision, names in sources:
+            if not names:
+                continue
+            files = api.model_info(repo, revision=revision, files_metadata=True, token=False).siblings
+            sizes = {item.rfilename: item.size for item in files}
+            required_bytes += sum(sizes[name] for name in names)
+            if repo == REPO:
+                names += ["LICENSE.md", "NOTICE.md", "licenses/*"]
+            downloads.append((repo, revision, names))
+        if shutil.disk_usage(directory.parent).free < required_bytes + 1024 ** 3:
             raise SystemExit(f"Not enough disk space at {directory.parent} to download Phosphor")
         with TemporaryDirectory(dir=directory.parent, prefix=".phosphor-bundle-") as staging:
             staged = Path(staging)
-            names = [*changed, "LICENSE.md", "NOTICE.md", "licenses/*"]
-            snapshot_download(REPO, revision=REVISION, local_dir=staged, token=False, allow_patterns=names)
+            for repo, revision, names in downloads:
+                snapshot_download(repo, revision=revision, local_dir=staged, token=False, allow_patterns=names)
             verify(staged, changed)
             for name in changed:
                 target = directory / name
