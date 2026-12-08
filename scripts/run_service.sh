@@ -3,6 +3,16 @@ set -euo pipefail
 umask 077
 
 source "$1"
+root=${1%/*}
+export PYTHONPATH="$code${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONUNBUFFERED=1
+selected=$("$voice_python" -m sophon_harness.control selected "$root")
+if [[ "$selected" == prism ]]; then
+    export PYTHONPATH="$sources/prism_client:$PYTHONPATH"
+    exec "$voice_python" -m sophon_harness.prism --root "$root" \
+        --vad "$sources/sophon_realtime/e2e/config/silero_vad.onnx" \
+        --ready "$state/voice.ready" --source "$microphone" --sink "$speaker"
+fi
 if [[ ${2:-} != --scoped ]]; then
     if [[ "$use_broker" == yes ]]; then
         docker gpu discover
@@ -13,8 +23,6 @@ if [[ ${2:-} != --scoped ]]; then
     export CUDA_VISIBLE_DEVICES="$gpu"
 fi
 
-export PYTHONPATH="$code${PYTHONPATH:+:$PYTHONPATH}"
-export PYTHONUNBUFFERED=1
 if [[ "$context" == auto ]]; then
     if (( ${#jetson_args[@]} )); then
         context=$("$voice_python" "$(dirname "$0")/context_size.py")

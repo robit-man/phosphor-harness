@@ -75,5 +75,9 @@
         "sha256": "eab092b6fdcbd991340919ac6ccb0f1396f7d850ab4d48312f954a851cfbb072"
       }
     }
+  },
+  "prism_client": {
+    "repository": "https://github.com/robit-man/fine_tuning_suite",
+    "commit": "2c566fa015c1591a82c1867eae5628d88b8c2ef9"
   }
 }

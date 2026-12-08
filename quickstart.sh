@@ -7,11 +7,13 @@ root="${XDG_DATA_HOME:-$HOME/.local/share}/phosphor-harness"
 inspect=no
 prepare=no
 manual=no
+upgrade=no
+install_request=("$@")
 camera=(--camera)
 usage() {
     cat <<'USAGE'
 Usage: phosphor [--doctor | --prepare-only] [--manual OPTIONS]
-       phosphor {status|logs|stop|skills}
+       phosphor {status|logs|stop|skills|tray|update|model [phosphor|prism]}
 
 Without options, install dependencies and the verified model, select the default
 microphone and speaker, and start the Phosphor user service.
@@ -29,12 +31,22 @@ fail() { printf 'Phosphor: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1; }
 
 case "${1:-}" in
-    status|stop|logs|skills)
+    model)
+        [[ $# -le 2 ]] || fail "use phosphor model [phosphor|prism]"
+        control="$root/current/sophon_harness/control.py"
+        [[ -r "$control" ]] || fail "install Phosphor to manage its models"
+        if [[ $# -eq 1 ]]; then exec /usr/bin/python3 "$control" selected "$root"; fi
+        exec /usr/bin/python3 "$control" select "$root" "$2" ;;
+    status|stop|logs|skills|tray|update)
         [[ $# -eq 1 ]] || fail "use phosphor $1 without extra options"
         case "$1" in
             status) exec systemctl --user status phosphor.service ;;
             stop) exec systemctl --user disable --now phosphor.service ;;
             logs) exec journalctl --user-unit phosphor.service -f ;;
+            tray)
+                [[ -r "$root/current/sophon_harness/tray.py" ]] || fail "install Phosphor to use the tray"
+                exec /usr/bin/python3 "$root/current/sophon_harness/tray.py" "$root" ;;
+            update) exec systemctl --user start phosphor-update.service ;;
             skills)
                 [[ -r "$root/service.env" ]] || fail "run phosphor to start the service and initialize local state"
                 source "$root/service.env"
@@ -52,6 +64,7 @@ while (($#)); do
         -h|--help) usage; exit 0 ;;
         --doctor) inspect=yes ;;
         --prepare-only) prepare=yes ;;
+        --update-install) upgrade=yes ;;
         --manual) manual=yes ;;
         --no-camera) overrides=yes; camera=() ;;
         --root|--microphone|--speaker|--channels|--channel|--gpu|--python|--voice-python|--talker-python|--tools-python|--llama-server|--weights|--profile|--camera-device|--context)
@@ -143,10 +156,16 @@ if ! check_python "$python" 2>/dev/null; then
     packages+=(python3 python3-venv)
 fi
 if ! pkg-config --exists libssl 2>/dev/null; then packages+=(libssl-dev); fi
+if [[ "$prepare" == no ]] && ! /usr/bin/python3 -c \
+    'import gi; gi.require_version("Gtk", "3.0"); gi.require_version("AyatanaAppIndicator3", "0.1")' 2>/dev/null; then
+    packages+=(python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1)
+fi
 if (( ${#packages[@]} )); then
     need apt-get && need sudo || fail "install missing system packages: ${packages[*]}"
-    sudo apt-get update
-    sudo apt-get install -y "${packages[@]}"
+    sudo_options=()
+    if [[ "$upgrade" == yes ]]; then sudo_options=(-n); fi
+    sudo "${sudo_options[@]}" apt-get update
+    sudo "${sudo_options[@]}" apt-get install -y "${packages[@]}"
 fi
 check_python "$python" || fail "Python 3.10–3.12 with venv is required"
 
@@ -175,7 +194,9 @@ mkdir -p "$root"
 root=$(realpath "$root")
 exec 9>"$root/setup.lock"
 flock -n 9 || fail "another setup is already running for $root"
-sources=$root/sources
+if [[ "$upgrade" == yes && ! -f "$root/service.env" ]]; then
+    fail "install Phosphor before applying an update"
+fi
 state=$root/state
 runtime_version=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$here/package.json")
 code=$root/releases/$runtime_version
@@ -185,7 +206,7 @@ cp "$here/scripts/run_service.sh" "$here/scripts/context_size.py" "$code/scripts
 cp "$here/ornith-profile.example.json" "$code/"
 profile=$(realpath "${profile:-$code/ornith-profile.example.json}")
 [[ -f "$profile" ]] || fail "profile file is missing"
-"$python" "$here/scripts/fetch_sources.py" "$sources"
+sources=$("$python" "$here/scripts/fetch_sources.py" "$root/sources" --runtime-root)
 
 if [[ -z "$tools_python" ]]; then
     [[ -x "$root/tools/bin/python" ]] || "$python" -m venv "$root/tools"
@@ -312,11 +333,21 @@ WantedBy=default.target
 UNIT
 if ! cmp -s "$generated" "$unit"; then mv -T "$generated" "$unit"; changed=yes
 else unlink "$generated"; fi
+timer_install=$("$python" "$code/sophon_harness/control.py" install-desktop \
+    "$root" "$code" "${XDG_CONFIG_HOME:-$HOME/.config}" "$runtime_version" "${install_request[@]}")
 systemctl --user daemon-reload
-if [[ "$changed" == yes ]] && systemctl --user is-active --quiet phosphor.service; then
-    systemctl --user restart phosphor.service
+if [[ "$timer_install" == new ]]; then systemctl --user enable --now phosphor-update.timer; fi
+if [[ "$changed" == yes ]]; then systemctl --user try-restart phosphor.service; fi
+if [[ "$upgrade" == no ]]; then
+    systemctl --user enable --now phosphor.service
+    if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+        nohup /usr/bin/python3 "$root/current/sophon_harness/tray.py" "$root" \
+            </dev/null >>"$state/tray.log" 2>&1 &
+    fi
+elif ! systemctl --user is-active --quiet phosphor.service; then
+    printf 'Phosphor %s installed.\n' "$runtime_version"
+    exit 0
 fi
-systemctl --user enable --now phosphor.service
 for ((attempt=0; attempt<780; attempt++)); do
     if [[ -f "$state/voice.ready" ]] && systemctl --user is-active --quiet phosphor.service; then
         printf 'Phosphor is listening. Speak into your microphone. Run phosphor logs to watch the service.\n'

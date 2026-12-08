@@ -1,0 +1,99 @@
+"""Install newer Phosphor Harness releases from the public npm registry."""
+
+import base64
+import hashlib
+import io
+import json
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+if __package__:
+    from .control import read_json
+else:
+    from control import read_json
+
+REGISTRY = "registry.npmjs.org"
+PACKAGE = "phosphor-harness"
+MAX_PACKAGE_BYTES = 16 * 1024 * 1024
+
+
+def fetch(url, limit):
+    with urlopen(url, timeout=30) as response:
+        final = urlsplit(response.geturl())
+        if final.scheme != "https" or final.netloc != REGISTRY:
+            raise ValueError("Unexpected npm download host.")
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("The npm response exceeds its size limit.")
+    return data
+
+
+def version_key(version):
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError(f"Expected a stable Phosphor version, got {version!r}.")
+    return tuple(map(int, version.split(".")))
+
+
+def unpack_package(data, folder):
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        size = 0
+        seen = set()
+        for member in archive:
+            path = PurePosixPath(member.name)
+            if (path.is_absolute() or not path.parts or path.parts[0] != "package"
+                    or ".." in path.parts or path in seen):
+                raise ValueError("Unexpected path in the npm package.")
+            seen.add(path)
+            destination = folder.joinpath(*path.parts)
+            if member.isdir():
+                destination.mkdir(parents=True, exist_ok=True)
+                continue
+            size += member.size
+            if not member.isfile() or size > MAX_PACKAGE_BYTES or len(seen) > 1024:
+                raise ValueError("Unexpected file or size in the npm package.")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(archive.extractfile(member).read())
+    return folder / "package"
+
+
+def update(root):
+    current = read_json(root / "installed.json")
+    metadata = json.loads(fetch(f"https://{REGISTRY}/{PACKAGE}/latest", 256 * 1024))
+    version = metadata["version"]
+    if metadata["name"] != PACKAGE:
+        raise ValueError("Unexpected package name in the npm release.")
+    if version_key(version) <= version_key(current["version"]):
+        print(f"Phosphor {current['version']} is current.", flush=True)
+        return
+    dist = metadata["dist"]
+    expected_url = f"https://{REGISTRY}/{PACKAGE}/-/{PACKAGE}-{version}.tgz"
+    if dist["tarball"] != expected_url:
+        raise ValueError("Unexpected npm tarball URL.")
+    data = fetch(expected_url, MAX_PACKAGE_BYTES)
+    integrity = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode("ascii")
+    if integrity != dist["integrity"]:
+        raise ValueError("The downloaded npm package failed its integrity check.")
+    with TemporaryDirectory(prefix="phosphor-update-", dir=root) as directory:
+        package = unpack_package(data, Path(directory))
+        manifest = read_json(package / "package.json")
+        if manifest["name"] != PACKAGE or manifest["version"] != version:
+            raise ValueError("The downloaded package does not match the npm release.")
+        print(f"Updating Phosphor from {current['version']} to {version}.", flush=True)
+        subprocess.run(
+            ["bash", str(package / "quickstart.sh"), *current["args"],
+             "--manual", "--root", str(root), "--update-install"],
+            check=True,
+        )
+
+
+if __name__ == "__main__":
+    try:
+        update(Path(sys.argv[1]))
+    except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Phosphor update failed: {error}")

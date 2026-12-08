@@ -12,6 +12,10 @@ npx --yes phosphor-harness
 
 For a persistent CLI, run `npm install -g phosphor-harness` and then `phosphor`. From a source checkout, use `./quickstart.sh`. The normal install starts the service on login. Check it with `phosphor status`, follow activity with `phosphor logs`, or stop it and disable startup with `phosphor stop`.
 
+The microphone icon opens service status, recent logs, pause, resume, restart, and separate controls for login startup and automatic updates. The tray starts with the desktop session and can also be opened with `npx --yes phosphor-harness tray`. The updater checks npm daily for a newer stable release. Disable **Automatic updates** to stop the daily checks, or use **Check for updates now** whenever you want to update manually. Updating preserves the selected model, installer overrides, and the service's login and pause settings.
+
+Use **Models → Phosphor (local)** for the bundled backplane, or **Configure Prism…** to connect the same microphone and speaker to a running Prism backplane. Enter its authenticated `/acoustic` endpoint through a loopback connection and the path to a local token file with permissions `0600`. For a Prism server on another machine, use an SSH local forward to its acoustic port and enter the forwarded loopback address. Once the connection is configured, select **Phosphor Prism** in the tray. Prism mode uses the server's weights and tools. The local Phosphor mode uses the downloaded bundle and local tools.
+
 Automatic setup targets Ubuntu/Debian with a PulseAudio-compatible user session and a working NVIDIA driver. It requires a supported Ampere-or-newer GPU with at least 16 GB of VRAM, or an Orin with at least 24 GB of unified memory. Fresh devices may ask for the OS password to install missing system packages. Model inference requires CUDA. Tool execution runs with the desktop user's permissions. Keep the runtime in an account suitable for the tools you enable.
 
 Use `phosphor --doctor` to see detected hardware. Supply explicit settings with `--manual`. For example:

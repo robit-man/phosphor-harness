@@ -1,0 +1,216 @@
+"""User-service, desktop integration and backplane settings for Phosphor."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from urllib.parse import urlsplit
+
+SERVICE = "phosphor.service"
+TIMER = "phosphor-update.timer"
+UPDATE = "phosphor-update.service"
+MODELS = {"phosphor": "Phosphor (local)", "prism": "Phosphor Prism"}
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if default is None:
+            raise
+        return default
+
+
+def write_file(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(text)
+            stream.flush()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def settings(root):
+    return read_json(root / "selection.json", {"model": "phosphor"})
+
+
+def selected_model(root):
+    model = settings(root)["model"]
+    if model not in MODELS:
+        raise ValueError(f"Unknown Phosphor model: {model}")
+    return model
+
+
+def validated_prism(url, token_file, silence_ms=512, prebuffer_ms=0):
+    endpoint = urlsplit(url)
+    if (endpoint.scheme != "ws" or endpoint.hostname not in {"127.0.0.1", "::1", "localhost"}
+            or endpoint.username is not None or endpoint.password is not None
+            or endpoint.path != "/acoustic" or endpoint.query or endpoint.fragment
+            or not endpoint.port):
+        raise ValueError("Use a loopback URL such as ws://127.0.0.1:19695/acoustic.")
+    path = Path(token_file).expanduser().resolve()
+    if not path.is_file() or not os.access(path, os.R_OK) or path.stat().st_mode & 0o077:
+        raise ValueError("Choose a readable token file with permission 0600.")
+    if not 100 <= silence_ms <= 2000 or not 0 <= prebuffer_ms <= 2000:
+        raise ValueError("Silence must be 100–2000 ms and playback buffer 0–2000 ms.")
+    return {"url": url, "token_file": str(path), "silence_ms": silence_ms, "prebuffer_ms": prebuffer_ms}
+
+
+def systemctl(*args):
+    result = subprocess.run(
+        ["systemctl", "--user", "--no-pager", *args],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "The service command failed.")
+    return result.stdout
+
+
+def change_selection(root, *, model=None, prism=None):
+    path = root / "selection.json"
+    previous = settings(root)
+    updated = dict(previous)
+    if prism is not None:
+        updated["prism"] = validated_prism(**prism)
+    if model is not None:
+        if model not in MODELS:
+            raise ValueError(f"Unknown Phosphor model: {model}")
+        if model == "prism":
+            if "prism" not in updated:
+                raise ValueError("Configure the Prism acoustic endpoint first.")
+            validated_prism(**updated["prism"])
+        updated["model"] = model
+    if updated == previous:
+        return
+    write_file(path, json.dumps(updated) + "\n")
+    if updated["model"] != previous["model"] or (updated["model"] == "prism" and prism is not None):
+        try:
+            systemctl("try-restart", SERVICE)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            write_file(path, json.dumps(previous) + "\n")
+            raise
+
+
+def read_status():
+    output = systemctl(
+        "show", "-p", "Id", "-p", "ActiveState", "-p", "SubState",
+        "-p", "UnitFileState", "-p", "Result", SERVICE, TIMER, UPDATE,
+    )
+    units = {}
+    for block in output.strip().split("\n\n"):
+        fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if fields.get("Id"):
+            units[fields["Id"]] = fields
+    return units
+
+
+def systemd_arg(value):
+    value = str(value).replace("%", "%%").replace("$", "$$")
+    return json.dumps(value, ensure_ascii=False)
+
+
+def desktop_arg(value):
+    value = str(value).replace("%", "%%")
+    value = "".join("\\" + char if char in '\\\"$' + chr(96) else char for char in value)
+    return '"' + value.replace("\\", "\\\\") + '"'
+
+
+def absolute_install_args(args):
+    executables = {"--python", "--voice-python", "--talker-python", "--tools-python", "--llama-server"}
+    paths = {"--weights", "--profile", "--camera-device"}
+    saved = []
+    values = iter(args)
+    for item in values:
+        if item == "--root":
+            next(values)
+            continue
+        if item in {"--manual", "--update-install"}:
+            continue
+        saved.append(item)
+        if item in executables | paths:
+            value = next(values)
+            if item in executables:
+                value = shutil.which(value) or value
+            saved.append(os.path.abspath(value))
+    return saved
+
+
+def install_desktop(root, code, config_home, version, args):
+    current = root / "current"
+    with TemporaryDirectory(dir=root) as temporary:
+        link = Path(temporary) / "current"
+        link.symlink_to(code, target_is_directory=True)
+        link.replace(current)
+
+    updater = current / "sophon_harness/update.py"
+    tray = current / "sophon_harness/tray.py"
+    units = config_home / "systemd/user"
+    new_timer = not (units / TIMER).exists()
+    write_file(units / UPDATE, f"""[Unit]
+Description=Check for and install Phosphor Harness updates
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 {systemd_arg(updater)} {systemd_arg(root)}
+TimeoutStartSec=2h
+""")
+    write_file(units / TIMER, """[Unit]
+Description=Check daily for Phosphor Harness updates
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+""")
+    write_file(config_home / "autostart/phosphor-tray.desktop", f"""[Desktop Entry]
+Type=Application
+Name=Phosphor Harness
+Icon=audio-input-microphone
+Exec=/usr/bin/python3 {desktop_arg(tray)} {desktop_arg(root)}
+Terminal=false
+""")
+    write_file(root / "installed.json", json.dumps({
+        "version": version, "args": absolute_install_args(args),
+    }) + "\n")
+    return new_timer
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="command", required=True)
+    for name in ("selected", "select"):
+        action = actions.add_parser(name)
+        action.add_argument("root", type=Path)
+        if name == "select":
+            action.add_argument("model", choices=MODELS)
+    install = actions.add_parser("install-desktop")
+    install.add_argument("root", type=Path)
+    install.add_argument("code", type=Path)
+    install.add_argument("config_home", type=Path)
+    install.add_argument("version")
+    install.add_argument("args", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    try:
+        if args.command == "selected":
+            print(selected_model(args.root))
+        elif args.command == "select":
+            change_selection(args.root, model=args.model)
+        else:
+            print("new" if install_desktop(args.root, args.code, args.config_home, args.version, args.args) else "existing")
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+        parser.exit(1, f"Phosphor: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
