@@ -272,7 +272,7 @@ class DesktopDialogs:
                 env = os.environ | {"PYTHONPATH": f"{release}:{self.root / 'sources/prism_client'}"}
                 self.background(lambda: subprocess.check_output(
                     [str(python), "-m", "sophon_harness.prism", "--root", str(self.root), "--check"],
-                    env=env, text=True, stderr=subprocess.STDOUT, timeout=15,
+                    cwd=release, env=env, text=True, stderr=subprocess.STDOUT, timeout=15,
                 ), lambda result, error: detail.set_text(
                     "Prism accepted the authenticated connection." if not error else
                     "Prism could not be reached or did not accept the configured token."

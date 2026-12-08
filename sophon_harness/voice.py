@@ -27,11 +27,11 @@ from training_suite.sophon_speech import SophonSpeech
 from training_suite.training.omni_encoder_bridge import PackedLanguageInputs
 
 from .playback_rearm import PlaybackRearm
-from .control import write_file
 from .preferences import read_preferences, voice_profile
 from .speak_thinking import start_reasoning_player
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE, spoken_password
 from .tools import VOICE_TOOL_ROUNDS, PortalTools, active_tools
+from .voice_activity import publish_activity
 
 RATE = 16_000
 FRAME = 512
@@ -366,18 +366,12 @@ def run_voice(args, profile, backplane, embed, metadata):
 
         def activity_log(**fields):
             log(**fields)
-            phase = {"listening": "listening", "turn_complete": "listening",
-                     "turn_failed": "listening", "microphone_reconnecting": "waiting",
-                     "speech_detected": "hearing", "turn_committed": "replying",
-                     "draft_started": "hearing"}.get(fields["event"])
-            if phase == "waiting" and ready_file is not None:
+            if fields["event"] == "microphone_reconnecting" and ready_file is not None:
                 ready_file.unlink(missing_ok=True)
-            if root is not None and phase is not None:
-                try:
-                    write_file(root / "state/voice-activity.json",
-                               json.dumps({"phase": phase, "since": time.monotonic()}) + "\n")
-                except OSError as error:
-                    log(event="activity_status_failed", error_type=type(error).__name__)
+            try:
+                publish_activity(root, fields["event"])
+            except OSError as error:
+                log(event="activity_status_failed", error_type=type(error).__name__)
 
         def listening(capture_source, playback_sink):
             activity_log(event="listening", source=capture_source, sink=playback_sink)

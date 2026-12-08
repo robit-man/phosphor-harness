@@ -11,7 +11,7 @@ import time
 
 import httpx
 
-from .control import read_json
+from .control import read_json, write_file
 from .preferences import read_preferences
 from .personality import STYLE, SUBJECT, manual_profile, update_from_facts
 
@@ -195,7 +195,12 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
         async def bounded():
             return await asyncio.wait_for(run(), timeout=45)
 
-        return asyncio.run(bounded())
+        marker = state / "dreaming.active"
+        try:
+            write_file(marker, "encoding\n")
+            return asyncio.run(bounded())
+        finally:
+            marker.unlink(missing_ok=True)
 
     memory = LocalMemory(
         state / "episodic-memory", owner_session=owner, generate=encode, embed=term_vector,

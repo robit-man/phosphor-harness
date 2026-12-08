@@ -14,6 +14,7 @@ from training_suite.sophon_vad import SileroSpeechProbability, SophonVoiceBounda
 from .control import settings, validated_prism
 from .preferences import read_preferences
 from .pulse_audio import AudioRouteChanged, echo_cancel, select_devices
+from .voice_activity import publish_activity
 
 
 async def check_connection(config, token):
@@ -25,6 +26,14 @@ async def check_connection(config, token):
         if reply.get("type") != "session.ready" or reply.get("protocol") != PROTOCOL:
             raise RuntimeError("Prism did not accept the acoustic connection.")
     print("Prism accepted the authenticated acoustic connection.")
+
+
+def log_event(root, event, **fields):
+    try:
+        publish_activity(root, event)
+    except OSError as error:
+        print(json.dumps({"event": "activity_status_failed", "error_type": type(error).__name__}), flush=True)
+    print(json.dumps(fields | {"event": event}), flush=True)
 
 
 async def listen_route(args, config, token, prefs, route):
@@ -50,7 +59,7 @@ async def listen_route(args, config, token, prefs, route):
                     frame = await asyncio.wait_for(recorder.stdout.readexactly(INPUT_FRAME_BYTES), timeout=3)
                     if first:
                         args.ready.touch()
-                        print(json.dumps({"event": "listening", "source": source, "sink": sink}), flush=True)
+                        log_event(args.root, "listening", source=source, sink=sink)
                         first = False
                     if loop.time() >= next_check:
                         next_check = loop.time() + 1
@@ -84,7 +93,9 @@ async def listen_route(args, config, token, prefs, route):
                 kind == "response.done" and (event.get("status") != "ok" or not pcm_started)
             ):
                 reply_active = False
-            print(json.dumps(event), flush=True)
+                if kind == "response.done":
+                    log_event(args.root, "turn_failed")
+            log_event(args.root, kind, **event)
 
         async with aclosing(capture()) as frames:
             await run_live(config["url"], frames, boundaries, player,
@@ -106,7 +117,7 @@ async def listen(args, config, token):
                 await listen_route(args, config, token, prefs, route)
                 return
             except AudioRouteChanged as error:
-                print(json.dumps({"event": "microphone_reconnecting", "reason": str(error)}), flush=True)
+                log_event(args.root, "microphone_reconnecting", reason=str(error))
                 await asyncio.sleep(0.5)
     except asyncio.CancelledError:
         pass

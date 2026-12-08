@@ -13,6 +13,8 @@ mapfile -t user_preferences < <("$voice_python" -m sophon_harness.preferences "$
 if [[ ${user_preferences[2]} != - && -n ${user_preferences[2]} ]]; then gpu=${user_preferences[2]}; fi
 memory_args=()
 if [[ ${user_preferences[3]} == yes ]]; then memory_args=(--episodic-memory --dreaming-root "$root"); fi
+unlink "$state/voice-activity.json" 2>/dev/null || :
+unlink "$state/dreaming.active" 2>/dev/null || :
 selected=$("$voice_python" -m sophon_harness.control selected "$root")
 if [[ "$selected" == prism ]]; then
     export PYTHONPATH="$sources/prism_client:$PYTHONPATH"
@@ -48,7 +50,6 @@ trap cleanup EXIT
 trap 'exit 0' TERM INT HUP
 
 unlink "$state/voice.ready" 2>/dev/null || :
-unlink "$state/voice-activity.json" 2>/dev/null || :
 start() {
     "$@" &
     pids+=("$!")

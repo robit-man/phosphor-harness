@@ -69,3 +69,15 @@ def test_updater_skips_equal_or_older_versions(tmp_path, monkeypatch):
     monkeypatch.setattr(update, "fetch", fetch)
     update.update(tmp_path)
     assert queries == ["https://registry.npmjs.org/phosphor-harness/latest"]
+
+
+def test_voice_icon_events_follow_local_and_prism_playback(tmp_path):
+    from sophon_harness.voice_activity import publish_activity
+
+    for event, phase in (("listening", "listening"), ("speech_detected", "hearing"),
+                         ("turn_committed", "thinking"), ("first_non_silent_pcm", "speaking"),
+                         ("turn_complete", "listening"), ("client.speech_detected", "hearing"),
+                         ("input.committed", "thinking"), ("client.playback_opened", "speaking"),
+                         ("client.playback_drained", "listening"), ("microphone_reconnecting", "waiting")):
+        publish_activity(tmp_path, event)
+        assert json.loads((tmp_path / "state/voice-activity.json").read_text())["phase"] == phase

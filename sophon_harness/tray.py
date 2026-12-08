@@ -17,6 +17,7 @@ except (ValueError, ImportError):
 from gi.repository import GLib, Gtk
 
 from desktop_dialogs import DesktopDialogs
+from tray_icon import BlockIcon, STATES
 
 from control import MODELS, SERVICE, TIMER, UPDATE, change_selection, read_json, read_status, settings, systemctl
 
@@ -67,6 +68,7 @@ class Tray(DesktopDialogs):
             "phosphor-harness", "audio-input-microphone", AppIndicator.IndicatorCategory.APPLICATION_STATUS,
         )
         self.indicator.set_title("Phosphor Harness")
+        self.icon = BlockIcon(self.indicator, self.root / "state")
         self.indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
         self.indicator.set_menu(self.menu)
         self.refresh()
@@ -119,6 +121,7 @@ class Tray(DesktopDialogs):
         try:
             if error:
                 self.set_label(self.header, "Phosphor service unavailable")
+                self.icon.update_service("failed")
                 self.pause.set_sensitive(False)
                 self.restart.set_sensitive(False)
                 self.login.set_sensitive(False)
@@ -127,6 +130,13 @@ class Tray(DesktopDialogs):
             service, timer, update = (units.get(unit, {}) for unit in (SERVICE, TIMER, UPDATE))
             active = service.get("ActiveState", "inactive")
             self.running = active in {"active", "activating", "reloading"}
+            if active == "failed" or service.get("SubState") == "auto-restart":
+                icon_mode = "failed"
+            elif self.running:
+                icon_mode = "running" if ready else "starting"
+            else:
+                icon_mode = "paused"
+            self.icon.update_service(icon_mode)
             self.set_label(self.pause, "Pause listening" if self.running else "Resume listening")
             self.pause.set_sensitive(True)
             self.restart.set_sensitive(self.running)
@@ -149,6 +159,8 @@ class Tray(DesktopDialogs):
                 "failed": "Service failed",
                 "inactive": "Paused",
             }.get(active, active.title())
+            if self.running:
+                status = STATES[self.icon.state()][0]
             title = f"{MODELS.get(model, model)} · {status}"
             if version:
                 title += f" · {version}"
