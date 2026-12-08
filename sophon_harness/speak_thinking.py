@@ -23,10 +23,11 @@ SPEAK_THINKING_TOOL = {"type": "function", "function": {
 }}
 
 
-def start_reasoning_player(sink):
+def start_reasoning_player(sink, volume=None):
+    gain = f"{REASONING_GAIN_DB}dB" if volume is None else str(10 ** (REASONING_GAIN_DB / 20) * volume / 100)
     return subprocess.Popen([
         "ffmpeg", "-nostdin", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0",
-        "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "pipe:0", "-af", f"volume={REASONING_GAIN_DB}dB",
+        "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "pipe:0", "-af", f"volume={gain}",
         "-f", "pulse", "-device", sink, "-buffer_duration", "80", "-name", "Phosphor reasoning", "reasoning",
     ], stdin=subprocess.PIPE)
 

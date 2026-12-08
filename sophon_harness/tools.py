@@ -31,7 +31,7 @@ VOICE_TOOL_ROUNDS = 6
 FILE_TOOL_ROUNDS = 8
 REPEATABLE_READS = frozenset({
     "get_current_time", "get_system_snapshot", "get_user_location", "get_portal_capabilities",
-    "safe_math_eval", "memory_read", "memory_search", "document_search", "session_search",
+    "safe_math_eval", "memory_read", "memory_search", "episodic_search", "document_search", "session_search",
     "tool_search", "web_search", "web_fetch", "get_news_headlines", "peripheral_inventory", "scan_wifi_networks",
     "scan_bluetooth_devices",
 })

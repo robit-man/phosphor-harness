@@ -27,6 +27,8 @@ from training_suite.sophon_speech import SophonSpeech
 from training_suite.training.omni_encoder_bridge import PackedLanguageInputs
 
 from .playback_rearm import PlaybackRearm
+from .control import write_file
+from .preferences import read_preferences, voice_profile
 from .speak_thinking import start_reasoning_player
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE, spoken_password
 from .tools import VOICE_TOOL_ROUNDS, PortalTools, active_tools
@@ -204,10 +206,11 @@ def pcm16(audio):
     return (np.clip(audio, -1, 32767 / 32768) * 32768).astype("<i2").tobytes()
 
 
-def start_player(sink):
+def start_player(sink, volume=None):
     return subprocess.Popen(
         ["pacat", "--raw", "--playback", "--device", sink, "--format=s16le",
-         "--rate=24000", "--channels=1", "--latency-msec=65", "--client-name=Sophon standalone"],
+         "--rate=24000", "--channels=1", "--latency-msec=65", "--client-name=Sophon standalone",
+         *([f"--volume={round(volume * 65536 / 100)}"] if volume is not None else [])],
         stdin=subprocess.PIPE,
     )
 
@@ -342,6 +345,8 @@ def start(args):
 
 
 def run_voice(args, profile, backplane, embed, metadata):
+    root = getattr(args, "preferences_root", None)
+    profile = voice_profile(root, profile)
     runtime = NativeTurnRuntime(backplane, SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice")))
     replay_history = deque(maxlen=6)
     with PortalTools(args.tools_url, args.token_file, tool_timeout_s=profile.get("tool_timeout_s", 20)) as tools:
@@ -359,8 +364,23 @@ def run_voice(args, profile, backplane, embed, metadata):
             return
         ready_file = getattr(args, "ready_file", None)
 
+        def activity_log(**fields):
+            log(**fields)
+            phase = {"listening": "listening", "turn_complete": "listening",
+                     "turn_failed": "listening", "microphone_reconnecting": "waiting",
+                     "speech_detected": "hearing", "turn_committed": "replying",
+                     "draft_started": "hearing"}.get(fields["event"])
+            if phase == "waiting" and ready_file is not None:
+                ready_file.unlink(missing_ok=True)
+            if root is not None and phase is not None:
+                try:
+                    write_file(root / "state/voice-activity.json",
+                               json.dumps({"phase": phase, "since": time.monotonic()}) + "\n")
+                except OSError as error:
+                    log(event="activity_status_failed", error_type=type(error).__name__)
+
         def listening(capture_source, playback_sink):
-            log(event="listening", source=capture_source, sink=playback_sink)
+            activity_log(event="listening", source=capture_source, sink=playback_sink)
             if ready_file is not None:
                 ready_file.touch()
 
@@ -370,9 +390,14 @@ def run_voice(args, profile, backplane, embed, metadata):
             if hashlib.sha256(args.vad.read_bytes()).hexdigest() != SOPHON_VAD_SHA256:
                 raise ValueError("duplex capture requires the pinned Sophon Silero model")
             vad = SpeechDetector(args.vad)
+            preferences = read_preferences(root) if root is not None else {}
+            volume = profile.get("playback_volume")
             run_microphone(args.source, args.sink, args.channels, args.channel, vad, profile, runtime, embed, tools,
-                           start_player, lambda pcm, pending: password_status(pcm, pending, runtime, tools),
-                           log, listening, reasoning_player=start_reasoning_player, with_aec=not args.echo_cancelled_input)
+                           lambda sink: start_player(sink, volume),
+                           lambda pcm, pending: password_status(pcm, pending, runtime, tools),
+                           activity_log, listening, reasoning_player=lambda sink: start_reasoning_player(sink, volume),
+                           with_aec=not args.echo_cancelled_input and profile.get("echo_cancel", True),
+                           preferences_root=root, prefer_default=preferences.get("microphone") == "")
             return
         source = args.source or subprocess.check_output(["pactl", "get-default-source"], text=True).strip()
         sink = args.sink or subprocess.check_output(["pactl", "get-default-sink"], text=True).strip()

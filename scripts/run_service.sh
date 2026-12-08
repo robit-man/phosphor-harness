@@ -6,6 +6,13 @@ source "$1"
 root=${1%/*}
 export PYTHONPATH="$code${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUNBUFFERED=1
+mapfile -t user_preferences < <("$voice_python" -m sophon_harness.preferences "$root" "$profile")
+(( ${#user_preferences[@]} == 4 )) || exit 1
+[[ ${user_preferences[0]} == - ]] || microphone=${user_preferences[0]}
+[[ ${user_preferences[1]} == - ]] || speaker=${user_preferences[1]}
+if [[ ${user_preferences[2]} != - && -n ${user_preferences[2]} ]]; then gpu=${user_preferences[2]}; fi
+memory_args=()
+if [[ ${user_preferences[3]} == yes ]]; then memory_args=(--episodic-memory --dreaming-root "$root"); fi
 selected=$("$voice_python" -m sophon_harness.control selected "$root")
 if [[ "$selected" == prism ]]; then
     export PYTHONPATH="$sources/prism_client:$PYTHONPATH"
@@ -41,6 +48,7 @@ trap cleanup EXIT
 trap 'exit 0' TERM INT HUP
 
 unlink "$state/voice.ready" 2>/dev/null || :
+unlink "$state/voice-activity.json" 2>/dev/null || :
 start() {
     "$@" &
     pids+=("$!")
@@ -71,7 +79,7 @@ PY
 mkdir -p "$state/workspace"
 start "$tools_python" -m sophon_harness.portal_server \
     --adapters "$sources/qwen_omni_adapters" --state "$state" --workspace "$state/workspace" \
-    --backplane-url http://127.0.0.1:18215 "${camera[@]}"
+    --backplane-url http://127.0.0.1:18215 --backplane-context "$context" "${camera[@]}" "${memory_args[@]}"
 ready http://127.0.0.1:18214/api/status "${pids[-1]}" 401
 if (( ${#jetson_args[@]} )); then export GGML_CUDA_DISABLE_GRAPHS=1; fi
 start "$llama" --model "$weights/backplane/model-q4_k_m.gguf" --mmproj "$weights/backplane/mmproj-bf16.gguf" \
@@ -89,7 +97,7 @@ if [[ -n "$speaker" ]]; then audio_devices+=(--sink "$speaker"); fi
 start "$voice_python" -m sophon_harness.cli --token-file "$state/portal.token" \
     voice --suite "$sources/fine_tuning_suite" --profile "$profile" --ornith-url http://127.0.0.1:18215 \
     --ornith-model phosphor --vad "$sources/sophon_realtime/e2e/config/silero_vad.onnx" \
-    "${audio_devices[@]}" --channels "$channels" --channel "$channel" --ready-file "$state/voice.ready"
+    "${audio_devices[@]}" --channels "$channels" --channel "$channel" --preferences-root "$root" --ready-file "$state/voice.ready"
 wait -n
 # A worker exiting normally is also a service failure when it was meant to stay up.
 exit 1

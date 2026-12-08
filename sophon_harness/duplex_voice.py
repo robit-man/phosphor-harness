@@ -22,6 +22,7 @@ from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame
 from training_suite.sophon_vad import SophonVoiceBoundaries
 
 from .episode_recording import EpisodeRecorder
+from .personality import prompt_suffix
 from .pulse_audio import AudioRouteChanged, _inventory, echo_cancel, restore_capture, select_devices
 from .speak_thinking import LiveReasoningSpeech, REASONING_GAIN_DB, REASONING_PITCH_SEMITONES, TOOL_NAME as THINKING_TOOL
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
@@ -122,12 +123,15 @@ class DuplexVoice:
     """Keep a single generation lane while input and speaker output remain independent."""
 
     def __init__(self, profile, runtime, embed, tools, boundary, player, password_reply, log, *,
-                 history=None, recorder=None, progress_enabled=False, reasoning_player=None):
+                 history=None, recorder=None, progress_enabled=False, reasoning_player=None,
+                 preferences_root=None):
         self.profile, self.runtime, self.embed, self.tools = profile, runtime, embed, tools
         self.boundary, self.start_player, self.password_reply, self.log = boundary, player, password_reply, log
         self.start_reasoning_player = reasoning_player or player
         self.history = history if history is not None else deque(maxlen=6)
         self.recorder = recorder
+        self.preferences_root = preferences_root
+        self.interrupt_replies = profile.get("interrupt_replies", True)
         self.turn = None
         self.pending_audio = bytearray()
         prebuffer_ms = profile.get("playback_prebuffer_ms", 900)
@@ -228,7 +232,7 @@ class DuplexVoice:
 
     def _draft(self, through):
         self.number += 1
-        messages = [{"role": "system", "content": self.profile["system_prompt"]}]
+        messages = [{"role": "system", "content": self.profile["system_prompt"] + prompt_suffix(self.preferences_root)}]
         for previous in self.history:
             messages.extend(previous)
         messages.append({"role": "user", "content": "", "voice_turn": self.number})
@@ -347,9 +351,12 @@ class DuplexVoice:
                 self.recorder.record(messages)
 
     def feed(self, seq, pcm):
+        if not self.interrupt_replies and self.turn is not None and self.turn.committed_at is not None:
+            pcm = bytes(len(pcm))
         self.session.append_audio(seq, pcm)
         for event in self.boundary.feed(seq, pcm):
             if event.kind in {"speech_started", "speech_resumed"}:
+                self.log(event="speech_detected")
                 self._speech_started(event.kind == "speech_resumed")
             elif event.kind == "draft" and self.turn is None:
                 self._draft(event.through_seq)
@@ -552,7 +559,8 @@ def _capture_stream(source, channels, channel, loop, verify_route, ready, replay
 
 
 def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed, tools,
-                   player, password_reply, log, ready, *, reasoning_player=None, with_aec=True):
+                   player, password_reply, log, ready, *, reasoning_player=None, with_aec=True,
+                   preferences_root=None, prefer_default=False):
     history = deque(maxlen=6)
     if with_aec:
         channels, channel = 1, 0
@@ -562,10 +570,13 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
     with _stop_on_signal(), recording as recorder, _live_validation_audio(validation_audio, log) as replay:
         while True:
             try:
-                physical = select_devices(source, sink)
+                physical = select_devices(source, sink, prefer_default=prefer_default)
                 with echo_cancel(*physical, with_aec) as (microphone, speaker):
                     vad.reset()
-                    detector = SophonVoiceBoundaries(vad.stream_probabilities, start_ms=128)
+                    silence = profile.get("turn_silence_ms", 512)
+                    detector = SophonVoiceBoundaries(vad.stream_probabilities, start_ms=128,
+                                                     draft_silence_ms=min(192, silence - 32),
+                                                     commit_silence_ms=silence)
                     try:
                         progress_enabled = tools.thinking_status()
                     except (httpx.HTTPError, ValueError):
@@ -573,11 +584,12 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                     loop = DuplexVoice(profile, runtime, embed, tools, detector, lambda: player(speaker),
                                        password_reply, log, history=history, recorder=recorder,
                                        progress_enabled=progress_enabled,
-                                       reasoning_player=lambda: (reasoning_player or player)(speaker))
+                                       reasoning_player=lambda: (reasoning_player or player)(speaker),
+                                       preferences_root=preferences_root)
 
                     def verify_route(pid):
                         sources = _inventory("sources")
-                        if select_devices(source, sink, sources) != physical:
+                        if select_devices(source, sink, sources, prefer_default=prefer_default) != physical:
                             raise AudioRouteChanged("the selected audio device changed")
                         if restore_capture(pid, microphone, sources):
                             log(event="microphone_route_restored", source=microphone)

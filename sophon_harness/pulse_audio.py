@@ -35,11 +35,14 @@ def select_input(sources, configured, default):
     return next(iter(preferred), None)
 
 
-def select_devices(source, sink, sources=None):
+def select_devices(source, sink, sources=None, *, prefer_default=False):
     if sources is None:
         sources = _inventory("sources")
     defaults = json.loads(_pactl("-f", "json", "info"))
-    microphone = select_input(sources, source, defaults["default_source_name"])
+    default_source = defaults["default_source_name"]
+    if prefer_default and source is None and not default_source.endswith(".monitor"):
+        source = default_source
+    microphone = select_input(sources, source, default_source)
     speaker = sink or defaults["default_sink_name"]
     if not microphone or not speaker or speaker.startswith("phosphor_duplex_"):
         raise AudioRouteChanged("waiting for the microphone and speaker")

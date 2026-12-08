@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import nullcontext
 import hashlib
 import hmac
 import json
@@ -78,7 +79,8 @@ class _BackplaneChatTransport(httpx.BaseTransport):
 def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: bool,
              camera_devices: tuple[str, ...] = (), helper_url: str | None = None,
              episodic_memory: bool = False, episodic_root: Path | None = None,
-             episodic_embeddings_cpu: bool = False, host_cameras=None, backplane_url: str | None = None):
+             episodic_embeddings_cpu: bool = False, host_cameras=None, backplane_url: str | None = None,
+             dreaming_root: Path | None = None, backplane_context: int = 8192):
     sys.path.insert(0, str(checkout))
     sys.path.insert(0, str(checkout / "src"))
     from flask import abort, jsonify, request
@@ -149,7 +151,19 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
 
         host_cameras = CameraSet(_candidates=list(camera_devices)) if camera_devices else CameraSet.discover()
     adapter_root = os.environ.get("OMNI_REPO_ROOT") or str(checkout)
+    memory_factory = nullcontext()
+    if episodic_memory and dreaming_root is not None:
+        if not backplane_url:
+            raise ValueError("Dreaming requires the local Phosphor backplane.")
+        from .dreaming import create_local_memory
+
+        def make_memory(_runtime, _state, _queue, **_options):
+            return create_local_memory(dreaming_root, state, backplane_url, backplane_context, owner,
+                                       legacy_archive=_options.get("legacy_archive"))
+
+        memory_factory = patch("portal.app.create_memory_service", side_effect=make_memory)
     with (
+        memory_factory,
         patch.dict(os.environ, {"OMNI_REPO_ROOT": adapter_root}),
         patch("portal.app.SessionDocumentStore", return_value=documents),
         patch("portal.tools.SessionLocationStore", return_value=locations),
@@ -163,6 +177,12 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
 
         def search_recall(session_id, query, **filters):
             result = search_hybrid(session_id, query, **filters)
+            facts = {}
+            for fact in sorted(result.get("facts", ()), key=lambda item: item["valid_from"], reverse=True):
+                identity = tuple(fact[field] for field in
+                                 ("subject", "predicate", "object", "relation_type", "authority", "epistemic_status"))
+                facts.setdefault(identity, fact)
+            result["facts"] = list(facts.values())
             scope = memory._scope(memory._key(session_id), create=False)
             if scope is None or not query.strip():
                 return result
@@ -199,7 +219,8 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         path = request.path
         if path not in {"/api/tools", "/api/status", "/api/voice/camera-qr",
                         "/api/harness/attachments", "/api/harness/location", "/api/harness/camera",
-                        "/api/harness/terminal-password", "/api/harness/memory", "/api/harness/speak-thinking"} and not path.startswith(
+                        "/api/harness/terminal-password", "/api/harness/memory", "/api/harness/memory/recall",
+                        "/api/harness/speak-thinking"} and not path.startswith(
             ("/api/tools/", "/api/mcp/servers", "/api/files/")
         ):
             abort(404)
@@ -272,10 +293,24 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         require_voice_session()
         if memory is None:
             return jsonify({"enabled": False})
-        snapshot = memory.snapshot(owner)["device"]
-        return jsonify({"enabled": True, "cpu_embeddings": episodic_embeddings_cpu, **{
-            name: int(snapshot.get(name, 0)) for name in ("events", "episodes", "facts", "vectors", "pending")
+        report = memory.snapshot(owner)
+        snapshot = report["device"]
+        return jsonify({"enabled": True, "cpu_embeddings": episodic_embeddings_cpu,
+                        "encoding_active": report["encoding_active"], "idle_power": report["idle_power"],
+                        "last_encoding_error": report["last_encoding_error"], **{
+            name: int(snapshot.get(name, 0)) for name in
+            ("events", "episodes", "entities", "facts", "active_facts", "vectors", "pending")
         }})
+
+    @app.get("/api/harness/memory/recall")
+    def recall_voice_memory():
+        require_voice_session()
+        if memory is None:
+            return jsonify({"enabled": False, "results": [], "facts": []})
+        query = request.args.get("query", "").strip()
+        if len(query) > 500:
+            abort(400)
+        return jsonify(memory.search(owner, query, limit=6))
 
     @app.post("/api/harness/memory")
     def remember_voice_turn():
@@ -367,6 +402,8 @@ def main() -> None:
     parser.add_argument("--episodic-memory-root", type=Path, help="Reuse the local adapter's episodic memory store")
     parser.add_argument("--episodic-embeddings-cpu", action="store_true", help="Use the local Ollama CPU embedding worker for recall")
     parser.add_argument("--helper-url", help="Optional operator-configured Ollama-style text endpoint")
+    parser.add_argument("--dreaming-root", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--backplane-context", type=int, default=8192, help=argparse.SUPPRESS)
     parser.add_argument("--backplane-url", help="Reuse the resident llama-server for adapter helper requests")
     args = parser.parse_args()
     if args.camera_device and not args.camera:
@@ -381,7 +418,8 @@ def main() -> None:
                    enable_camera=args.camera, camera_devices=tuple(args.camera_device),
                    helper_url=args.helper_url, episodic_memory=args.episodic_memory,
                    episodic_root=args.episodic_memory_root, episodic_embeddings_cpu=args.episodic_embeddings_cpu,
-                   backplane_url=args.backplane_url)
+                   backplane_url=args.backplane_url, dreaming_root=args.dreaming_root,
+                   backplane_context=args.backplane_context)
     print(f"Qwen Omni tool API listening at 127.0.0.1:{args.port}", flush=True)
     serve(app, host="127.0.0.1", port=args.port, threads=4)
 

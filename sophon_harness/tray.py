@@ -16,10 +16,12 @@ except (ValueError, ImportError):
     from gi.repository import AppIndicator3 as AppIndicator
 from gi.repository import GLib, Gtk
 
+from desktop_dialogs import DesktopDialogs
+
 from control import MODELS, SERVICE, TIMER, UPDATE, change_selection, read_json, read_status, settings, systemctl
 
 
-class Tray:
+class Tray(DesktopDialogs):
     def __init__(self, app, root, *, read_units=read_status):
         self.app, self.root, self.read_units = app, root, read_units
         self.busy = False
@@ -45,6 +47,13 @@ class Tray:
             for model, title in MODELS.items()
         }
         self.item(model_menu, "Configure Prism…", self.configure_prism)
+        self.item(model_menu, "Model details…", self.model_details)
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self.item(self.menu, "Audio settings…", self.audio_settings)
+        self.item(self.menu, "Test voice…", self.test_voice)
+        self.item(self.menu, "Conversation settings…", self.conversation_settings)
+        self.item(self.menu, "Memory and dreaming…", self.memory_settings)
+        self.item(self.menu, "Personality…", self.personality_settings)
 
         self.menu.append(Gtk.SeparatorMenuItem())
         self.auto_update = self.item(self.menu, "Automatic updates", self.toggle_auto_update)
@@ -188,8 +197,6 @@ class Tray:
         options = (
             ("Acoustic URL", "url", "ws://127.0.0.1:19695/acoustic"),
             ("Private token file", "token_file", ""),
-            ("End-of-turn silence (ms)", "silence_ms", 512),
-            ("Playback buffer (ms)", "prebuffer_ms", 0),
         )
         entries = {}
         for row, (label, key, default) in enumerate(options):
@@ -202,12 +209,8 @@ class Tray:
         def save(widget, response):
             if response == Gtk.ResponseType.OK:
                 values = {key: field.get_text().strip() for key, field in entries.items()}
-                try:
-                    for key in ("silence_ms", "prebuffer_ms"):
-                        values[key] = int(values[key])
-                except ValueError:
-                    self.show_text("Prism settings", "Enter whole milliseconds for both timing fields.")
-                    return
+                values.update(silence_ms=configuration.get("silence_ms", 512),
+                              prebuffer_ms=configuration.get("prebuffer_ms", 0))
                 self.apply(change_selection, self.root, prism=values)
             widget.destroy()
 

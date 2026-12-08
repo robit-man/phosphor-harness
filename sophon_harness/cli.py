@@ -39,6 +39,7 @@ def main() -> None:
     run.add_argument("--sink")
     run.add_argument("--duplex", action="store_true", help="Keep the microphone open and cancel replies on spoken interruptions")
     run.add_argument("--echo-cancelled-input", action="store_true", help="Duplex input already uses an echo canceller or isolated audio route")
+    run.add_argument("--preferences-root", type=Path, help=argparse.SUPPRESS)
     run.add_argument("--ready-file", type=Path, help=argparse.SUPPRESS)
     run.add_argument("--probe", type=Path, action="append", default=[])
     run.add_argument("--probe-only", action="store_true")
