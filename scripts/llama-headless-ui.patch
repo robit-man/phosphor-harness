@@ -1,0 +1,33 @@
+--- a/scripts/ui-assets.cmake
++++ b/scripts/ui-assets.cmake
+@@ -254,7 +254,7 @@
+     # If gzip is requested, compress every asset into a parallel _gzip/ tree
+     # the structure stays the same; for ex: /abc/def --> /_gzip/abc/def
+     # embed.cpp will check for _gzip and will pick it up
+-    if(LLAMA_UI_GZIP AND EXISTS "${dist_dir}/index.html")
++    if(LLAMA_UI_GZIP AND NOT "${dist_dir}" STREQUAL "" AND EXISTS "${dist_dir}/index.html")
+         find_program(GZIP_EXECUTABLE gzip)
+         if(NOT GZIP_EXECUTABLE)
+             message(WARNING "UI: LLAMA_UI_GZIP requested but gzip not found, embedding uncompressed")
+@@ -279,7 +279,7 @@
+     endif()
+
+     set(args "${UI_CPP}" "${UI_H}")
+-    if(EXISTS "${dist_dir}/index.html")
++    if(NOT "${dist_dir}" STREQUAL "" AND EXISTS "${dist_dir}/index.html")
+         list(APPEND args "${dist_dir}")
+     endif()
+
+@@ -291,6 +291,12 @@
+         message(FATAL_ERROR "UI: llama-ui-embed failed (${rc})")
+     endif()
+ endfunction()
++
++if("$ENV{PHOSPHOR_LLAMA_HEADLESS}" STREQUAL "1")
++    message(STATUS "UI: building without embedded assets for Phosphor")
++    emit_files("")
++    return()
++endif()
+
+ # ---------------------------------------------------------------------------
+ # 1. Priority 1: pre-built assets supplied in tools/ui/dist

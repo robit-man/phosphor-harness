@@ -286,8 +286,14 @@ if [[ -z "$llama" ]]; then
     if [[ ! -x "$llama" ]]; then
         jobs=$(nproc)
         if (( jobs > 4 )); then jobs=4; fi
-        OMNI_MODEL='' LLAMA_CPP_BUILD_DIR="$sources/llama_cpp/build" LLAMA_CPP_BUILD_JOBS="$jobs" \
-            bash "$sources/qwen_omni_adapters/scripts/build_llama_cpp.sh" "$sources/llama_cpp"
+        vendor_dir=$sources/llama_cpp
+        headless_patch=$here/scripts/llama-headless-ui.patch
+        if ! git -C "$vendor_dir" apply --reverse --check "$headless_patch" 2>/dev/null; then
+            git -C "$vendor_dir" apply "$headless_patch" ||
+                fail "the Phosphor headless patch cannot be applied to the pinned llama.cpp sources"
+        fi
+        PHOSPHOR_LLAMA_HEADLESS=1 OMNI_MODEL='' LLAMA_CPP_BUILD_DIR="$vendor_dir/build" LLAMA_CPP_BUILD_JOBS="$jobs" \
+            bash "$sources/qwen_omni_adapters/scripts/build_llama_cpp.sh" "$vendor_dir"
     fi
 fi
 llama=$(command -v "$llama") || fail "llama-server is missing"

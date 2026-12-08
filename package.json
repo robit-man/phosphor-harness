@@ -1,6 +1,6 @@
 {
   "name": "phosphor-harness",
-  "version": "0.4.14",
+  "version": "0.4.15",
   "description": "Local multimodal voice, vision and tool harness for Phosphor",
   "license": "Apache-2.0",
   "repository": {
@@ -26,6 +26,7 @@
     "quickstart.sh",
     "scripts/*.sh",
     "scripts/*.py",
+    "scripts/llama-headless-ui.patch",
     "scripts/phosphor-weights.sha256",
     "sophon_harness/*.py",
     "pyproject.toml",
