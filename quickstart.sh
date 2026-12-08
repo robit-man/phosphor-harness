@@ -204,21 +204,37 @@ else
     "$tools_python" "$here/scripts/fetch_phosphor.py" "$weights"
 fi
 
+voice_ready=
 if [[ -z "$voice_python" ]]; then
     voice_python=$root/voice/bin/python
     if [[ ! -x "$voice_python" ]]; then
-        "$python" -m venv --system-site-packages "$root/voice"
+        if (( ${#jetson_args[@]} )); then
+            "$python" -m venv --system-site-packages "$root/voice"
+        else
+            "$python" -m venv "$root/voice"
+        fi
     fi
     if [[ ! -f "$root/voice/.ready-$runtime_version" ]]; then
+        torch_packages=()
+        if (( ${#jetson_args[@]} == 0 )); then
+            torch_version=2.7.1
+            # The 2.7.1 CUDA indexes lack matching ARM64 TorchAudio wheels.
+            if [[ $(uname -m) == aarch64 ]]; then torch_version=2.11.0; fi
+            torch_build=cu126
+            if (( ${capability%%.*} >= 10 )); then torch_build=cu128; fi
+            torch_packages=("torch==$torch_version+$torch_build")
+            if [[ -z "$talker_python" ]]; then
+                torch_packages+=("torchaudio==$torch_version+$torch_build")
+            fi
+            "$voice_python" -m pip install --index-url "https://download.pytorch.org/whl/$torch_build" "${torch_packages[@]}"
+        fi
+
+        # Keep these exact wheels while resolving dependencies that also require torch.
         "$voice_python" -m pip install -r "$here/requirements-orin-voice.txt" \
-            'aiohttp==3.12.15' 'librosa==0.11.0' 'x-transformers==2.31.7' 'einops==0.8.1'
-        if ! "$voice_python" -c 'import torch; assert torch.version.cuda' 2>/dev/null; then
-            if [[ ${#jetson_args[@]} -eq 0 ]]; then
-                torch_version=2.7.1
-                torch_index=https://download.pytorch.org/whl/cu126
-                if (( ${capability%%.*} >= 10 )); then torch_index=https://download.pytorch.org/whl/cu128; fi
-                "$voice_python" -m pip install --index-url "$torch_index" "torch==$torch_version" "torchaudio==$torch_version"
-            else
+            'aiohttp==3.12.15' 'librosa==0.11.0' 'x-transformers==2.31.7' 'einops==0.8.1' "${torch_packages[@]}"
+
+        if (( ${#jetson_args[@]} )); then
+            if ! "$voice_python" -c 'import torch; assert torch.version.cuda' 2>/dev/null; then
                 case "$l4t" in
                     36.3*) jetpack=v60; torch_wheel='torch-2.4.0a0+07cecf4168.nv24.05.14710581-cp310-cp310-linux_aarch64.whl' ;;
                     36.4*) jetpack=v61; torch_wheel='torch-2.5.0a0+872d972e41.nv24.08.17622132-cp310-cp310-linux_aarch64.whl' ;;
@@ -226,18 +242,14 @@ if [[ -z "$voice_python" ]]; then
                 esac
                 "$voice_python" -m pip install "https://developer.download.nvidia.com/compute/redist/jp/$jetpack/pytorch/$torch_wheel"
             fi
-        fi
-        if [[ -z "$talker_python" ]] && ! "$voice_python" -c 'import torchaudio' 2>/dev/null; then
-            torch_version=$("$voice_python" -c 'import re,torch; print(re.match(r"\d+\.\d+\.\d+",torch.__version__)[0])')
-            if [[ ${#jetson_args[@]} -gt 0 ]]; then
+            if [[ -z "$talker_python" ]] && ! "$voice_python" -c 'import torchaudio' 2>/dev/null; then
+                torch_version=$("$voice_python" -c 'import re,torch; print(re.match(r"\d+\.\d+\.\d+",torch.__version__)[0])')
                 "$voice_python" -m pip install 'wheel==0.45.1' 'ninja==1.11.1.4'
                 USE_CUDA=0 USE_FFMPEG=0 USE_SOX=0 BUILD_SOX=0 MAX_JOBS=2 \
                     "$voice_python" -m pip install --no-build-isolation --no-deps "git+https://github.com/pytorch/audio.git@v$torch_version"
-            else
-                "$voice_python" -m pip install --index-url https://download.pytorch.org/whl/cu126 --no-deps "torchaudio==$torch_version"
             fi
         fi
-        touch "$root/voice/.ready-$runtime_version"
+        voice_ready=$root/voice/.ready-$runtime_version
     fi
 fi
 voice_python=$(command -v "$voice_python") || fail "voice Python is missing"
@@ -246,6 +258,7 @@ talker_python=$(command -v "${talker_python:-$voice_python}") || fail "Talker Py
     fail "the voice Python needs CUDA PyTorch and the pinned audio dependencies"
 "$talker_python" -c 'import torch, torchaudio, aiohttp, librosa, x_transformers, einops, transformers; assert torch.version.cuda' ||
     fail "the Talker Python needs CUDA PyTorch and matching torchaudio"
+if [[ -n "$voice_ready" ]]; then touch "$voice_ready"; fi
 
 if [[ -z "$llama" ]]; then
     llama=$sources/llama_cpp/build/bin/llama-server
