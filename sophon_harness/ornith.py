@@ -1005,7 +1005,7 @@ class OrnithBackplane:
         if len(result_names) == 1 and lookup_attempts >= 2 and sum(empty_results.values()) == lookup_attempts:
             return NativeAssistantTurn("I didn't find any matching results.", ())
         round_budget = FILE_TOOL_ROUNDS if any(item["function"]["name"] in _FILE_TOOLS for item in allowed) else VOICE_TOOL_ROUNDS
-        if allowed and len(rounds) >= round_budget:
+        if allowed and round_budget is not None and len(rounds) >= round_budget:
             return self._final_answer(rendered, max_new_tokens, cancelled,
                                       failure_text="I reached the tool limit before I could finish that request.")
         if failed_calls:
