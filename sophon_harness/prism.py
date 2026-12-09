@@ -15,6 +15,7 @@ from training_suite.sophon_vad import SileroSpeechProbability, SophonVoiceBounda
 
 from .control import settings, validated_prism
 from .preferences import read_preferences
+from .reasoning import read_reasoning
 from .pulse_audio import AudioRouteChanged, echo_cancel, select_devices
 from .voice_activity import publish_activity
 
@@ -122,7 +123,8 @@ async def listen_route(args, config, token, prefs, route):
         async with aclosing(capture()) as frames:
             await run_live(config["url"], frames, boundaries, player,
                            lambda text: print(text, flush=True), report_event,
-                           token=token, prebuffer_ms=prefs.get("buffer_ms", config["prebuffer_ms"]))
+                           token=token, prebuffer_ms=prefs.get("buffer_ms", config["prebuffer_ms"]),
+                           reasoning=lambda: read_reasoning(args.root))
 
 
 async def listen(args, config, token):

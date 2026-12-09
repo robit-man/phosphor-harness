@@ -19,6 +19,7 @@ from gi.repository import GLib, Gtk
 from desktop_dialogs import DesktopDialogs
 from tray_icon import BlockIcon, STATES
 
+from reasoning import LEVELS, read_reasoning, write_reasoning
 from control import MODELS, SERVICE, TIMER, UPDATE, change_selection, read_json, read_status, settings, systemctl
 
 
@@ -49,6 +50,14 @@ class Tray(DesktopDialogs):
         }
         self.item(model_menu, "Configure Prism…", self.configure_prism)
         self.item(model_menu, "Model details…", self.model_details)
+        reasoning_entry = self.item(self.menu, "Reasoning")
+        reasoning_menu = Gtk.Menu()
+        reasoning_entry.set_submenu(reasoning_menu)
+        self.reasoning = {
+            level: self.item(reasoning_menu, title, lambda selected=level: self.choose_reasoning(selected))
+            for level, title in LEVELS.items()
+        }
+        self.show_reasoning()
         self.menu.append(Gtk.SeparatorMenuItem())
         self.item(self.menu, "Audio settings…", self.audio_settings)
         self.item(self.menu, "Test voice…", self.test_voice)
@@ -152,6 +161,7 @@ class Tray(DesktopDialogs):
             for candidate, item in self.models.items():
                 self.set_label(item, f"{'●' if model == candidate else '○'} {MODELS[candidate]}")
             self.models["prism"].set_sensitive(bool(configuration.get("prism")))
+            self.show_reasoning()
             status = {
                 "active": "Listening" if ready else "Starting audio",
                 "activating": "Starting",
@@ -196,6 +206,19 @@ class Tray(DesktopDialogs):
 
     def toggle_auto_update(self):
         self.apply(systemctl, "disable" if self.updates_enabled else "enable", "--now", TIMER)
+
+    def show_reasoning(self):
+        selected = read_reasoning(self.root)
+        for level, item in self.reasoning.items():
+            self.set_label(item, f"{'●' if level == selected else '○'} {LEVELS[level]}")
+
+    def choose_reasoning(self, level):
+        # The voice client reads the choice at the next speech stop, so no restart is needed.
+        try:
+            write_reasoning(self.root, level)
+        except OSError as error:
+            self.show_text("Phosphor could not save the reasoning level", str(error))
+        self.show_reasoning()
 
     def choose_model(self, model):
         self.apply(change_selection, self.root, model=model)

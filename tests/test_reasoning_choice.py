@@ -1,0 +1,49 @@
+import json
+
+import pytest
+
+from sophon_harness.reasoning import LEVELS, read_reasoning, write_reasoning
+
+
+def test_auto_is_the_default_and_survives_a_damaged_file(tmp_path):
+    assert read_reasoning(tmp_path) == "auto"
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state/reasoning.json").write_text("{not json")
+    assert read_reasoning(tmp_path) == "auto"
+    (tmp_path / "state/reasoning.json").write_text(json.dumps({"level": "maximum"}))
+    assert read_reasoning(tmp_path) == "auto"
+
+
+@pytest.mark.parametrize("level", list(LEVELS))
+def test_a_chosen_level_is_read_back(tmp_path, level):
+    write_reasoning(tmp_path, level)
+    assert read_reasoning(tmp_path) == level
+
+
+def test_an_unknown_level_is_not_saved(tmp_path):
+    with pytest.raises(ValueError):
+        write_reasoning(tmp_path, "maximum")
+    assert not (tmp_path / "state/reasoning.json").exists()
+
+
+def test_the_choice_reaches_the_server_on_speech_stop_and_auto_sends_nothing(tmp_path):
+    from training_suite.sophon_live_client import _Duplex
+
+    sent = []
+
+    class Socket:
+        async def send(self, message):
+            sent.append(json.loads(message))
+
+    async def run():
+        duplex = _Duplex(Socket(), None, None, None, None, reasoning=lambda: read_reasoning(tmp_path))
+        for level in ("auto", "high"):
+            write_reasoning(tmp_path, level)
+            choice = duplex.reasoning()
+            fields = {"reasoning": choice} if choice not in (None, "auto") else {}
+            await duplex.control("input.speech_stopped", through_seq=1, **fields)
+
+    import asyncio
+    asyncio.run(run())
+    assert sent == [{"type": "input.speech_stopped", "through_seq": 1},
+                    {"type": "input.speech_stopped", "through_seq": 1, "reasoning": "high"}]
