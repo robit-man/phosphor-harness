@@ -56,7 +56,7 @@ The owner-local skill store keeps fingerprints of the verified pages and records
 
 ## Prepare the shared runtime
 
-The source and weight pins are in [sources.lock.json](sources.lock.json). Install PyTorch for the target CUDA platform and keep the adapter tool environment separate from the model environment. On Orin, use the NVIDIA build matched to JetPack.
+The source and weight pins are in [sources.lock.json](sources.lock.json). Install PyTorch for the target CUDA platform and keep the adapter tool environment separate from the model environment. On Orin, use the NVIDIA build matched to JetPack. The installer keeps that build pinned, ignores packages in `~/.local` and installs every requirement of the voice environment's own packages inside it.
 
 ```bash
 python3 scripts/fetch_sources.py runtime/sources

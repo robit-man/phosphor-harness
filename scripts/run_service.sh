@@ -6,6 +6,7 @@ source "$1"
 root=${1%/*}
 export PYTHONPATH="$code${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUNBUFFERED=1
+export PYTHONNOUSERSITE=1
 mapfile -t user_preferences < <("$voice_python" -m sophon_harness.preferences "$root" "$profile")
 (( ${#user_preferences[@]} == 4 )) || exit 1
 [[ ${user_preferences[0]} == - ]] || microphone=${user_preferences[0]}

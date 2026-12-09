@@ -84,3 +84,18 @@ def test_fp8_talker_refuses_to_start_without_triton(monkeypatch):
     monkeypatch.setenv("T32_FP8", "1")
     with pytest.raises(RuntimeError, match="FP8"):
         talker.provide_triton_when_absent()
+
+
+def test_missing_requirements_only_reports_names(monkeypatch):
+    import importlib
+
+    module = importlib.import_module("scripts.missing_requirements") if os.path.exists("scripts/__init__.py") else None
+    if module is None:
+        import runpy
+
+        namespace = runpy.run_path(os.path.join(os.path.dirname(__file__), "..", "scripts", "missing_requirements.py"))
+        missing = namespace["missing"]
+    else:
+        missing = module.missing
+    names = missing()
+    assert isinstance(names, list) and all(name and name == name.strip() for name in names)

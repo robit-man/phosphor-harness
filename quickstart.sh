@@ -143,6 +143,17 @@ for requirement in git:git curl:curl cmake:cmake g++:build-essential pkg-config:
     ffmpeg:ffmpeg pactl:pulseaudio-utils v4l2-ctl:v4l-utils tmux:tmux flock:util-linux; do
     need "${requirement%%:*}" || packages+=("${requirement#*:}")
 done
+# Install requirements of the environment's own packages that nothing visible provides.
+# Packages present only in ~/.local do not count, and system packages are not completed.
+complete_requirements() {
+    local env_python=$1 here_dir=$2 missing pass
+    for pass in 1 2 3 4; do
+        mapfile -t missing < <("$env_python" "$here_dir/scripts/missing_requirements.py" | sed '/^$/d')
+        (( ${#missing[@]} )) || return 0
+        "$env_python" -m pip install "${missing[@]}"
+    done
+    fail "could not complete the voice environment's requirements: ${missing[*]}"
+}
 check_python() { "$1" -c 'import sys, venv, ensurepip; assert (3,10) <= sys.version_info[:2] <= (3,12)'; }
 if ! check_python "$python" 2>/dev/null; then
     if [[ "$python" == python3 ]]; then
@@ -198,6 +209,10 @@ if [[ "$upgrade" == yes && ! -f "$root/service.env" ]]; then
     fail "install Phosphor before applying an update"
 fi
 state=$root/state
+# Installs and services use only their own environments. On Jetson the voice venv sees
+# JetPack's system packages, but never packages from ~/.local, which pip would otherwise
+# count as already installed and leave out of the venv.
+export PYTHONNOUSERSITE=1
 runtime_version=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$here/package.json")
 code=$root/releases/$runtime_version
 mkdir -p "$code/sophon_harness" "$code/scripts" "$state"
@@ -250,26 +265,40 @@ if [[ -z "$voice_python" ]]; then
             "$voice_python" -m pip install --index-url "https://download.pytorch.org/whl/$torch_build" "${torch_packages[@]}"
         fi
 
-        # Keep these exact wheels while resolving dependencies that also require torch.
-        "$voice_python" -m pip install -r "$here/requirements-orin-voice.txt" \
-            'aiohttp==3.12.15' 'librosa==0.11.0' 'x-transformers==2.31.7' 'einops==0.8.1' "${torch_packages[@]}"
-
         if (( ${#jetson_args[@]} )); then
-            if ! "$voice_python" -c 'import torch; assert torch.version.cuda' 2>/dev/null; then
-                case "$l4t" in
-                    36.3*) jetpack=v60; torch_wheel='torch-2.4.0a0+07cecf4168.nv24.05.14710581-cp310-cp310-linux_aarch64.whl' ;;
-                    36.4*) jetpack=v61; torch_wheel='torch-2.5.0a0+872d972e41.nv24.08.17622132-cp310-cp310-linux_aarch64.whl' ;;
-                    *) fail "install NVIDIA CUDA PyTorch for L4T $l4t and use --manual --voice-python" ;;
-                esac
-                "$voice_python" -m pip install "https://developer.download.nvidia.com/compute/redist/jp/$jetpack/pytorch/$torch_wheel"
+            case "$l4t" in
+                36.3*) jetpack=v60; torch_wheel='torch-2.4.0a0+07cecf4168.nv24.05.14710581-cp310-cp310-linux_aarch64.whl' ;;
+                36.4*) jetpack=v61; torch_wheel='torch-2.5.0a0+872d972e41.nv24.08.17622132-cp310-cp310-linux_aarch64.whl' ;;
+                *) fail "install NVIDIA CUDA PyTorch for L4T $l4t and use --manual --voice-python" ;;
+            esac
+            # Keep NVIDIA's JetPack PyTorch. A PyPI torch can satisfy torch.version.cuda while
+            # targeting a CUDA release the Jetson driver cannot run.
+            if ! "$voice_python" -c 'import sys, torch; sys.exit(not (torch.version.cuda and ".nv" in torch.__version__))' 2>/dev/null; then
+                "$voice_python" -m pip install --force-reinstall --no-deps \
+                    "https://developer.download.nvidia.com/compute/redist/jp/$jetpack/pytorch/$torch_wheel"
             fi
+            jetson_pins=$root/voice/jetson-constraints.txt
+            "$voice_python" -c 'from importlib.metadata import version; print("torch==" + version("torch")); print("numpy==1.26.1")' > "$jetson_pins"
+            export PIP_CONSTRAINT=$jetson_pins
+            "$voice_python" -m pip install filelock typing-extensions sympy networkx jinja2 fsspec
+            "$voice_python" -m pip install -r "$here/requirements-orin-voice.txt" \
+                'aiohttp==3.12.15' 'librosa==0.11.0' 'einops==0.8.1'
+            # torch-einops-utils declares torch>=2.5 but runs on the JetPack 2.4 build.
+            "$voice_python" -m pip install --no-deps 'x-transformers==2.31.7' 'torch-einops-utils==0.2.10'
+            "$voice_python" -m pip install einx loguru packaging
             if [[ -z "$talker_python" ]] && ! "$voice_python" -c 'import torchaudio' 2>/dev/null; then
                 torch_version=$("$voice_python" -c 'import re,torch; print(re.match(r"\d+\.\d+\.\d+",torch.__version__)[0])')
                 "$voice_python" -m pip install 'wheel==0.45.1' 'ninja==1.11.1.4'
                 USE_CUDA=0 USE_FFMPEG=0 USE_SOX=0 BUILD_SOX=0 MAX_JOBS=2 \
                     "$voice_python" -m pip install --no-build-isolation --no-deps "git+https://github.com/pytorch/audio.git@v$torch_version"
             fi
+        else
+            # Keep these exact wheels while resolving dependencies that also require torch.
+            "$voice_python" -m pip install -r "$here/requirements-orin-voice.txt" \
+                'aiohttp==3.12.15' 'librosa==0.11.0' 'x-transformers==2.31.7' 'einops==0.8.1' "${torch_packages[@]}"
         fi
+        complete_requirements "$voice_python" "$here"
+        unset PIP_CONSTRAINT
         voice_ready=$root/voice/.ready-$runtime_version
     fi
 fi
