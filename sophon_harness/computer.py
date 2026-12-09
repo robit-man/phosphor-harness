@@ -324,6 +324,50 @@ class Desktop:
 
 
 _desktop = None
+_INTEGERS = ("x", "y", "to_x", "to_y", "amount", "divisions")
+
+
+def _number_text(value):
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value)
+
+
+def normalized(step: dict) -> dict:
+    """Accept the obvious spellings of each argument: 98101 for "98101", "640" or 640.0 for 640.
+
+    Anything still malformed raises a ComputerError that says exactly what to send instead.
+    """
+    step = dict(step)
+    text = step.get("text")
+    if isinstance(text, bool):
+        raise ComputerError('text must be a string, such as "98101" or "ctrl+l"')
+    if isinstance(text, (int, float)):
+        step["text"] = _number_text(text)
+    elif isinstance(text, list) and all(isinstance(part, (str, int, float)) for part in text):
+        joined = [_number_text(part) for part in text]
+        step["text"] = " ".join(joined) if step.get("action") in ("key", "hold_key") else "".join(joined)
+    elif text is not None and not isinstance(text, str):
+        raise ComputerError('text must be a string, such as "98101" or "ctrl+l"')
+    for name in _INTEGERS:
+        value = step.get(name)
+        if value is None or (isinstance(value, int) and not isinstance(value, bool)):
+            continue
+        try:
+            step[name] = round(float(value))
+        except (TypeError, ValueError):
+            raise ComputerError(f"{name} must be a whole number of pixels, such as 640, not {value!r}") from None
+    if step.get("cells") is not None:
+        try:
+            step["cells"] = [int(cell) for cell in step["cells"]]
+        except (TypeError, ValueError):
+            raise ComputerError("cells must be a list of grid numbers from 1 to 9, such as [5, 3]") from None
+    if step.get("seconds") is not None:
+        try:
+            step["seconds"] = float(step["seconds"])
+        except (TypeError, ValueError):
+            raise ComputerError("seconds must be a number, such as 1.5") from None
+    return step
 
 
 def _execute(desktop, arguments):
@@ -393,6 +437,7 @@ def run_computer(arguments: dict) -> dict:
             action = step.get("action")
             if action not in _ACTIONS or "steps" in step:
                 raise ComputerError(f"step {number + 1} has no valid action")
+            step = normalized(step)
             if action == "grid":
                 if number != len(steps) - 1:
                     raise ComputerError("grid must be the last step")
@@ -419,9 +464,15 @@ def run_computer(arguments: dict) -> dict:
         elif done and "at" in done[0]:
             receipt["at"] = done[0]["at"]
         return receipt
-    except ComputerError as error:
-        return {"ok": False, "error": "computer_action_failed", "completed_steps": done,
-                "failed_step": len(done) + 1, "message": str(error)}
+    except (ComputerError, TypeError, ValueError) as error:
+        failure = {"ok": False, "error": "computer_action_failed", "completed_steps": done,
+                   "failed_step": len(done) + 1, "message": str(error),
+                   "next": "Nothing after the failed step ran. Fix that step and send it again."}
+        try:
+            failure["screenshot"] = desktop.screenshot(with_text=False)
+        except ComputerError:
+            pass
+        return failure
 
 
 def screenshot_root() -> Path:

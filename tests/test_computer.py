@@ -80,3 +80,30 @@ def test_find_text_returns_points_in_screenshot_pixels():
         matches, total = desktop.find_text("harbor lights")
     assert total == 1 and desktop.scale == 0.5
     assert matches == [{"text": "Harbor Lights", "x": 260, "y": 310, "box": [200, 300, 320, 320]}]
+
+
+def test_obvious_argument_spellings_are_accepted():
+    assert computer.normalized({"action": "type", "text": 98101})["text"] == "98101"
+    assert computer.normalized({"action": "type", "text": 4.0})["text"] == "4"
+    assert computer.normalized({"action": "key", "text": ["ctrl", "l"]})["text"] == "ctrl l"
+    assert computer.normalized({"action": "type", "text": ["98", 101]})["text"] == "98101"
+    step = computer.normalized({"action": "left_click", "x": "640", "y": 360.6, "cells": ["5", 3], "seconds": "1.5"})
+    assert (step["x"], step["y"], step["cells"], step["seconds"]) == (640, 361, [5, 3], 1.5)
+
+
+def test_malformed_arguments_say_what_to_send():
+    for bad, words in (({"action": "type", "text": {"a": 1}}, "text must be a string"),
+                       ({"action": "left_click", "x": "left", "y": 2}, "x must be a whole number"),
+                       ({"action": "grid", "cells": ["top"]}, "cells must be")):
+        with pytest.raises(computer.ComputerError, match=words):
+            computer.normalized(bad)
+
+
+def test_a_failed_step_returns_the_screen_and_how_to_recover():
+    with mock.patch.object(computer, "display_available", return_value=True), \
+            mock.patch.object(computer.Desktop, "type") as typed, \
+            mock.patch.object(computer.Desktop, "screenshot", return_value={"path": "p"}):
+        done = computer.run_computer({"action": "type", "text": 98101})
+        assert done["ok"] and typed.call_args.args == ("98101",)
+        failed = computer.run_computer({"action": "left_click", "x": "left", "y": 2})
+        assert failed["ok"] is False and failed["screenshot"] == {"path": "p"} and "Nothing after" in failed["next"]
