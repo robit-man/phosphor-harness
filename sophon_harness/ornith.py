@@ -25,6 +25,7 @@ from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCal
 from training_suite.sophon_speech import validate_speech_text
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
+from .computer import newest_screenshot
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
 from .learned_skills import FOLLOW_LINK
 from .regex_tools import tighten_quoted_escapes
@@ -882,6 +883,16 @@ class OrnithBackplane:
         rounds = [entry["tool_calls"] for entry in current if entry.get("tool_calls")]
         requests = [message["content"] for message in rendered if message["role"] == "user"]
         request = requests[-1] if requests else None
+        turn_start = audio_index if audio_index is not None else next(
+            (i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "user"), None)
+        if shown := newest_screenshot(messages, turn_start):
+            # Show the newest screenshot itself; earlier screenshots stay as their text receipts.
+            after = shown[0] + 1
+            while after < len(rendered) and rendered[after]["role"] == "tool":
+                after += 1
+            rendered.insert(after, {"role": "user", "content": [
+                {"type": "text", "text": "Screen after your last computer action:"}, image_part(shown[1]),
+            ]})
         if (request and _DIRECT_DATE.fullmatch(request.strip().replace("’", "'").rstrip(" .?!"))
                 and any(tool["function"]["name"] == "get_current_time" for tool in tools or ())):
             return _current_date_turn(current)

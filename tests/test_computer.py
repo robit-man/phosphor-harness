@@ -1,0 +1,82 @@
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+import pytest
+
+from sophon_harness import computer
+
+
+def tool_message(data):
+    return {"role": "tool", "tool_call_id": "c1", "name": "computer",
+            "content": json.dumps({"status": "ok", "data": data})}
+
+
+def test_newest_screenshot_only_from_current_turn_and_screenshot_folder():
+    with TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"PHOSPHOR_SCREENSHOT_DIR": directory}):
+        old, new = Path(directory, "a.png"), Path(directory, "b.png")
+        old.write_bytes(b"x"); new.write_bytes(b"x")
+        outside = Path(directory).parent / "outside-screenshot.png"
+        messages = [
+            {"role": "user", "content": "earlier"}, tool_message({"screenshot": {"path": str(old)}}),
+            {"role": "user", "content": "now"}, tool_message({"screenshot": {"path": str(old)}}),
+            {"role": "assistant", "content": ""}, tool_message({"screenshot": {"path": str(new)}}),
+        ]
+        assert computer.newest_screenshot(messages, 2) == (5, new.resolve())
+        assert computer.newest_screenshot(messages[:3], 2) is None
+        assert computer.newest_screenshot([messages[2], tool_message({"screenshot": {"path": str(outside)}})], 0) is None
+
+
+def test_grid_regions_subdivide_exactly():
+    desktop = computer.Desktop()
+    desktop.screen = (900, 600)
+    assert desktop.region([], 3) == (0, 0, 900, 600)
+    assert desktop.region([5], 3) == (300, 200, 600, 400)
+    assert desktop.region([5, 9], 3) == pytest.approx((500, 1000 / 3, 600, 400))
+    assert desktop.region([4], 2) == (450, 300, 900, 600)
+
+
+def test_steps_are_validated_before_input_runs():
+    with mock.patch.object(computer, "display_available", return_value=True), \
+            mock.patch.object(computer, "_execute") as execute, \
+            mock.patch.object(computer.Desktop, "screenshot", return_value={"path": "p"}):
+        failed = computer.run_computer({"action": "key", "text": "ctrl+l", "steps": [{"action": "launch"}]})
+        assert failed["ok"] is False and failed["failed_step"] == 2
+        done = computer.run_computer({"action": "key", "text": "ctrl+l", "steps": [
+            {"action": "type", "text": "example.com"}, {"action": "key", "text": "Return"}]})
+        assert done["ok"] and [step["action"] for step in done["completed_steps"]] == ["key", "type", "key"]
+        assert execute.call_count == 4
+
+
+def test_computer_is_offered_with_a_display():
+    from sophon_harness import tools
+
+    assert tools.COMPUTER_TOOL["function"]["name"] == "computer"
+    with mock.patch.dict(os.environ, {"DISPLAY": ":9"}):
+        assert computer.display_available()
+
+
+def test_close_matches_tolerate_misreads_but_never_other_numbers():
+    desktop = computer.Desktop()
+    desktop.screen, desktop.scale = (1000, 800), 1.0
+    line = [("Page", 0, 10, 40, 20), ("1", 45, 10, 10, 20), ("|", 60, 10, 4, 20), ("Pagg", 70, 10, 40, 20),
+            ("3", 115, 10, 10, 20)]
+    from sophon_harness.screen_text import close_matches
+
+    found = close_matches(desktop, [line], "page 3")
+    assert [match["text"] for match in found] == ["Pagg 3"]
+    assert found[0]["approximate"] is True and found[0]["x"] == 98
+
+
+def test_find_text_returns_points_in_screenshot_pixels():
+    from PIL import Image
+
+    desktop = computer.Desktop()
+    lines = [[("Harbor", 400, 600, 120, 40), ("Lights", 530, 600, 110, 40)], [("Other", 10, 10, 50, 20)]]
+    with mock.patch.object(computer.Desktop, "_capture", return_value=Image.new("RGB", (2560, 1440))), \
+            mock.patch("sophon_harness.screen_text.ocr_lines", return_value=lines):
+        matches, total = desktop.find_text("harbor lights")
+    assert total == 1 and desktop.scale == 0.5
+    assert matches == [{"text": "Harbor Lights", "x": 260, "y": 310, "box": [200, 300, 320, 320]}]

@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import httpx
 
@@ -18,7 +19,7 @@ def definition(name):
 
 
 class ToolTests(unittest.TestCase):
-    def test_browser_navigation_requires_speaker_url_or_prior_tool_observation(self):
+    def test_browser_navigation_runs_as_the_model_asks(self):
         from training_suite.models.native_turn import NativeToolCall
 
         destination = "https://example.test/calendar"
@@ -55,14 +56,16 @@ class ToolTests(unittest.TestCase):
                 results = list(tools.run_committed_turn(runtime, [
                     {"role": "user", "content": f"Find the calendar and then open {supplied}."},
                 ]))
-        self.assertEqual(results[0].data["error"], "browser_navigation_ungrounded")
-        self.assertEqual([item.status for item in results], ["error", "ok", "ok", "ok"])
+        # Navigation is not gated on where the URL came from; the model sees what the page returned.
+        self.assertEqual([item.status for item in results], ["ok", "ok", "ok", "ok"])
         self.assertEqual(dispatched, [
-            {"query": "calendar"}, {"action": "navigate", "url": destination}, {"action": "navigate", "url": supplied},
+            {"action": "navigate", "url": destination}, {"query": "calendar"},
+            {"action": "navigate", "url": destination}, {"action": "navigate", "url": supplied},
         ])
+        self.assertEqual(results[0].data["url"], destination)
 
     def test_catalog_dispatches_registered_shell_directly(self):
-        with TemporaryDirectory() as directory:
+        with TemporaryDirectory() as directory, mock.patch("sophon_harness.tools.display_available", return_value=False):
             root = Path(directory)
             token = root / "token"
             token.write_text("a" * 32)

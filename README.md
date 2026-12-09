@@ -48,6 +48,18 @@ Ornith loads workflow guidance when a committed turn invokes or discovers releva
 
 A tool result longer than 12,000 characters stays readable. The model sees its head and tail, with a page's address, title, text and elements placed first, and the complete result is saved under `state/tool-outputs/` with its path in the result, so the model can read the rest with the shell or workspace tools. Browser navigation runs as the model asks and the model sees what the page actually returned. Links written relative to the page, such as `/robotaxi`, count as observed on that page.
 
+### Computer use
+
+When a graphical session is reachable, the model has a `computer` tool that works the screen the way a person does. It can take screenshots, move, click, double-click, right-click and drag the pointer, type text, press keys such as `ctrl+l`, `Page_Down` or `alt+Left`, scroll and wait. Each action returns a fresh screenshot, and the model sees the newest one as an image. Ornith receives it through its visual projector, and Prism through Qwen4's own image tower inside the tool result. Earlier screenshots stay in context as short text receipts, so long tasks can continue turn after turn without the context filling with images. Coordinates are pixels of the latest screenshot, which is at most 1280 pixels on its longest side.
+
+Three actions make navigation fast and precise:
+
+- `find_text` reads the screen with Tesseract OCR and returns the click point of every visible match, such as a heading, link or button. On a 1440 by 2500 desktop it answers in under two seconds.
+- `grid` splits the screen into numbered cells, 3 by 3 or quadrants, and returns the chosen cell enlarged. The model can zoom again with a longer cell path and then click that path, so a small target takes a few steps.
+- `steps` chains several actions into one call with one screenshot at the end, such as focusing the address bar, typing a URL, pressing Return and waiting.
+
+Input runs through `xdotool` on X11, or `ydotool` on Wayland. Screenshots use `scrot`, `grim`, ImageMagick or GNOME Screenshot. Install `tesseract-ocr` for `find_text`. Screenshots are kept privately under `state/screenshots/`, and the newest 40 are retained. Set `PHOSPHOR_COMPUTER_DISPLAY` to give the model a different X display, such as an Xvfb desktop, instead of your own screen.
+
 ### Learned browser skills
 
 Phosphor can learn a procedure for following a named link on the current Chrome page. A demonstration must inspect the page, click a link observed in that inspection, and reach the stated same-site destination. Phosphor takes a second browser snapshot to verify the destination independently. Two settled turns with distinct source and destination pages activate the procedure as a native tool. Later turns can use it with one model tool call.

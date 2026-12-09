@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import signal
 
+from websockets.exceptions import WebSocketException
+
 from training_suite.sophon_live_client import INPUT_FRAME_BYTES, SAMPLE_RATE, run_live, stop_process
 from training_suite.sophon_acoustic_websocket import PROTOCOL, read_acoustic_token
 from training_suite.sophon_vad import SileroSpeechProbability, SophonVoiceBoundaries
@@ -45,33 +47,53 @@ async def listen_route(args, config, token, prefs, route):
     )
     reply_active = pcm_started = False
     with echo_cancel(source, sink, prefs.get("echo_cancel", False)) as (microphone, speaker):
+        devices = {"route": route, "microphone": microphone, "speaker": speaker}
+        # Without echo cancellation a device change is followed in place, keeping the Prism session and
+        # any task it is running. Echo cancellation is bound to one device pair and reconnects instead.
+        follow_in_place = not prefs.get("echo_cancel", False)
+
         async def capture():
-            recorder = await asyncio.create_subprocess_exec(
-                "parec", "--raw", "--rate=16000", "--format=s16le", "--channels=1",
-                "--latency-msec=40", "--client-name=Phosphor Prism microphone",
-                f"--device={microphone}", stdout=asyncio.subprocess.PIPE,
-            )
-            try:
-                first = True
-                loop = asyncio.get_running_loop()
-                next_check = loop.time() + 1
-                while True:
-                    frame = await asyncio.wait_for(recorder.stdout.readexactly(INPUT_FRAME_BYTES), timeout=3)
-                    if first:
-                        args.ready.touch()
-                        log_event(args.root, "listening", source=source, sink=sink)
-                        first = False
-                    if loop.time() >= next_check:
-                        next_check = loop.time() + 1
-                        active = await asyncio.to_thread(select_devices, args.source or None, args.sink or None,
-                                                         prefer_default=prefs.get("microphone") == "")
-                        if active != route:
-                            raise AudioRouteChanged("The selected audio device changed.")
-                    yield bytes(len(frame)) if reply_active and not prefs.get("interrupt", True) else frame
-            except (TimeoutError, asyncio.IncompleteReadError) as error:
-                raise AudioRouteChanged("The microphone stream was interrupted.") from error
-            finally:
-                await stop_process(recorder)
+            loop = asyncio.get_running_loop()
+            first, interruptions = True, 0
+            while True:
+                recorder = await asyncio.create_subprocess_exec(
+                    "parec", "--raw", "--rate=16000", "--format=s16le", "--channels=1",
+                    "--latency-msec=40", "--client-name=Phosphor Prism microphone",
+                    f"--device={devices['microphone']}", stdout=asyncio.subprocess.PIPE,
+                )
+                changed = None
+                try:
+                    next_check = loop.time() + 1
+                    while changed is None:
+                        try:
+                            frame = await asyncio.wait_for(recorder.stdout.readexactly(INPUT_FRAME_BYTES), timeout=3)
+                        except (TimeoutError, asyncio.IncompleteReadError) as error:
+                            interruptions += 1
+                            if not follow_in_place or interruptions > 20:
+                                raise AudioRouteChanged("The microphone stream was interrupted.") from error
+                            await asyncio.sleep(0.5)
+                            changed = await asyncio.to_thread(select_devices, args.source or None, args.sink or None,
+                                                              prefer_default=prefs.get("microphone") == "")
+                            break
+                        interruptions = 0
+                        if first:
+                            args.ready.touch()
+                            log_event(args.root, "listening", source=devices["route"][0], sink=devices["route"][1])
+                            first = False
+                        if loop.time() >= next_check:
+                            next_check = loop.time() + 1
+                            active = await asyncio.to_thread(select_devices, args.source or None, args.sink or None,
+                                                             prefer_default=prefs.get("microphone") == "")
+                            if active != devices["route"]:
+                                if not follow_in_place:
+                                    raise AudioRouteChanged("The selected audio device changed.")
+                                changed = active
+                        yield bytes(len(frame)) if reply_active and not prefs.get("interrupt", True) else frame
+                finally:
+                    await stop_process(recorder)
+                if changed != devices["route"]:
+                    devices.update(route=changed, microphone=changed[0], speaker=changed[1])
+                    log_event(args.root, "audio_route_followed", source=changed[0], sink=changed[1])
 
         async def player():
             volume = prefs.get("volume")
@@ -79,7 +101,7 @@ async def listen_route(args, config, token, prefs, route):
             return await asyncio.create_subprocess_exec(
                 "pacat", "--playback", "--raw", f"--rate={SAMPLE_RATE}", "--format=s16le",
                 "--channels=1", "--latency-msec=40", "--client-name=Phosphor Prism speech",
-                f"--device={speaker}", *level, stdin=asyncio.subprocess.PIPE,
+                f"--device={devices['speaker']}", *level, stdin=asyncio.subprocess.PIPE,
             )
 
         def report_event(event):
@@ -119,6 +141,10 @@ async def listen(args, config, token):
             except AudioRouteChanged as error:
                 log_event(args.root, "microphone_reconnecting", reason=str(error))
                 await asyncio.sleep(0.5)
+            except (OSError, asyncio.TimeoutError, WebSocketException) as error:
+                # The backend restarts or loads its model; keep the client alive and reconnect when it is back.
+                log_event(args.root, "prism_unavailable", reason=f"{type(error).__name__}: {error}"[:200])
+                await asyncio.sleep(3)
     except asyncio.CancelledError:
         pass
     finally:

@@ -649,3 +649,47 @@ class OrnithTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
+class OrnithScreenshotTests(unittest.TestCase):
+    def test_newest_computer_screenshot_reaches_the_model_as_an_image(self):
+        import os
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest import mock
+
+        from PIL import Image
+        from sophon_harness.computer import COMPUTER_TOOL
+        from training_suite.models.native_turn import NativeToolCall
+
+        sent = []
+
+        def handler(request):
+            sent.append(json.loads(request.content))
+            return completion(content="Page three is open.")
+
+        with TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"PHOSPHOR_SCREENSHOT_DIR": directory}):
+            first, second = Path(directory, "first.png"), Path(directory, "second.png")
+            Image.new("RGB", (4, 3)).save(first)
+            Image.new("RGB", (4, 3), "white").save(second)
+            expected = second.read_bytes()
+            look = NativeToolCall("look", "computer", {"action": "screenshot"})
+            click = NativeToolCall("click", "computer", {"action": "left_click", "x": 2, "y": 1})
+            messages = [
+                {"role": "user", "content": "Open page three."},
+                {"role": "assistant", "content": "", "tool_calls": [look.as_message_call()]},
+                NativeToolResult(look, "ok", {"ok": True, "screenshot": {"path": str(first)}}).as_message(),
+                {"role": "assistant", "content": "", "tool_calls": [click.as_message_call()]},
+                NativeToolResult(click, "ok", {"ok": True, "screenshot": {"path": str(second)}}).as_message(),
+            ]
+            with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+                model.complete_turn(messages, tools=[COMPUTER_TOOL], max_new_tokens=100, cancelled=Event())
+        rendered = sent[0]["messages"]
+        images = [(index, part) for index, message in enumerate(rendered) if isinstance(message.get("content"), list)
+                  for part in message["content"] if part.get("type") == "image_url"]
+        self.assertEqual(len(images), 1)
+        index, part = images[0]
+        self.assertEqual(rendered[index - 1]["role"], "tool")
+        self.assertEqual(rendered[index - 1]["tool_call_id"], "click")
+        self.assertEqual(base64.b64decode(part["image_url"]["url"].split(",", 1)[1]), expected)

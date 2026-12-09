@@ -20,12 +20,13 @@ from .news import NEWS_TOOL, get_headlines
 from .portal_server import read_token
 from .regex_tools import REGEX_BUILD_TOOL, REGEX_EXAMPLE_TOOL, REGEX_FIELDS_TOOL, build_regex, infer_workspace_field_regex, read_regex_example
 from .wifi import WIFI_SCAN_TOOL, wifi_observation
+from .computer import COMPUTER_TOOL, display_available, run_computer
 
 CORE_TOOLS = (
     "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
     "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
     "browser_interact", "scan_bluetooth_devices", FOLLOW_LINK,
-    THINKING_TOOL,
+    THINKING_TOOL, "computer",
 )
 # None leaves native tool use unbounded: a turn ends when the model answers or is cancelled.
 VOICE_TOOL_ROUNDS = None
@@ -237,6 +238,8 @@ class PortalTools:
         tools.setdefault("get_news_headlines", NEWS_TOOL)
         tools.setdefault(THINKING_TOOL, SPEAK_THINKING_TOOL)
         tools.setdefault("regex_build", REGEX_BUILD_TOOL)
+        if display_available():
+            tools.setdefault("computer", COMPUTER_TOOL)
         if "workspace_file" in tools:
             tools.setdefault("regex_example", REGEX_EXAMPLE_TOOL)
             tools.setdefault("regex_infer_fields", REGEX_FIELDS_TOOL)
@@ -342,6 +345,8 @@ class PortalTools:
             return {"ok": False, "error": "unknown_tool"}
         if name == "get_news_headlines":
             return get_headlines(arguments)
+        if name == "computer":
+            return run_computer(arguments)
         if name == THINKING_TOOL:
             try:
                 return self._request("POST", "/api/harness/speak-thinking", json=arguments, timeout=4)
