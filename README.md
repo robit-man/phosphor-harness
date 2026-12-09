@@ -46,6 +46,8 @@ Both profiles accept microphone audio. Ornith also accepts an operator-selected 
 
 Ornith loads workflow guidance when a committed turn invokes or discovers relevant device or browser tools. Current progress comes from receipt statuses tied to the model's native call IDs. Later rounds see those outcomes alongside the observed device addresses or page state. Bluetooth name filters apply to the fresh advertising results before compaction and report how many devices matched. Browse and device steps remain ordinary tool calls and follow the voice turn's cancellation rules.
 
+A tool result longer than 12,000 characters stays readable. The model sees its head and tail, with a page's address, title, text and elements placed first, and the complete result is saved under `state/tool-outputs/` with its path in the result, so the model can read the rest with the shell or workspace tools. Browser navigation runs as the model asks and the model sees what the page actually returned. Links written relative to the page, such as `/robotaxi`, count as observed on that page.
+
 ### Learned browser skills
 
 Phosphor can learn a procedure for following a named link on the current Chrome page. A demonstration must inspect the page, click a link observed in that inspection, and reach the stated same-site destination. Phosphor takes a second browser snapshot to verify the destination independently. Two settled turns with distinct source and destination pages activate the procedure as a native tool. Later turns can use it with one model tool call.
@@ -97,7 +99,7 @@ runtime/sources/llama_cpp/build/bin/llama-server \
   --fit off --ctx-size 8192 --parallel 1 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on
 ```
 
-In a separate terminal and the Talker environment, start the original speech worker. Add `--orin` on Jetson Orin. To use a compatible private voice profile, supply a separate speech layout containing that profile under `voices/`.
+In a separate terminal and the Talker environment, start the original speech worker. Add `--orin` on Jetson Orin. Where Triton is not installed, as with NVIDIA's JetPack PyTorch, the launcher selects the Talker's PyTorch quantization path and refuses only the optional FP8 mode. To use a compatible private voice profile, supply a separate speech layout containing that profile under `voices/`.
 
 ```bash
 python -m sophon_harness.talker \

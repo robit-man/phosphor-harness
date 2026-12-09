@@ -105,6 +105,48 @@ def _json(value) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
 
 
+_PAGE_FIRST = ("ok", "error", "message", "url", "final_url", "title", "text", "elements", "results")
+
+
+def _json_page_first(value) -> str:
+    """Serialize with the fields a model acts on first, so a cut keeps them rather than layout metadata."""
+    if not isinstance(value, dict):
+        return _json(value)
+    ordered = {key: value[key] for key in _PAGE_FIRST if key in value}
+    ordered.update((key, value[key]) for key in sorted(value) if key not in ordered)
+    return json.dumps(ordered, ensure_ascii=False, allow_nan=False)
+
+
+def _middle_cut(text: str, limit: int, full_output: str | None) -> str:
+    """Keep the head and tail of a long result and say where the whole result is."""
+    if len(text) <= limit:
+        return text
+    head = limit * 2 // 3
+    tail = limit - head
+    where = f"; the full result is in {full_output}, readable with the shell or workspace_file tools" \
+        if full_output else ""
+    return text[:head] + f"\n…[{len(text) - head - tail} characters cut{where}]…\n" + text[-tail:]
+
+
+def _save_full_receipt(name: str, serialized: str) -> str | None:
+    """Keep the whole tool result on disk so the model can read any part of it later."""
+    import os
+    import time
+
+    base = os.environ.get("PHOSPHOR_TOOL_OUTPUT_DIR") or os.path.join(
+        os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+        "phosphor-harness", "state", "tool-outputs")
+    try:
+        os.makedirs(base, mode=0o700, exist_ok=True)
+        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name)[:40]
+        path = os.path.join(base, f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 1_000_000:06d}-{safe}.json")
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+        return path
+    except OSError:
+        return None
+
+
 def _text_receipt(value, token: str):
     if isinstance(value, str):
         return value.replace(token, "[private token]")[:MAX_RECEIPT]
@@ -352,7 +394,9 @@ class PortalTools:
                 ) if key in receipt}
                 if name == "peripheral_inventory":
                     bounded["observed_device_categories"] = sorted(_DEVICE_TOOLS.keys() & receipt.keys())
-                bounded.update(truncated=True, receipt_preview=serialized[: MAX_RECEIPT // 3])
+                full_output = _save_full_receipt(name, serialized)
+                bounded.update(truncated=True, full_output=full_output,
+                               receipt=_middle_cut(_json_page_first(receipt), MAX_RECEIPT, full_output))
                 return bounded
             return receipt
         except httpx.HTTPStatusError as failure:
@@ -440,14 +484,6 @@ class PortalTools:
             request = getattr(media, "user_text", None) or messages[-1].get("content", "")
             if call.name == "request_camera_view":
                 return self._camera_result(call, observe, lambda: request, cancelled)
-            if (call.name == "browser_interact" and call.arguments.get("action") == "navigate"
-                    and not browser_learning.grounded_navigation(call.arguments.get("url"), request)):
-                blocked = self.failure_receipt(call.name, {
-                    "ok": False, "error": "browser_navigation_ungrounded",
-                    "message": "This URL was not supplied or observed. Inspect the current browser page for a "
-                               "requested link, or discover the address with web search before navigating.",
-                })
-                return NativeToolResult(call, "error", blocked)
             result = self.dispatch(call, cancelled, learning=browser_learning)
             if result.status == "ok" and isinstance(result.data, dict):
                 if call.name == "web_search":

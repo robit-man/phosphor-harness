@@ -56,6 +56,18 @@ def _page_url(value):
         return None
 
 
+def _resolve(base, href):
+    """Resolve a page-relative link such as /robotaxi against the page it appeared on."""
+    if not isinstance(href, str) or not href or not isinstance(base, str):
+        return href
+    from urllib.parse import urljoin
+
+    try:
+        return urljoin(base, href)
+    except ValueError:
+        return href
+
+
 def _page(receipt):
     if (receipt.get("rendered") is True and not receipt.get("error") and not receipt.get("navigation_error")
             and receipt.get("ok") is not False and receipt.get("title")):
@@ -85,7 +97,7 @@ def _links(receipt):
     for row in elements:
         if not isinstance(row, dict) or row.get("tag") != "a":
             continue
-        target = _page_url(row.get("href"))
+        target = _page_url(_resolve(source, row.get("href")))
         element = row.get("id")
         if not target or urlsplit(target)[:2] != origin or target == source or not isinstance(element, str) or not element:
             continue
@@ -236,8 +248,12 @@ class BrowserLearningTurn:
                                           and (url := _page_url(row.get(field))))
 
     def observe(self, arguments, receipt, cancelled):
-        if _page(receipt):
-            self.remember_urls(receipt, fields=("url",), elements=(("elements", "href"),))
+        if page := _page(receipt):
+            self.remember_urls(receipt, fields=("url",))
+            elements = receipt.get("elements")
+            if isinstance(elements, list):
+                self.observed_urls.update(url for row in elements if isinstance(row, dict)
+                                          and (url := _page_url(_resolve(page, row.get("href")))))
         action = arguments.get("action", "snapshot")
         if action == "snapshot":
             self.links = _links(receipt)
