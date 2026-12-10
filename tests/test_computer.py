@@ -49,6 +49,16 @@ def test_window_scoped_grid_and_click_share_the_same_coordinates(monkeypatch):
     assert bounds.call_args.args[1] == "0x22"
 
 
+def test_window_preview_coordinates_reproject_and_clamp(monkeypatch):
+    desktop = computer.Desktop()
+    desktop.screen = (3840, 2160)
+    monkeypatch.setattr(computer, "window_bounds", lambda *_: (1920, 1080, 1920, 1080))
+
+    assert desktop.target({"x": 120, "y": 90, "space": "window", "window": "0x22"}, 3) == (2160, 1260)
+    with pytest.raises(computer.ComputerError, match="outside"):
+        desktop.target({"x": 960, "y": 90, "space": "window", "window": "0x22"}, 3)
+
+
 def test_steps_are_validated_before_input_runs(monkeypatch, tmp_path):
     monkeypatch.setenv("PHOSPHOR_SCREENSHOT_DIR", str(tmp_path / "screens"))
     with mock.patch.object(computer, "display_available", return_value=True), \

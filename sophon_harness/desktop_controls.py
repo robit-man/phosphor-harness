@@ -5,11 +5,15 @@ from __future__ import annotations
 import json
 import math
 import os
+from array import array
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+from tempfile import NamedTemporaryFile, mkdtemp
 import time
+import wave
 
 from .computer_errors import ComputerError
 from .desktop_windows import QUADRANTS, manage_window
@@ -29,7 +33,7 @@ MEDIA_METHODS = {"media_play": ("Play", "CanPlay"), "media_pause": ("Pause", "Ca
                  "media_next": ("Next", "CanGoNext"), "media_previous": ("Previous", "CanGoPrevious"),
                  "media_toggle": ("PlayPause", "CanControl"), "media_stop": ("Stop", "CanControl")}
 KEYBOARD_ACTIONS = tuple("keyboard_brightness_" + suffix for suffix in ("status", "up", "down", "set", "toggle"))
-ACTIONS = (*MEDIA_METHODS, "media_status", "media_shuffle", "audio_info", "audio_play",
+ACTIONS = (*MEDIA_METHODS, "media_status", "media_shuffle", "audio_generate", "audio_info", "audio_play",
            "window_status", "window_focus", "window_place", "window_close",
            "capabilities",
            *KEYBOARD_ACTIONS,
@@ -43,6 +47,8 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
                    "Use media_next to skip a track, media_previous to go back, and media_play or media_pause for playback. "
                    "Use media_status for the current track, album, playback, and shuffle state. "
                    "Use media_shuffle with enabled true or false. An optional player name selects an app. "
+                   "Use audio_generate to create a new mono WAV tone at a specified frequency and duration. "
+                   "If no destination was requested, omit path and use the new file path from its receipt. "
                    "Use audio_info to read the duration and format of a local audio file. Use audio_play to play a short "
                    "audio file once through the current speaker and wait for completion. Supply its absolute path. "
                    "Use window_status for window IDs, geometry and known tiling shortcuts. "
@@ -53,7 +59,10 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
         "action": {"type": "string", "enum": list(ACTIONS)},
         "player": {"type": "string", "maxLength": 128, "description": "Optional media player name from media_status."},
         "enabled": {"type": "boolean", "description": "Requested shuffle state for media_shuffle."},
-        "path": {"type": "string", "maxLength": 4096, "description": "Absolute local audio path for audio_info or audio_play."},
+        "path": {"type": "string", "maxLength": 4096, "description": "Optional absolute WAV destination for audio_generate. Required for audio_info and audio_play."},
+        "frequency_hz": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 24000,
+                         "description": "Frequency of the generated tone in hertz."},
+        "duration_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 60},
         "window": {"type": "string", "maxLength": 180, "description": "Window ID or app name from window_status."},
         "quadrant": {"type": "string", "enum": list(QUADRANTS), "description": "Destination for window_place."},
         "level": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Percentage for a brightness or volume set action."},
@@ -97,6 +106,36 @@ def _audio_file(action, filename, tool_timeout):
              timeout=duration + 2)
         result.update(sink=sink, playback="completed", effect_verified=True)
     return result
+
+
+def _generate_tone(filename, frequency, duration):
+    rate = 48_000
+    if (type(frequency) not in {int, float} or not 0 < frequency < rate / 2
+            or type(duration) not in {int, float} or not 0 < duration <= 60):
+        raise DesktopControlError("Give a frequency below 24,000 hertz and a positive duration up to 60 seconds.")
+    path = Path(filename) if filename else Path(mkdtemp(prefix="phosphor-audio-")) / "tone.wav"
+    if not path.is_absolute() or path.suffix.casefold() != ".wav" or not path.parent.is_dir():
+        raise DesktopControlError("Choose an absolute .wav path in an existing writable directory.")
+    count = max(1, round(rate * duration))
+    phase = math.tau * frequency / rate
+    fade = min(count // 2, rate // 100)
+    samples = array("h", (round(8191 * math.sin(phase * frame) * min(1, frame / fade, (count - 1 - frame) / fade))
+                          for frame in range(count))) if fade else array("h", [0]) * count
+    if sys.byteorder != "little":
+        samples.byteswap()
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=".phosphor-tone-") as output:
+            with wave.open(output, "wb") as wav:
+                wav.setparams((1, 2, rate, count, "NONE", "not compressed"))
+                wav.writeframes(samples.tobytes())
+            output.flush()
+            os.link(output.name, path)
+    except FileExistsError as error:
+        raise DesktopControlError("That WAV file already exists. Choose a new path.") from error
+    except wave.Error as error:
+        raise DesktopControlError("The WAV encoder could not save the tone.") from error
+    return {"ok": True, "action": "audio_generate", "path": str(path), "frequency_hz": frequency,
+            "duration_seconds": count / rate, "sample_rate": rate, "channels": 1, "effect_verified": True}
 
 
 def _bus(*arguments):
@@ -345,6 +384,7 @@ def desktop_control(arguments, *, tool_timeout=35):
     if (action not in ACTIONS or action.endswith("_set") and (type(level) is not int or not 0 <= level <= 100)
             or action == "media_shuffle" and type(enabled) is not bool
             or action in {"audio_info", "audio_play"} and (not isinstance(filename, str) or not filename)
+            or action == "audio_generate" and filename is not None and (not isinstance(filename, str) or not filename)
             or action in {"window_focus", "window_place", "window_close"} and not window
             or action == "window_place" and quadrant not in QUADRANTS
             or window is not None and (not isinstance(window, str) or not window.strip())
@@ -362,6 +402,8 @@ def desktop_control(arguments, *, tool_timeout=35):
             return manage_window(action, window.strip() if window else None, quadrant, run_input)
         if action.startswith("media_"):
             return _media(action, player.strip() if player else None, enabled)
+        if action == "audio_generate":
+            return _generate_tone(filename, arguments.get("frequency_hz"), arguments.get("duration_seconds"))
         if action in {"audio_info", "audio_play"}:
             return _audio_file(action, filename, tool_timeout)
         if action.startswith("brightness_"):

@@ -25,7 +25,7 @@ from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCal
 from training_suite.sophon_speech import validate_speech_text
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
-from .computer import INPUT_ACTIONS, newest_screenshot
+from .computer import INPUT_ACTIONS, newest_screenshot, screenshot_focus
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
 from .learned_skills import FOLLOW_LINK
 from .regex_tools import tighten_quoted_escapes
@@ -959,6 +959,9 @@ class OrnithBackplane:
                             field = error.absolute_path[-1]
                             choices = ", ".join(map(str, error.validator_value))
                             raise ValueError(f"choose {call.name}.{field} from: {choices}")
+                        if error.validator == "type" and error.absolute_path:
+                            field = ".".join(map(str, error.absolute_path))
+                            raise ValueError(f"set {call.name}.{field} to a value of type {error.validator_value}")
                         raise ValueError(f"{call.name} failed its {error.validator} schema rule")
                     if task_progress is not None:
                         task_progress.validate_call(call)
@@ -1053,12 +1056,16 @@ class OrnithBackplane:
             after = shown[0] + 1
             while after < len(rendered) and rendered[after]["role"] == "tool":
                 after += 1
-            rendered.insert(after, {"role": "user", _SCREEN_OBSERVATION: True, "content": [
-                {"type": "text", "text": "Screen after your last computer action. Continue the same request. "
-                 "Use exact visible labels or the coordinates returned by find_text for a target you can verify. "
-                 "Check focus before typing. If labels are unreadable, choose a visible control, a keyboard shortcut, or a closer view."},
-                image_part(shown[1]),
-            ]})
+            caption = ("Screen after your last computer action. Continue the same request. Use exact visible labels or "
+                       "the coordinates returned by find_text for a target you can verify. Check focus before typing.")
+            visual = shown[1]
+            if focus := screenshot_focus(messages[shown[0]]):
+                window, visual = focus
+                caption += (f" This closer image shows focused window {window}. To click a point in this image, "
+                            f"use computer with space window, window {window}, and x and y from this image. "
+                            "Use screenshot with space screen for the whole desktop.")
+            rendered.insert(after, {"role": "user", _SCREEN_OBSERVATION: True,
+                                    "content": [{"type": "text", "text": caption}, image_part(visual)]})
         if (request and _DIRECT_DATE.fullmatch(request.strip().replace("’", "'").rstrip(" .?!"))
                 and any(tool["function"]["name"] == "get_current_time" for tool in tools or ())):
             return _current_date_turn(current)

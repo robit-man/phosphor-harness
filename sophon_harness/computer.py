@@ -22,9 +22,10 @@ from uuid import uuid4
 from . import desktop_capture, screen_text
 from .computer_errors import ComputerError
 from .desktop_controls import desktop_control
-from .desktop_windows import focused_bounds, window_bounds
+from .desktop_windows import focused_window, window_bounds
 
 SCREENSHOT_EDGE = 1280
+FOCUSED_EDGE = 960
 ZOOM_EDGE = 1024
 KEEP_SCREENSHOTS = 40
 SETTLE_S = 0.35
@@ -80,6 +81,7 @@ COMPUTER_TOOL = {
             "order); call grid again with a longer cells path such as [5, 3] to zoom further, then click with "
             "that cells path instead of x and y. Use the same window argument for grid and click to work inside a window. "
             "click_text clicks a unique visible label using the text argument. "
+            "A screenshot can show the focused window in detail. Set space to screen for the full desktop view. "
             "find_text reads the screen and returns pixel positions for visible text matches. Pass steps to run "
             "several actions in order with one screenshot at the end, e.g. ctrl+l, type a URL, Return, wait. "
             "key takes chords such as Ctrl+L, Shift+Tab, Alt+Left, F1 through F12, Return, Space, and Escape. "
@@ -115,7 +117,9 @@ COMPUTER_TOOL = {
                 "path": {"type": "string", "maxLength": 4096,
                          "description": "Absolute path of an existing local file for open_file."},
                 "window": {"type": "string", "maxLength": 180,
-                           "description": "Window ID from window_status to restrict text lookup, grid, or a click using cells."},
+                           "description": "Window ID from the screenshot or window_status. Scopes text lookup, grid, and window-space coordinates."},
+                "space": {"type": "string", "enum": ["screen", "window"],
+                          "description": "Use window for x/y pixels in a focused window preview, with its window ID. The default is the full screenshot."},
                 "direction": {"type": "string", "enum": list(_SCROLL)},
                 "amount": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Scroll clicks."},
                 "seconds": {"type": "number", "minimum": 0, "maximum": 30, "description": "For wait and hold_key."},
@@ -337,7 +341,7 @@ class Desktop:
             old.unlink(missing_ok=True)
         return path
 
-    def screenshot(self, with_text=True, *, full=None):
+    def screenshot(self, with_text=True, *, full=None, preview=False):
         from PIL import Image, ImageDraw
 
         if full is None:
@@ -345,8 +349,9 @@ class Desktop:
         image = full
         self.screen = image.size
         self.scale = min(1.0, SCREENSHOT_EDGE / max(image.size))
+        focus = focused_window(_run) if with_text and _display_env().get("DISPLAY") else None
         try:
-            text = self.visible_text(full) if with_text else None
+            text = screen_text.visible_text(self, full, priority=focus[1] if focus else None) if with_text else None
         except ComputerError:
             text = None
         editor = None
@@ -365,9 +370,20 @@ class Desktop:
             draw.line((x - 9, y, x + 9, y), fill=(255, 0, 255), width=2)
             draw.line((x, y - 9, x, y + 9), fill=(255, 0, 255), width=2)
         path = self._save(image, "screen")
+        detail = None
+        if preview and focus:
+            window, (left, top, right, bottom) = focus
+            left, top = max(0, left), max(0, top)
+            right, bottom = min(full.width, right), min(full.height, bottom)
+            width, height = right - left, bottom - top
+            if width > 0 and height > 0 and width * height < 0.8 * full.width * full.height:
+                scale = min(1.0, FOCUSED_EDGE / max(width, height))
+                crop = full.crop((left, top, right, bottom)).resize((round(width * scale), round(height * scale)), Image.LANCZOS)
+                detail = {"path": str(self._save(crop, "window")), "window": window, "width": crop.width, "height": crop.height}
         return {"path": str(path), "width": image.width, "height": image.height,
                 "screen_width": self.screen[0], "screen_height": self.screen[1],
                 "pointer": None if pointer is None else [round(v * self.scale) for v in pointer],
+                **({"focus_preview": detail} if detail else {}),
                 **({"focused_editor": editor} if editor else {}),
                 **({"visible_text": text} if text is not None else {})}
 
@@ -424,10 +440,6 @@ class Desktop:
                 "region_size_px": [round(right - left), round(bottom - top)]}
 
     # Reading ---------------------------------------------------------------------------------
-    def visible_text(self, full):
-        priority = focused_bounds(_run) if _display_env().get("DISPLAY") else None
-        return screen_text.visible_text(self, full, priority=priority)
-
     def find_text(self, query, *, full=None, window=None):
         if not window:
             return screen_text.find_text(self, query, full=full)
@@ -452,6 +464,18 @@ class Desktop:
             left, top, right, bottom = self.region(arguments["cells"], divisions, window=arguments.get("window"))
             return round((left + right) / 2), round((top + bottom) / 2)
         if "x" in arguments and "y" in arguments:
+            if arguments.get("space") == "window":
+                window = arguments.get("window")
+                if not window:
+                    raise ComputerError("Window-space coordinates need the ID from the window preview.")
+                if not self.screen[0]:
+                    self.capture_full()
+                left, top, right, bottom = self._window_region(window)
+                scale = min(1.0, FOCUSED_EDGE / max(right - left, bottom - top))
+                x, y = arguments["x"], arguments["y"]
+                if not (0 <= x < round((right - left) * scale) and 0 <= y < round((bottom - top) * scale)):
+                    raise ComputerError("The point is outside this window preview. Take a fresh screenshot.")
+                return left + round(x / scale), top + round(y / scale)
             return self.to_screen(arguments["x"], arguments["y"])
         return None
 
@@ -640,7 +664,8 @@ def _execute(desktop, arguments):
     elif action == "left_click_drag":
         if point is None or "to_x" not in arguments or "to_y" not in arguments:
             raise ComputerError("left_click_drag needs a start (x, y or cells) and to_x, to_y")
-        end = desktop.to_screen(arguments["to_x"], arguments["to_y"])
+        end = desktop.target({"x": arguments["to_x"], "y": arguments["to_y"],
+                              "space": arguments.get("space"), "window": arguments.get("window")}, divisions)
         desktop.move(point)
         desktop.button(True)
         try:
@@ -726,7 +751,7 @@ def run_computer(arguments: dict) -> dict:
         if steps[-1].get("action") != "screenshot":
             time.sleep(SETTLE_S)
         action = "screenshot"
-        shot = desktop.screenshot()
+        shot = desktop.screenshot(preview=steps[-1].get("action") == "screenshot" and steps[-1].get("space") != "screen")
         receipt = {"ok": True, "action": first.get("action"), "backend": input_backend(), "screenshot": shot}
         if len(done) > 1:
             receipt["completed_steps"] = done
@@ -756,6 +781,30 @@ def screenshot_root() -> Path:
     return _state_dir().resolve()
 
 
+def _screenshot_path(path):
+    if not isinstance(path, str):
+        return None
+    try:
+        resolved = Path(path).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if resolved.is_relative_to(screenshot_root()) and resolved.suffix == ".png" and resolved.is_file():
+        return resolved
+    return None
+
+
+def screenshot_focus(message):
+    try:
+        focus = json.loads(message["content"])["data"]["screenshot"]["focus_preview"]
+        window = focus["window"]
+        if isinstance(window, str) and re.fullmatch(r"0x[0-9a-f]+", window):
+            if path := _screenshot_path(focus["path"]):
+                return window, path
+    except (TypeError, ValueError, KeyError):
+        pass
+    return None
+
+
 def newest_screenshot(messages, turn_index):
     """Return (message index, PNG path) of the newest computer screenshot after ``turn_index``."""
     import json
@@ -775,11 +824,7 @@ def newest_screenshot(messages, turn_index):
         path = shot.get("path") if isinstance(shot, dict) else None
         if not isinstance(path, str):
             continue
-        try:
-            resolved = Path(path).resolve(strict=True)
-        except (OSError, RuntimeError):
-            return None
-        if resolved.is_relative_to(screenshot_root()) and resolved.suffix == ".png" and resolved.is_file():
+        if resolved := _screenshot_path(path):
             return index, resolved
         return None
     return None

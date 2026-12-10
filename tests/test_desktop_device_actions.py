@@ -1,5 +1,6 @@
 import json
 from unittest.mock import Mock
+import wave
 
 from sophon_harness import computer, desktop_controls as controls
 
@@ -81,6 +82,30 @@ def test_short_audio_file_uses_the_current_sink_and_fails_on_playback_error(monk
     assert result["effect_verified"] and result["duration_seconds"] == 1.25
     assert send.call_args.args == ("paplay", "--client-name=Phosphor audio file", "--device", "speaker", "--volume=65536", str(source))
     assert controls.desktop_control(request)["ok"] is False
+
+
+def test_tone_synthesis_preserves_frequency_duration_and_existing_files(tmp_path):
+    import numpy as np
+
+    target = tmp_path / "reference.wav"
+    args = {"action": "audio_generate", "path": str(target), "frequency_hz": 440, "duration_seconds": 0.25}
+    assert controls.desktop_control(args)["effect_verified"]
+    with wave.open(str(target)) as source:
+        assert (source.getnchannels(), source.getnframes(), source.getframerate()) == (1, 12_000, 48_000)
+        signal = np.frombuffer(source.readframes(12_000), dtype="<i2")
+    assert int(np.argmax(np.abs(np.fft.rfft(signal)))) * 4 == 440
+    before = target.read_bytes()
+    assert not controls.desktop_control({**args, "frequency_hz": 880})["ok"]
+    assert target.read_bytes() == before
+
+
+def test_tone_synthesis_returns_a_fresh_path_when_none_was_requested(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    monkeypatch.setattr(controls, "mkdtemp", lambda **_: str(tmp_path))
+    result = controls.desktop_control({"action": "audio_generate", "frequency_hz": 220, "duration_seconds": 0.1})
+    assert result["effect_verified"]
+    assert Path(result["path"]).is_file()
 
 
 def test_keyboard_brightness_uses_the_exposed_device(monkeypatch, tmp_path):

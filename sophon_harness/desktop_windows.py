@@ -113,12 +113,12 @@ def window_bounds(run, query):
     return _bounds(run, windows[0]["id"])
 
 
-def focused_bounds(run):
+def focused_window(run):
     try:
         active = run("xprop", "-root", "_NET_ACTIVE_WINDOW").split()[-1]
         if _WINDOW_ID.fullmatch(active) and int(active, 16):
             x, y, width, height = _bounds(run, active)
-            return x, y, x + width, y + height
+            return f"0x{int(active, 16):08x}", (x, y, x + width, y + height)
     except (ComputerError, IndexError):
         pass
     return None
