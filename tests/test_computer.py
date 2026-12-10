@@ -49,6 +49,22 @@ def test_window_scoped_grid_and_click_share_the_same_coordinates(monkeypatch):
     assert bounds.call_args.args[1] == "0x22"
 
 
+def test_grid_defaults_to_the_focused_window_and_keeps_its_click_scope(monkeypatch, tmp_path):
+    from PIL import Image
+
+    desktop = computer.Desktop()
+    monkeypatch.setenv("DISPLAY", ":55")
+    monkeypatch.setenv("PHOSPHOR_SCREENSHOT_DIR", str(tmp_path))
+    monkeypatch.setattr(desktop, "_capture", lambda: Image.new("RGB", (1200, 900)))
+    monkeypatch.setattr(computer, "focused_window", lambda *_: ("0x22", (600, 450, 1200, 900)))
+    monkeypatch.setattr(computer, "window_bounds", lambda *_: (600, 450, 600, 450))
+
+    assert desktop.grid([], 2)["window"] == "0x22"
+    assert desktop.target({"cells": [2]}, 2) == (1050, 562)
+    assert "window" not in desktop.grid([], 2, space="screen")
+    assert desktop.target({"cells": [2]}, 2) == (900, 225)
+
+
 def test_window_preview_coordinates_reproject_and_clamp(monkeypatch):
     desktop = computer.Desktop()
     desktop.screen = (3840, 2160)

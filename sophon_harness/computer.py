@@ -77,9 +77,9 @@ COMPUTER_TOOL = {
         "description": (
             "Control this computer's screen directly with the mouse and keyboard, like a person. Every action "
             "returns a new screenshot you can see. x and y are pixels in the latest full screenshot. To hit a "
-            "small target precisely, call grid: it numbers cells across the screen (1 is top left, reading "
+            "small target precisely, call grid: it numbers cells in the focused window when available (1 is top left, reading "
             "order); call grid again with a longer cells path such as [5, 3] to zoom further, then click with "
-            "that cells path instead of x and y. Use the same window argument for grid and click to work inside a window. "
+            "that cells path instead of x and y. Use space screen when working across the whole desktop. "
             "click_text clicks a unique visible label using the text argument. "
             "A screenshot can show the focused window in detail. Set space to screen for the full desktop view. "
             "find_text reads the screen and returns pixel positions for visible text matches. Pass steps to run "
@@ -108,7 +108,7 @@ COMPUTER_TOOL = {
                 "to_y": {"type": "integer", "minimum": 0, "description": "Drag end y."},
                 "cells": {
                     "type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 9}, "maxItems": 8,
-                    "description": "Grid cell path from the screen down, for grid zoom or as a click target.",
+                    "description": "Cell path in the current grid scope, for grid zoom or as a click target.",
                 },
                 "divisions": {"type": "integer", "enum": [2, 3],
                               "description": "Cells per side for grid: 2 is quadrants, 3 is a 3 by 3 grid."},
@@ -286,6 +286,7 @@ class Desktop:
     def __init__(self):
         self.scale = 1.0
         self.screen = (0, 0)
+        self.grid_window = None
         self._input_process = None
         self._input_lock = Lock()
 
@@ -349,7 +350,7 @@ class Desktop:
         image = full
         self.screen = image.size
         self.scale = min(1.0, SCREENSHOT_EDGE / max(image.size))
-        focus = focused_window(_run) if with_text and _display_env().get("DISPLAY") else None
+        focus = focused_window(_run) if (with_text or preview) and _display_env().get("DISPLAY") else None
         try:
             text = screen_text.visible_text(self, full, priority=focus[1] if focus else None) if with_text else None
         except ComputerError:
@@ -408,13 +409,22 @@ class Desktop:
             right, bottom = left + width, top + height
         return left, top, right, bottom
 
-    def grid(self, cells, divisions, *, window=None):
+    def grid(self, cells, divisions, *, window=None, space=None):
         from PIL import Image, ImageDraw, ImageFont
 
         full = self._capture()
         self.screen = full.size
         self.scale = min(1.0, SCREENSHOT_EDGE / max(full.size))
+        if window is None and space != "screen" and _display_env().get("DISPLAY"):
+            if active := focused_window(_run):
+                try:
+                    self._window_region(active[0])
+                except ComputerError:
+                    pass
+                else:
+                    window = active[0]
         left, top, right, bottom = self.region(cells, divisions, window=window)
+        self.grid_window = window
         crop = full.crop((int(left), int(top), max(int(left) + 1, round(right)), max(int(top) + 1, round(bottom))))
         enlarge = (ZOOM_EDGE if cells else SCREENSHOT_EDGE) / max(crop.size)
         image = crop.resize((max(1, round(crop.width * enlarge)), max(1, round(crop.height * enlarge))),
@@ -461,7 +471,10 @@ class Desktop:
 
     def target(self, arguments, divisions):
         if arguments.get("cells"):
-            left, top, right, bottom = self.region(arguments["cells"], divisions, window=arguments.get("window"))
+            window = arguments.get("window")
+            if window is None and arguments.get("space") != "screen":
+                window = self.grid_window
+            left, top, right, bottom = self.region(arguments["cells"], divisions, window=window)
             return round((left + right) / 2), round((top + bottom) / 2)
         if "x" in arguments and "y" in arguments:
             if arguments.get("space") == "window":
@@ -726,7 +739,8 @@ def run_computer(arguments: dict) -> dict:
             if action == "grid":
                 if number != len(steps) - 1:
                     raise ComputerError("grid must be the last step")
-                shot = desktop.grid(step.get("cells") or [], step.get("divisions") or 3, window=step.get("window"))
+                shot = desktop.grid(step.get("cells") or [], step.get("divisions") or 3,
+                                    window=step.get("window"), space=step.get("space"))
                 return {"ok": True, "action": action, "backend": input_backend(), "completed_steps": done, "screenshot": shot,
                         "next": "Zoom with a longer cells path, or click with this cells path. Keep the same window if specified."}
             if action == "find_text":
@@ -751,7 +765,7 @@ def run_computer(arguments: dict) -> dict:
         if steps[-1].get("action") != "screenshot":
             time.sleep(SETTLE_S)
         action = "screenshot"
-        shot = desktop.screenshot(preview=steps[-1].get("action") == "screenshot" and steps[-1].get("space") != "screen")
+        shot = desktop.screenshot(preview=steps[-1].get("space") != "screen")
         receipt = {"ok": True, "action": first.get("action"), "backend": input_backend(), "screenshot": shot}
         if len(done) > 1:
             receipt["completed_steps"] = done
@@ -771,7 +785,7 @@ def run_computer(arguments: dict) -> dict:
         if getattr(error, "matches", None):
             failure["matches"] = [{key: value for key, value in match.items() if key != "box"} for match in error.matches]
         try:
-            failure["screenshot"] = desktop.screenshot(with_text=False)
+            failure["screenshot"] = desktop.screenshot(with_text=False, preview=True)
         except ComputerError:
             pass
         return failure

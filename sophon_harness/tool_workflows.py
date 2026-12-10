@@ -58,6 +58,8 @@ WORKFLOWS = (
         "requested item. Use media_open_link to open an observed matching result in a compatible desktop player. "
         "Continue in the requested app and verify the displayed item and playback. "
         "For currently playing media, trust the player's album and track metadata over the page the app is displaying. "
+        "Keep requested playback settings that media_status already confirms. If another item is playing while the "
+        "intended collection is open, use that collection's own Play control to start it. "
         "Use media_play if the requested file is loaded and paused. Use media_shuffle to set shuffle and verify it. "
         "Use audio_generate for a tone with known duration and frequency. To check a local audio file's metadata, use audio_info. "
         "To play a short file once directly on the speaker, "
