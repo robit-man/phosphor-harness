@@ -1450,10 +1450,20 @@ class OrnithBackplane:
                            "Use the latest receipts to choose a different useful action. "
                            "If you're uncertain about a command's syntax or an interface target, inspect it before acting. "
                            "Give a final answer when the result is verified or a specific blocker remains.")
-            if shown and controls and any(call.name == "computer" and "x" in call.arguments and "y" in call.arguments
-                                          for call in turn.calls):
-                recovery = [item for item in rendered if not item.get(_SCREEN_OBSERVATION)]
+            if request and shown and controls and any(
+                call.name == "computer" and "x" in call.arguments and "y" in call.arguments for call in turn.calls
+            ):
+                recovery = [item for item in rendered if item["role"] == "system"]
                 measured = [{"color": hit["color"], "shape": hit["shape"], "click": hit["click"]} for hit in controls]
+                observed = json.loads(messages[shown[0]]["content"])["data"]["screenshot"].get("visible_text", [])
+                desktop_receipts = [item["content"] for item in current
+                                    if item["role"] == "tool" and item.get("name") == "desktop_controls"]
+                recovery.append({"role": "user", "content": request})
+                recovery.append({"role": "user", _SCREEN_OBSERVATION: True, "content": (
+                    "These are observations from the current request. The last few desktop receipts are "
+                    + " ".join(desktop_receipts[-4:])
+                    + " The latest screen text is " + " ".join(observed)[:900]
+                )})
                 instruction += (" The earlier point did not advance the task. The latest focused view contains these "
                                 "measured regions. Select the one that matches the intended control or inspect it "
                                 "using locate_control. " + json.dumps(measured))
