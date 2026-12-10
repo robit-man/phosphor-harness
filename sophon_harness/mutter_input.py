@@ -11,6 +11,8 @@ import time
 PREFIX = "org.gnome.Mutter."
 PATH = "/org/gnome/Mutter/"
 KEY_NAMES = {"ctrl": "Control_L", "shift": "Shift_L", "alt": "Alt_L", "super": "Super_L"}
+KEYPAD_CODES = dict(zip((f"kp_{digit}" for digit in range(10)), (82, 79, 80, 81, 75, 76, 77, 71, 72, 73)))
+CHORD_CODES = {**KEYPAD_CODES, "ctrl": 29, "shift": 42, "alt": 56, "super": 125, "num_lock": 69}
 
 
 def display_bounds(monitors, logical, properties):
@@ -96,19 +98,42 @@ class Session:
                  for chord in chords]
         if not all(all(chord) for chord in codes):
             raise ValueError("Unrecognized shortcut. Use key names such as Ctrl+L, Shift+Tab, Return, or F12.")
-        for chord in codes:
-            self.press(chord, hold_s)
+        for names, chord in zip(chords, codes, strict=True):
+            names = [name.casefold() for name in names]
+            keys = set(names)
+            physical = bool(keys & KEYPAD_CODES.keys() and keys <= CHORD_CODES.keys())
+            if physical:
+                chord = [CHORD_CODES[name] for name in names]
+            lock = physical and not keys & {"shift", "num_lock"} and self.num_lock() is False
+            if lock:
+                self.press([CHORD_CODES["num_lock"]], physical=True)
+                try:
+                    self.press(chord, hold_s, physical=True)
+                finally:
+                    self.press([CHORD_CODES["num_lock"]], physical=True)
+            elif physical:
+                self.press(chord, hold_s, physical=True)
+            else:
+                self.press(chord, hold_s)
 
-    def press(self, chord, hold_s=None):
+    def num_lock(self):
+        source = self.gio.SettingsSchemaSource.get_default()
+        schema = source.lookup("org.gnome.desktop.peripherals.keyboard", True) if source else None
+        if schema is not None and schema.has_key("numlock-state"):
+            return self.gio.Settings.new_full(schema, None, None).get_boolean("numlock-state")
+        return None
+
+    def press(self, chord, hold_s=None, *, physical=False):
+        method = "NotifyKeyboardKeycode" if physical else "NotifyKeyboardKeysym"
         pressed = []
         try:
             for symbol in chord:
-                self.emit("NotifyKeyboardKeysym", "(ub)", (symbol, True))
+                self.emit(method, "(ub)", (symbol, True))
                 pressed.append(symbol)
             time.sleep(0.025 if hold_s is None else hold_s)
         finally:
             for symbol in reversed(pressed):
-                self.emit("NotifyKeyboardKeysym", "(ub)", (symbol, False))
+                self.emit(method, "(ub)", (symbol, False))
         if hold_s is None:
             time.sleep(0.015)
 

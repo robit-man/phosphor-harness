@@ -47,6 +47,7 @@ _KEY_ALIASES = {
     "control": "ctrl", "ctl": "ctrl", "esc": "Escape", "enter": "Return", "return": "Return",
     "pageup": "Page_Up", "pagedown": "Page_Down", "pgup": "Page_Up", "pgdn": "Page_Down",
     "backtab": "shift+Tab", "win": "super", "windows": "super", "meta": "super", "del": "Delete",
+    "numlock": "Num_Lock",
 }
 _SYSTEM_KEYS = {
     "xf86audionext": "media_next", "xf86audioprev": "media_previous", "xf86audioplay": "media_toggle",
@@ -58,7 +59,7 @@ _SYSTEM_KEYS = {
 }
 _LINUX_KEYS = {
     "escape": 1, "backspace": 14, "tab": 15, "return": 28, "enter": 28, "ctrl": 29, "control": 29,
-    "shift": 42, "alt": 56, "space": 57, "caps_lock": 58, "f11": 87, "f12": 88, "home": 102,
+    "shift": 42, "alt": 56, "space": 57, "caps_lock": 58, "num_lock": 69, "f11": 87, "f12": 88, "home": 102,
     "up": 103, "page_up": 104, "left": 105, "right": 106, "end": 107, "down": 108, "page_down": 109,
     "insert": 110, "delete": 111, "super": 125, "minus": 12, "equal": 13, "bracketleft": 26,
     "bracketright": 27, "semicolon": 39, "apostrophe": 40, "grave": 41, "backslash": 43,

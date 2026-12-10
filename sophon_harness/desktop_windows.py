@@ -107,6 +107,11 @@ def _matching_windows(run, query):
 
 
 def window_bounds(run, query):
+    if _WINDOW_ID.fullmatch(query or ""):
+        active = focused_window(run)
+        if active and int(active[0], 16) == int(query, 16):
+            left, top, right, bottom = active[1]
+            return left, top, right - left, bottom - top
     windows = _matching_windows(run, query)
     if len(windows) != 1:
         raise ComputerError("Select one visible window using its ID from window_status.")

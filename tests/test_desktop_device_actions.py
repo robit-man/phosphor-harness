@@ -2,7 +2,7 @@ import json
 from unittest.mock import Mock
 import wave
 
-from sophon_harness import computer, desktop_applications, desktop_controls as controls
+from sophon_harness import computer, desktop_applications, desktop_controls as controls, desktop_windows
 
 
 def test_application_discovery_reports_default_before_a_separate_launch():
@@ -25,6 +25,13 @@ def test_application_discovery_reports_default_before_a_separate_launch():
     result = desktop_applications.applications(registry, flags, "application_open", app.get_id(), "")
     assert result["launch_requested"]
     app.launch_uris_as_manager.assert_called_once_with([], None, flags)
+
+
+def test_focused_modal_bounds_work_without_a_window_list_entry(monkeypatch):
+    run = Mock()
+    monkeypatch.setattr(desktop_windows, "focused_window", lambda _run: ("0x00000019", (120, 40, 760, 300)))
+    assert desktop_windows.window_bounds(run, "0x19") == (120, 40, 640, 260)
+    run.assert_not_called()
 
 
 def test_media_selects_the_playing_player_and_observes_the_next_track(monkeypatch):

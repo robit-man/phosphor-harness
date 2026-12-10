@@ -118,6 +118,23 @@ def test_action_only_wrapper_dispatches_the_model_supplied_keyboard_step(monkeyp
         execute.assert_called_once_with(computer._desktop, step)
 
 
+def test_mutter_restores_num_lock_after_numeric_keypad_shortcut():
+    from sophon_harness.mutter_input import Session
+
+    session = object.__new__(Session)
+    session.xkb = mock.Mock()
+    symbols = {b"Num_Lock": 69, b"KP_8": 72, b"Super_L": 125}
+    session.xkb.xkb_keysym_from_name.side_effect = lambda name, _flags: symbols[name]
+    session.num_lock = mock.Mock(return_value=False)
+    session.press = mock.Mock(side_effect=[None, RuntimeError("input failed"), None])
+
+    with pytest.raises(RuntimeError, match="input failed"):
+        session.keys([["super", "KP_8"]], hold_s=None)
+
+    assert session.press.call_args_list == [mock.call([69], physical=True), mock.call([125, 72], None, physical=True),
+                                           mock.call([69], physical=True)]
+
+
 def test_computer_is_offered_with_a_display():
     from sophon_harness import tools
 
