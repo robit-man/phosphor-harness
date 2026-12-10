@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -28,7 +29,8 @@ MEDIA_METHODS = {"media_play": ("Play", "CanPlay"), "media_pause": ("Pause", "Ca
                  "media_next": ("Next", "CanGoNext"), "media_previous": ("Previous", "CanGoPrevious"),
                  "media_toggle": ("PlayPause", "CanControl"), "media_stop": ("Stop", "CanControl")}
 KEYBOARD_ACTIONS = tuple("keyboard_brightness_" + suffix for suffix in ("status", "up", "down", "set", "toggle"))
-ACTIONS = (*MEDIA_METHODS, "media_status", "media_shuffle", "window_status", "window_focus", "window_place", "window_close",
+ACTIONS = (*MEDIA_METHODS, "media_status", "media_shuffle", "audio_info", "audio_play",
+           "window_status", "window_focus", "window_place", "window_close",
            "capabilities",
            *KEYBOARD_ACTIONS,
            "brightness_status", "brightness_up", "brightness_down",
@@ -41,6 +43,8 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
                    "Use media_next to skip a track, media_previous to go back, and media_play or media_pause for playback. "
                    "Use media_status for the current track, album, playback, and shuffle state. "
                    "Use media_shuffle with enabled true or false. An optional player name selects an app. "
+                   "Use audio_info to read the duration and format of a local audio file. Use audio_play to play a short "
+                   "audio file once through the current speaker and wait for completion. Supply its absolute path. "
                    "Use window_status for window IDs, geometry and known tiling shortcuts. "
                    "Use window_focus for the intended app, window_place to position it, or window_close to request a graceful close. "
                    "Brightness and volume can be read, stepped up or down, or set to a percentage. "
@@ -49,6 +53,7 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
         "action": {"type": "string", "enum": list(ACTIONS)},
         "player": {"type": "string", "maxLength": 128, "description": "Optional media player name from media_status."},
         "enabled": {"type": "boolean", "description": "Requested shuffle state for media_shuffle."},
+        "path": {"type": "string", "maxLength": 4096, "description": "Absolute local audio path for audio_info or audio_play."},
         "window": {"type": "string", "maxLength": 180, "description": "Window ID or app name from window_status."},
         "quadrant": {"type": "string", "enum": list(QUADRANTS), "description": "Destination for window_place."},
         "level": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Percentage for a brightness or volume set action."},
@@ -61,13 +66,37 @@ class DesktopControlError(ValueError):
     """The session could not provide or verify the requested device control."""
 
 
-def _run(*command):
+def _run(*command, timeout=4):
     try:
-        process = subprocess.run(command, capture_output=True, text=True, timeout=4, check=True,
+        process = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=True,
                                  env={**os.environ, "LC_ALL": "C"})
     except (OSError, subprocess.SubprocessError) as error:
         raise DesktopControlError(f"The desktop control service {command[0]} did not respond successfully.") from error
     return process.stdout.strip()
+
+
+def _audio_file(action, filename, tool_timeout):
+    path = Path(filename)
+    if not path.is_absolute() or not path.is_file():
+        raise DesktopControlError("Supply the absolute path of an existing audio file. For a workspace file, use the shell receipt's cwd.")
+    probe = json.loads(_run("ffprobe", "-v", "error", "-protocol_whitelist", "file", "-select_streams", "a:0",
+                            "-show_entries", "stream=codec_name,sample_rate,channels:format=duration", "-of", "json", str(path)))
+    if not probe.get("streams"):
+        raise DesktopControlError("The file has no readable audio stream.")
+    stream = probe["streams"][0]
+    duration = float(probe.get("format", {}).get("duration", "nan"))
+    if not math.isfinite(duration) or duration <= 0:
+        raise DesktopControlError("The audio file has no finite, positive duration.")
+    result = {"ok": True, "action": action, "path": str(path), "duration_seconds": duration,
+              "sample_rate": int(stream["sample_rate"]), "channels": stream["channels"], "codec": stream["codec_name"]}
+    if action == "audio_play":
+        if duration + 6 >= tool_timeout:
+            raise DesktopControlError("The file exceeds this tool call's time budget. Open it in the desktop media player instead.")
+        sink = _run("pactl", "get-default-sink")
+        _run("paplay", "--client-name=Phosphor audio file", "--device", sink, "--volume=65536", str(path),
+             timeout=duration + 2)
+        result.update(sink=sink, playback="completed", effect_verified=True)
+    return result
 
 
 def _bus(*arguments):
@@ -304,7 +333,7 @@ def _volume(action, level):
             "previous_percent": before, "previously_muted": muted, "effect_verified": verified}
 
 
-def desktop_control(arguments):
+def desktop_control(arguments, *, tool_timeout=35):
     action = arguments.get("action")
     level = arguments.get("level")
     player = arguments.get("player")
@@ -312,8 +341,10 @@ def desktop_control(arguments):
     window = arguments.get("window")
     quadrant = arguments.get("quadrant")
     device = arguments.get("device")
+    filename = arguments.get("path")
     if (action not in ACTIONS or action.endswith("_set") and (type(level) is not int or not 0 <= level <= 100)
             or action == "media_shuffle" and type(enabled) is not bool
+            or action in {"audio_info", "audio_play"} and (not isinstance(filename, str) or not filename)
             or action in {"window_focus", "window_place", "window_close"} and not window
             or action == "window_place" and quadrant not in QUADRANTS
             or window is not None and (not isinstance(window, str) or not window.strip())
@@ -331,6 +362,8 @@ def desktop_control(arguments):
             return manage_window(action, window.strip() if window else None, quadrant, run_input)
         if action.startswith("media_"):
             return _media(action, player.strip() if player else None, enabled)
+        if action in {"audio_info", "audio_play"}:
+            return _audio_file(action, filename, tool_timeout)
         if action.startswith("brightness_"):
             return _brightness(action, level)
         return _volume(action, level)

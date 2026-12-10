@@ -456,7 +456,7 @@ class PortalTools:
         if name == "computer":
             return run_computer(arguments)
         if name == "desktop_controls":
-            return desktop_control(arguments)
+            return desktop_control(arguments, tool_timeout=self.tool_timeout_s)
         if name == THINKING_TOOL:
             try:
                 return self._request("POST", "/api/harness/speak-thinking", json=arguments, timeout=4)
@@ -554,8 +554,9 @@ class PortalTools:
             mode = "change_capability"
         elif name in REPEATABLE_READS and result.get("retryable") is True:
             mode = "repeat_read_once"
-        elif error in {"ToolInputError", "browser_navigation_ungrounded", "computer_action_failed"} or (name == "shell" and error == "shell_exit_nonzero"
-                                           and result.get("intent") in {"inspect", "verify"}):
+        elif error in {"ToolInputError", "browser_navigation_ungrounded", "computer_action_failed"} or (
+            name == "shell" and error == "shell_exit_nonzero"
+        ):
             mode = "correct_arguments"
         else:
             mode = "report_failure"

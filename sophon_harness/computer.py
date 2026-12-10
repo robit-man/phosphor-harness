@@ -22,7 +22,7 @@ from uuid import uuid4
 from . import desktop_capture, screen_text
 from .computer_errors import ComputerError
 from .desktop_controls import desktop_control
-from .desktop_windows import window_bounds
+from .desktop_windows import focused_bounds, window_bounds
 
 SCREENSHOT_EDGE = 1280
 ZOOM_EDGE = 1024
@@ -78,7 +78,8 @@ COMPUTER_TOOL = {
             "returns a new screenshot you can see. x and y are pixels in the latest full screenshot. To hit a "
             "small target precisely, call grid: it numbers cells across the screen (1 is top left, reading "
             "order); call grid again with a longer cells path such as [5, 3] to zoom further, then click with "
-            "that cells path instead of x and y. click_text clicks a unique visible label using the text argument. "
+            "that cells path instead of x and y. Use the same window argument for grid and click to work inside a window. "
+            "click_text clicks a unique visible label using the text argument. "
             "find_text reads the screen and returns pixel positions for visible text matches. Pass steps to run "
             "several actions in order with one screenshot at the end, e.g. ctrl+l, type a URL, Return, wait. "
             "key takes chords such as Ctrl+L, Shift+Tab, Alt+Left, F1 through F12, Return, Space, and Escape. "
@@ -114,7 +115,7 @@ COMPUTER_TOOL = {
                 "path": {"type": "string", "maxLength": 4096,
                          "description": "Absolute path of an existing local file for open_file."},
                 "window": {"type": "string", "maxLength": 180,
-                           "description": "Window ID from desktop_controls window_status to restrict find_text or click_text."},
+                           "description": "Window ID from window_status to restrict text lookup, grid, or a click using cells."},
                 "direction": {"type": "string", "enum": list(_SCROLL)},
                 "amount": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Scroll clicks."},
                 "seconds": {"type": "number", "minimum": 0, "maximum": 30, "description": "For wait and hold_key."},
@@ -371,10 +372,17 @@ class Desktop:
                 **({"visible_text": text} if text is not None else {})}
 
     # Grid zoom -----------------------------------------------------------------------------
-    def region(self, cells, divisions):
+    def _window_region(self, window):
+        x, y, width, height = window_bounds(_run, window)
+        bounds = max(0, x), max(0, y), min(self.screen[0], x + width), min(self.screen[1], y + height)
+        if bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
+            raise ComputerError("The requested window is outside the visible screenshot.")
+        return bounds
+
+    def region(self, cells, divisions, *, window=None):
         if not self.screen[0]:
             self.screenshot(with_text=False)
-        left, top, right, bottom = 0.0, 0.0, float(self.screen[0]), float(self.screen[1])
+        left, top, right, bottom = self._window_region(window) if window else (0, 0, *self.screen)
         for cell in cells:
             if not 1 <= cell <= divisions * divisions:
                 raise ComputerError(f"cell {cell} does not exist in a {divisions} by {divisions} grid")
@@ -384,13 +392,13 @@ class Desktop:
             right, bottom = left + width, top + height
         return left, top, right, bottom
 
-    def grid(self, cells, divisions):
+    def grid(self, cells, divisions, *, window=None):
         from PIL import Image, ImageDraw, ImageFont
 
         full = self._capture()
         self.screen = full.size
         self.scale = min(1.0, SCREENSHOT_EDGE / max(full.size))
-        left, top, right, bottom = self.region(cells, divisions)
+        left, top, right, bottom = self.region(cells, divisions, window=window)
         crop = full.crop((int(left), int(top), max(int(left) + 1, round(right)), max(int(top) + 1, round(bottom))))
         enlarge = (ZOOM_EDGE if cells else SCREENSHOT_EDGE) / max(crop.size)
         image = crop.resize((max(1, round(crop.width * enlarge)), max(1, round(crop.height * enlarge))),
@@ -412,22 +420,20 @@ class Desktop:
         center = self.to_model(((left + right) / 2, (top + bottom) / 2))
         return {"path": str(path), "width": image.width, "height": image.height, "cells": list(cells),
                 "divisions": divisions, "region_center": list(center),
+                **({"window": window} if window else {}),
                 "region_size_px": [round(right - left), round(bottom - top)]}
 
     # Reading ---------------------------------------------------------------------------------
     def visible_text(self, full):
-        return screen_text.visible_text(self, full)
+        priority = focused_bounds(_run) if _display_env().get("DISPLAY") else None
+        return screen_text.visible_text(self, full, priority=priority)
 
     def find_text(self, query, *, full=None, window=None):
         if not window:
             return screen_text.find_text(self, query, full=full)
         if full is None:
             full = self.capture_full()
-        x, y, width, height = window_bounds(_run, window)
-        region = max(0, x), max(0, y), min(full.width, x + width), min(full.height, y + height)
-        if region[0] >= region[2] or region[1] >= region[3]:
-            raise ComputerError("The requested window is outside the visible screenshot.")
-        return screen_text.find_text(self, query, full=full, region=region)
+        return screen_text.find_text(self, query, full=full, region=self._window_region(window))
 
     # Input ---------------------------------------------------------------------------------
     def to_model(self, point):
@@ -443,7 +449,7 @@ class Desktop:
 
     def target(self, arguments, divisions):
         if arguments.get("cells"):
-            left, top, right, bottom = self.region(arguments["cells"], divisions)
+            left, top, right, bottom = self.region(arguments["cells"], divisions, window=arguments.get("window"))
             return round((left + right) / 2), round((top + bottom) / 2)
         if "x" in arguments and "y" in arguments:
             return self.to_screen(arguments["x"], arguments["y"])
@@ -621,8 +627,9 @@ def _execute(desktop, arguments):
                  and screen_text.label_key(match["text"]) == wanted]
         if len(exact) != 1 or total != len(matches):
             raise ComputerError("No click was sent. click_text needs exactly one visible match. "
-                                "Use find_text, grid, or an app shortcut to locate and focus the target.",
-                                cause="label_not_unique" if exact else "label_not_found")
+                                "If a candidate matches the target on screen, click its x and y. You can also scope the "
+                                "search to a window, zoom with grid, or use a keyboard shortcut.",
+                                cause="label_not_unique" if exact else "label_not_found", matches=matches)
         point = desktop.to_screen(exact[0]["x"], exact[0]["y"])
         desktop.move(point)
         desktop.click(*_BUTTONS["left_click"])
@@ -694,9 +701,9 @@ def run_computer(arguments: dict) -> dict:
             if action == "grid":
                 if number != len(steps) - 1:
                     raise ComputerError("grid must be the last step")
-                shot = desktop.grid(step.get("cells") or [], step.get("divisions") or 3)
+                shot = desktop.grid(step.get("cells") or [], step.get("divisions") or 3, window=step.get("window"))
                 return {"ok": True, "action": action, "backend": input_backend(), "completed_steps": done, "screenshot": shot,
-                        "next": "Zoom with a longer cells path, or click with this cells path."}
+                        "next": "Zoom with a longer cells path, or click with this cells path. Keep the same window if specified."}
             if action == "find_text":
                 if number != len(steps) - 1:
                     raise ComputerError("find_text must be the last step")
@@ -736,6 +743,8 @@ def run_computer(arguments: dict) -> dict:
         failure = _failure("computer_action_failed", action, done,
                            "Nothing after the failed step ran. Inspect the screen and fix that action or choose another route.",
                            message=str(error), cause=getattr(error, "cause", "invalid_action"))
+        if getattr(error, "matches", None):
+            failure["matches"] = error.matches
         try:
             failure["screenshot"] = desktop.screenshot(with_text=False)
         except ComputerError:

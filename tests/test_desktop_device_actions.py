@@ -1,3 +1,4 @@
+import json
 from unittest.mock import Mock
 
 from sophon_harness import computer, desktop_controls as controls
@@ -65,6 +66,21 @@ def test_media_shuffle_reads_back_the_requested_state(monkeypatch):
     result = controls.desktop_control({"action": "media_shuffle", "enabled": True})
     assert result["effect_verified"] and result["shuffle"] and result["album"] == "Collection"
     send.assert_called_once_with("set-property", service, controls.MEDIA_PATH, controls.PLAYER, "Shuffle", "b", "true")
+
+
+def test_short_audio_file_uses_the_current_sink_and_fails_on_playback_error(monkeypatch, tmp_path):
+    source = tmp_path / "clip.wav"
+    source.touch()
+    metadata = json.dumps({"streams": [{"codec_name": "pcm_s16le", "channels": 1, "sample_rate": "16000"}],
+                           "format": {"duration": "1.25"}})
+    send = Mock(side_effect=[metadata, "speaker", "", metadata, "speaker", controls.DesktopControlError("Playback failed")])
+    monkeypatch.setattr(controls, "_run", send)
+    request = {"action": "audio_play", "path": str(source)}
+
+    result = controls.desktop_control(request)
+    assert result["effect_verified"] and result["duration_seconds"] == 1.25
+    assert send.call_args.args == ("paplay", "--client-name=Phosphor audio file", "--device", "speaker", "--volume=65536", str(source))
+    assert controls.desktop_control(request)["ok"] is False
 
 
 def test_keyboard_brightness_uses_the_exposed_device(monkeypatch, tmp_path):

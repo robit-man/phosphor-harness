@@ -38,6 +38,17 @@ def test_grid_regions_subdivide_exactly():
     assert desktop.region([4], 2) == (450, 300, 900, 600)
 
 
+def test_window_scoped_grid_and_click_share_the_same_coordinates(monkeypatch):
+    desktop = computer.Desktop()
+    desktop.screen = (1200, 900)
+    bounds = mock.Mock(return_value=(600, 450, 600, 450))
+    monkeypatch.setattr(computer, "window_bounds", bounds)
+
+    assert desktop.region([2], 2, window="0x22") == (900, 450, 1200, 675)
+    assert desktop.target({"cells": [2], "window": "0x22"}, 2) == (1050, 562)
+    assert bounds.call_args.args[1] == "0x22"
+
+
 def test_steps_are_validated_before_input_runs(monkeypatch, tmp_path):
     monkeypatch.setenv("PHOSPHOR_SCREENSHOT_DIR", str(tmp_path / "screens"))
     with mock.patch.object(computer, "display_available", return_value=True), \
@@ -117,6 +128,34 @@ def test_click_text_handles_ocr_word_breaks(monkeypatch):
     monkeypatch.setattr(computer.screen_text, "ocr_lines", lambda _: lines)
     assert computer._execute(desktop, {"action": "click_text", "text": "Choose a document"}) == (97, 26)
     desktop.click.assert_called_once_with("1", 1)
+
+
+def test_click_text_confirms_an_approximate_label_with_a_local_second_pass(monkeypatch):
+    from PIL import Image
+
+    desktop = computer.Desktop()
+    desktop._capture = mock.Mock(return_value=Image.new("RGB", (900, 600)))
+    desktop.move = mock.Mock()
+    desktop.click = mock.Mock()
+    first = [[("Pagg", 100, 100, 40, 12), ("3", 146, 100, 8, 12)]]
+    refined = [[("Page", 96, 24, 80, 24), ("3", 188, 24, 16, 24)]]
+    recognize = mock.Mock(side_effect=[first, refined])
+    monkeypatch.setattr(computer.screen_text, "ocr_lines", recognize)
+
+    assert computer._execute(desktop, {"action": "click_text", "text": "Page 3"}) == (127, 106)
+    assert recognize.call_args.args[0].size == (300, 72)
+    desktop.click.assert_called_once_with("1", 1)
+
+
+def test_focused_window_text_is_retained_when_other_windows_fill_the_receipt(monkeypatch):
+    desktop = computer.Desktop()
+    lines = [[("Different application", 12, index * 12, 250, 12)] for index in range(1, 10)]
+    lines.append([("Focused result", 300, 200, 120, 16)])
+    monkeypatch.setattr(computer.screen_text, "ocr_lines", lambda _: lines)
+
+    summary = computer.screen_text.visible_text(desktop, None, limit_chars=50, priority=(290, 180, 440, 250))
+
+    assert summary[0] == "300,208: Focused result"
 
 
 def test_malformed_arguments_say_what_to_send():

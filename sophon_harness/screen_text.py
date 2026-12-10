@@ -54,24 +54,26 @@ def ocr_lines(full):
         words.sort(key=lambda word: word[1])
     return list(lines.values())
 
-def visible_text(desktop, full, limit_chars=3000):
-    """Summarize on-screen text top to bottom as 'x,y: text' in screenshot pixels."""
+def visible_text(desktop, full, limit_chars=3000, *, priority=None):
+    """Summarize on-screen text as 'x,y: text', starting with the focused window when visible."""
     rows, seen = [], set()
     for words in ocr_lines(full):
         text = " ".join(word[0] for word in words)
         left = min(word[1] for word in words)
         middle = sum(word[2] + word[4] / 2 for word in words) / len(words)
         x, y = desktop.to_model((left, middle))
-        if sum(character.isalnum() for character in text) < 3 or (text.lower(), y // 8) in seen:
+        key = (text.casefold(), x // 8, y // 8)
+        if sum(character.isalnum() for character in text) < 3 or key in seen:
             continue
-        seen.add((text.lower(), y // 8))
-        rows.append((y, x, text))
+        seen.add(key)
+        foreground = priority and priority[0] <= left < priority[2] and priority[1] <= middle < priority[3]
+        rows.append((not foreground, y, x, text))
     rows.sort()
     summary, used = [], 0
-    for y, x, text in rows:
+    for _, y, x, text in rows:
         line = f"{x},{y}: {text}"
         if used + len(line) > limit_chars:
-            summary.append("[more text below; use find_text or zoom with grid]")
+            summary.append("[more text on screen; use find_text or zoom with grid]")
             break
         summary.append(line)
         used += len(line) + 1
@@ -85,12 +87,49 @@ def find_text(desktop, query, limit=12, *, full=None, region=None):
         raise ComputerError("find_text needs text")
     if full is None:
         full = desktop.capture_full()
+    matches = _match_ocr(desktop, wanted, compact, _region_lines(full, region))
+    if len(matches) == 1 and matches[0].get("approximate"):
+        # The first pass locates a candidate. Read those pixels again at higher resolution before
+        # treating the candidate as an exact label. A fuzzy string alone never authorizes a click.
+        confirmed = _confirm_candidate(desktop, full, region, matches[0], wanted, compact)
+        if confirmed is not None:
+            matches = [confirmed]
+    return matches[:limit], len(matches)
+
+
+def _region_lines(full, region, zoom=1):
     if region is None:
-        lines = ocr_lines(full)
-    else:
-        left, top, _, _ = region
-        lines = [[(word, x + left, y + top, width, height) for word, x, y, width, height in line]
-                 for line in ocr_lines(full.crop(region))]
+        return ocr_lines(full)
+    left, top, _, _ = region
+    crop = full.crop(region)
+    if zoom > 1:
+        from PIL import Image
+
+        crop = crop.resize((crop.width * zoom, crop.height * zoom), Image.Resampling.BICUBIC)
+    return [[(word, left + x / zoom, top + y / zoom, width / zoom, height / zoom)
+             for word, x, y, width, height in line] for line in ocr_lines(crop)]
+
+
+def _confirm_candidate(desktop, full, scope, candidate, wanted, compact):
+    left, top, right, bottom = (round(value / desktop.scale) for value in candidate["box"])
+    pad = max(8, bottom - top)
+    min_x, min_y, max_x, max_y = scope or (0, 0, full.width, full.height)
+    region = (max(min_x, left - 4 * pad), max(min_y, top - pad),
+              min(max_x, right + 4 * pad), min(max_y, bottom + pad))
+    try:
+        lines = _region_lines(full, region, zoom=2)
+    except ComputerError:
+        return None
+    matches = _match_ocr(desktop, wanted, compact, lines, approximate=False)
+    if len(matches) == 1 and label_key(matches[0]["text"]) == compact:
+        hit = matches[0]
+        x1, y1, x2, y2 = candidate["box"]
+        if x1 <= hit["x"] <= x2 and y1 <= hit["y"] <= y2:
+            return hit
+    return None
+
+
+def _match_ocr(desktop, wanted, compact, lines, *, approximate=True):
     size = len(wanted.split())
     matches = []
     for words in lines:
@@ -112,14 +151,14 @@ def find_text(desktop, query, limit=12, *, full=None, region=None):
             else:
                 continue
             break
-    exact = list(matches)
-    matches.extend(close for close in close_matches(desktop, lines, wanted)
-                   if not any(abs(close["x"] - hit["x"]) < 12 and abs(close["y"] - hit["y"]) < 12 for hit in exact))
+    if approximate:
+        exact = list(matches)
+        matches.extend(close for close in close_matches(desktop, lines, wanted)
+                       if not any(abs(close["x"] - hit["x"]) < 12 and abs(close["y"] - hit["y"]) < 12 for hit in exact))
     unique = {}
     for match in matches:
         unique.setdefault((label_key(match["text"]), match["x"] // 6, match["y"] // 6), match)
-    matches = sorted(unique.values(), key=lambda match: (match["y"], match["x"]))
-    return matches[:limit], len(matches)
+    return sorted(unique.values(), key=lambda match: (match["y"], match["x"]))
 
 def close_matches(desktop, lines, wanted):
     """Tolerate OCR misreadings such as 'Pagg 3' when no exact match exists."""

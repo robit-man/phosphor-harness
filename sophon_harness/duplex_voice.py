@@ -22,6 +22,7 @@ from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame
 from training_suite.sophon_vad import SophonVoiceBoundaries
 
 from .episode_recording import EpisodeRecorder
+from .ornith import InvalidAcousticEvidence, NoIntelligibleSpeech
 from .personality import prompt_suffix
 from .pulse_audio import AudioRouteChanged, _inventory, echo_cancel, restore_capture, select_devices
 from .speak_thinking import LiveReasoningSpeech, REASONING_GAIN_DB, REASONING_PITCH_SEMITONES, TOOL_NAME as THINKING_TOOL
@@ -85,6 +86,7 @@ class _Turn:
     first_pcm: bool = False
     ended: bool = False
     failed: bool = False
+    failure_type: str | None = None
     progress_cancelled: Event = field(default_factory=Event)
     reasoning_speech: LiveReasoningSpeech | None = None
 
@@ -225,6 +227,9 @@ class DuplexVoice:
                         if event.calls:
                             turn.launched_tools = True
                     yield event
+            except (InvalidAcousticEvidence, NoIntelligibleSpeech) as error:
+                turn.failure_type = type(error).__name__
+                raise
             finally:
                 turn.heard = model_audio.user_text or ""
                 if self.log_voice_diagnostics:
@@ -498,7 +503,7 @@ class DuplexVoice:
                 self.log(event="turn_complete", generation=turn.generation, retained_turns=len(self.history))
             else:
                 self._retain(turn.history(interrupted=True, now=time.monotonic()))
-                self.log(event="turn_failed", generation=turn.generation, error_type="DuplexTurnFailed")
+                self.log(event="turn_failed", generation=turn.generation, error_type=turn.failure_type or "DuplexTurnFailed")
             self.player = None
             self.session.playback_finished(turn.generation)
             self.turn = None

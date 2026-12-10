@@ -37,6 +37,8 @@ from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 FAILURE_INSTRUCTIONS = (
     "Use the tool receipt to diagnose failure. For correct_arguments, fix the evidenced problem. "
     "For change_capability, consider the offered tools. For repeat_read_once, the same read may be retried once. "
+    "If a command's syntax is uncertain, inspect its local help before guessing again. Check any partial effects "
+    "before repeating a change. If the command still fails, consider a different installed command or tool. "
     "After a verified file change, rerun a failed shell verification to check the correction. "
     "For needs_location, ask for an updated location. For report_failure, state what failed or use an "
     "independent permitted tool when appropriate. Respect access controls. "
@@ -129,6 +131,10 @@ _SPAN_GUIDANCE = (
 _FILE_TOOL_INSTRUCTIONS = (
     "For file and shell tasks, use relative workspace paths unless the user supplied an absolute path. "
     "The receipt's artifact paths are logs, not the shell working directory. Keep tool calls concise. "
+    "Use typed tools for any part of a task they support, even if another part needed the shell. To inspect audio files "
+    "or play short clips on the speakers, prefer desktop_controls audio_info or audio_play. Use the shell receipt's cwd "
+    "and the file name to form its absolute path. Use the operation's own exit status and stderr, not status text printed "
+    "by a wrapper. "
     "Interpret dictated slash, dot, and letter names as filename punctuation and spelling when clear. "
     "When a check fails, use the specification and the reported failing case to make a correction, "
     "then rerun the exact check. Once you have the relevant evidence, make the requested edit without further reads. "
@@ -377,7 +383,14 @@ def _context_rejected(response):
 def _shell_context(content):
     envelope = json.loads(content)
     data = envelope.get("data")
-    if isinstance(data, dict) and "output_artifacts" in data and not any(
+    if not isinstance(data, dict):
+        return content
+    stdout, stderr = data.get("stdout"), data.get("stderr")
+    if (envelope.get("status") == "error" and data.get("output_artifacts") and isinstance(stderr, str) and stderr.strip()
+            and isinstance(stdout, str) and len(stdout) > 1_200):
+        data["stdout"] = stdout[:1_000] + "\n[Remaining stdout omitted from conversation. Full output is in the receipt artifacts.]"
+        return json.dumps(envelope)
+    if "output_artifacts" in data and not any(
         data.get(key) for key in ("stdout_truncated", "stderr_truncated", "truncated")
     ):
         data.pop("output_artifacts")
@@ -527,7 +540,8 @@ class OrnithBackplane:
                 raise ValueError("transcription_url must point to a loopback audio transcription endpoint")
         self.transcription_url = transcription_url
         self.model = model
-        self.client = httpx.Client(base_url=url, timeout=90, trust_env=False, transport=transport)
+        # Multimodal prefill on a shared GPU can take longer than a short text request.
+        self.client = httpx.Client(base_url=url, timeout=httpx.Timeout(240, connect=5), trust_env=False, transport=transport)
         self.transport = transport
         self._cancel = ContextVar("ornith_cancel", default=None)
         self._progress = ContextVar("ornith_progress", default=None)
@@ -655,7 +669,7 @@ class OrnithBackplane:
         except (IndexError, KeyError, TypeError, AttributeError) as error:
             raise ValueError("invalid Ornith response") from error
 
-    def _recognize(self, pcm):
+    def _recognize(self, pcm, *, retry_empty=False):
         audio = _audio_part(pcm)
         try:
             message = self._chat([
@@ -667,15 +681,19 @@ class OrnithBackplane:
         except OrnithTokenLimit:
             evidence = {"valid": False}
         if not evidence["valid"]:
-            evidence = self._recover_acoustic_evidence(audio)
+            evidence = self._recover_acoustic_evidence(audio, reason="malformed")
+        elif retry_empty and pcm and not evidence["speech_transcript"]:
+            recovered = self._recover_acoustic_evidence(audio, reason="empty transcript")
+            if recovered["valid"] and recovered["speech_transcript"]:
+                evidence = recovered
         if not evidence["valid"]:
             raise InvalidAcousticEvidence("invalid Ornith acoustic evidence")
         if not evidence["speech_transcript"]:
             raise NoIntelligibleSpeech("no intelligible speech in Ornith acoustic evidence")
         return evidence
 
-    def _recover_acoustic_evidence(self, audio):
-        logging.getLogger(__name__).info("Retrying malformed acoustic evidence with constrained output")
+    def _recover_acoustic_evidence(self, audio, *, reason):
+        logging.getLogger(__name__).info("Retrying acoustic evidence with constrained output (%s)", reason)
         properties = {"speech_transcript": {"type": "string"}, "audio_observation": {"type": "string"}}
         try:
             message = self._chat([
@@ -715,7 +733,7 @@ class OrnithBackplane:
             turn.user_text = _spoken_extensions(text.strip())
             turn.pcm = b""
             return
-        evidence = self._recognize(turn.pcm)
+        evidence = self._recognize(turn.pcm, retry_empty=True)
         turn.user_text = _spoken_extensions(evidence["speech_transcript"])
         turn.audio_observation = evidence["audio_observation"]
         turn.pcm = b""
@@ -758,7 +776,8 @@ class OrnithBackplane:
         turn.visual_evidence, turn.visual_requires_tool = self._visual_observation(turn.image, turn.user_text)
         turn.image = None
 
-    def _final_answer(self, rendered, max_new_tokens, cancelled, *, failure_text, verified_browser=False):
+    def _final_answer(self, rendered, max_new_tokens, cancelled, *, failure_text, verified_browser=False,
+                      structured_speech=False):
         instruction = (
             "Use the tool results already returned for this request. "
             "Report an empty result or error accurately. Give a concise plain-text answer. "
@@ -770,6 +789,8 @@ class OrnithBackplane:
                 " The browser independently verified the destination. Report its title when requested. "
                 "Distinguish that completed step from any remaining steps."
             )
+        if verified_browser or structured_speech:
+            instruction += " Put only natural spoken words in reply. Use the filename instead of a full path unless asked for the path."
             options["response_format"] = {"type": "json_schema", "json_schema": {
                 "name": "spoken_tool_result", "strict": True, "schema": {
                     "type": "object", "additionalProperties": False,
@@ -781,10 +802,10 @@ class OrnithBackplane:
             if cancelled.is_set():
                 return None
             answer = self._decode(message, [])
-            if verified_browser:
+            if verified_browser or structured_speech:
                 reply = _arguments(answer.text).get("reply")
                 if not isinstance(reply, str):
-                    raise ValueError("missing spoken browser result")
+                    raise ValueError("missing spoken tool result")
                 answer = NativeAssistantTurn(reply.strip(), ())
             answer = validate_visible_turn(answer)
             if answer.text:
@@ -1026,6 +1047,7 @@ class OrnithBackplane:
         request = requests[-1] if requests else None
         turn_start = audio_index if audio_index is not None else next(
             (i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "user"), None)
+        rendered = _compact_screen_receipts(rendered)
         if shown := newest_screenshot(messages, turn_start):
             # Show the newest screenshot itself; earlier screenshots stay as their text receipts.
             after = shown[0] + 1
@@ -1033,7 +1055,8 @@ class OrnithBackplane:
                 after += 1
             rendered.insert(after, {"role": "user", _SCREEN_OBSERVATION: True, "content": [
                 {"type": "text", "text": "Screen after your last computer action. Continue the same request. "
-                 "To click a control with readable text, use the computer action click_text and put its exact visible label in text."},
+                 "Use exact visible labels or the coordinates returned by find_text for a target you can verify. "
+                 "Check focus before typing. If labels are unreadable, choose a visible control, a keyboard shortcut, or a closer view."},
                 image_part(shown[1]),
             ]})
         if (request and _DIRECT_DATE.fullmatch(request.strip().replace("’", "'").rstrip(" .?!"))
@@ -1344,13 +1367,15 @@ class OrnithBackplane:
                                       verified_browser=verified_browser)
         previous = [call for calls in rounds for call in calls]
 
+        def matching_calls(call):
+            return [entry for entry in previous if entry["function"] == {"name": call.name, "arguments": call.arguments}]
+
         def new_calls(proposed):
             novel = []
             for call in proposed:
                 if any(item.name == call.name and item.arguments == call.arguments for item in novel):
                     continue
-                matching = [entry for entry in previous
-                            if entry["function"] == {"name": call.name, "arguments": call.arguments}]
+                matching = matching_calls(call)
                 if (not matching or call.name == "shell" and any(call.arguments == arguments for _, arguments in pending)
                         or call.name == "computer" and _desktop_input_since(current, matching[-1]["id"])
                         or len(matching) == 1 and failed_calls.get(matching[0]["id"]) == "repeat_read_once"):
@@ -1358,11 +1383,15 @@ class OrnithBackplane:
             return novel
 
         novel = new_calls(turn.calls)
-        if turn.calls and not novel and any(call.name == "computer" for call in turn.calls):
+        if not novel and any(
+            call.name == "computer" or (call.name == "shell" and (matching := matching_calls(call))
+                                         and matching[-1]["id"] in failed_calls)
+            for call in turn.calls
+        ):
             alternative = self._structured_generation(_system_instruction(
-                rendered, "The proposed desktop action duplicates an earlier action and was not executed. "
-                "Use the current screen and receipts to choose a different useful tool action. "
-                "When the target is uncertain, locate it with a fresh observation before acting. "
+                rendered, "The proposed action duplicates an earlier action and did not run again. "
+                "Use the latest receipts to choose a different useful action. "
+                "If you're uncertain about a command's syntax or an interface target, inspect it before acting. "
                 "Give a final answer when the result is verified or a specific blocker remains.",
             ), allowed, max_new_tokens, cancelled, following_receipt=True)
             if alternative is None:
@@ -1380,7 +1409,7 @@ class OrnithBackplane:
                 return NativeAssistantTurn("", tuple(novel))
             return self._final_answer(rendered, max_new_tokens, cancelled,
                                       failure_text="I have a result, but couldn't express it as a spoken answer.",
-                                      verified_browser=verified_browser)
+                                      verified_browser=verified_browser, structured_speech=True)
         return NativeAssistantTurn(turn.text, tuple(novel))
 
     @staticmethod

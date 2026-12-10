@@ -347,6 +347,24 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(requests[1]["response_format"]["type"], "json_schema")
         self.assertTrue(all("tools" not in request and not request["cache_prompt"] for request in requests))
 
+    def test_empty_transcript_can_recover_with_acoustic_only_retry(self):
+        requests = []
+        responses = iter([
+            completion(content="<speech_transcript></speech_transcript><audio_observation>Noise</audio_observation>"),
+            completion(content='{"speech_transcript":"What is open?","audio_observation":""}'),
+        ])
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return next(responses)
+
+        turn = AudioTurn(b"\x01\x00" * 512)
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            model._perceive(turn)
+        self.assertEqual(turn.user_text, "What is open?")
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(all("tools" not in request and not request["cache_prompt"] for request in requests))
+
     def test_discovery_stays_available_and_duplicate_calls_finalize(self):
         payloads = []
 
