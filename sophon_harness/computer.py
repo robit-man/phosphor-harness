@@ -473,6 +473,26 @@ class Desktop:
             full = self.capture_full()
         return screen_text.find_text(self, query, full=full, region=self._window_region(window))
 
+    def find_click_label(self, label, *, space=None, window=None):
+        focus = focused_window(_run) if window and space != "screen" else None
+        if space != "screen" and (not window or focus and focus[0] == window):
+            try:
+                available = _focused_text({"label": label}, timeout=3)
+            except (ComputerError, ValueError):
+                available = []
+            if available:
+                if not self.screen[0]:
+                    self.capture_full()
+                visible = []
+                width, height = self.screen
+                for hit in available:
+                    if 0 <= hit["x"] < width and 0 <= hit["y"] < height:
+                        x, y = self.to_model((hit["x"], hit["y"]))
+                        visible.append({**hit, "x": x, "y": y})
+                if visible:
+                    return visible, len(visible)
+        return self.find_text(label, window=window)
+
     # Input ---------------------------------------------------------------------------------
     def to_model(self, point):
         return round(point[0] * self.scale), round(point[1] * self.scale)
@@ -682,7 +702,7 @@ def _execute(desktop, arguments):
         wanted = screen_text.label_key(label)
         if not wanted:
             raise ComputerError("click_text needs the visible label in text")
-        matches, total = desktop.find_text(label, window=arguments.get("window"))
+        matches, total = desktop.find_click_label(label, space=arguments.get("space"), window=arguments.get("window"))
         exact = [match for match in matches if not match.get("approximate")
                  and screen_text.label_key(match["text"]) == wanted]
         if len(exact) != 1 or total != len(matches):

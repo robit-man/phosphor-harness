@@ -1093,6 +1093,7 @@ class OrnithBackplane:
         turn_start = audio_index if audio_index is not None else next(
             (i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "user"), None)
         rendered = _compact_screen_receipts(rendered)
+        controls = []
         if shown := newest_screenshot(messages, turn_start):
             # Show the newest screenshot itself; earlier screenshots stay as their text receipts.
             after = shown[0] + 1
@@ -1444,11 +1445,20 @@ class OrnithBackplane:
                                          and matching[-1]["id"] in failed_calls)
             for call in turn.calls
         ):
+            recovery = rendered
+            instruction = ("The proposed action duplicates an earlier action and did not run again. "
+                           "Use the latest receipts to choose a different useful action. "
+                           "If you're uncertain about a command's syntax or an interface target, inspect it before acting. "
+                           "Give a final answer when the result is verified or a specific blocker remains.")
+            if shown and controls and any(call.name == "computer" and "x" in call.arguments and "y" in call.arguments
+                                          for call in turn.calls):
+                recovery = [item for item in rendered if not item.get(_SCREEN_OBSERVATION)]
+                measured = [{"color": hit["color"], "shape": hit["shape"], "click": hit["click"]} for hit in controls]
+                instruction += (" The earlier point did not advance the task. The latest focused view contains these "
+                                "measured regions. Select the one that matches the intended control or inspect it "
+                                "using locate_control. " + json.dumps(measured))
             alternative = self._structured_generation(_system_instruction(
-                rendered, "The proposed action duplicates an earlier action and did not run again. "
-                "Use the latest receipts to choose a different useful action. "
-                "If you're uncertain about a command's syntax or an interface target, inspect it before acting. "
-                "Give a final answer when the result is verified or a specific blocker remains.",
+                recovery, instruction,
             ), allowed, max_new_tokens, cancelled, following_receipt=True)
             if alternative is None:
                 return None

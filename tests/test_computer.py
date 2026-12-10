@@ -152,16 +152,30 @@ def test_obvious_argument_spellings_are_accepted():
 
 def test_click_text_requires_a_unique_exact_observation():
     desktop = mock.Mock()
-    desktop.find_text.return_value = ([{"text": "Advanced", "x": 42, "y": 64}], 1)
+    desktop.find_click_label.return_value = ([{"text": "Advanced", "x": 42, "y": 64}], 1)
     desktop.to_screen.return_value = (84, 128)
     assert computer._execute(desktop, {"action": "click_text", "text": "Advanced"}) == (84, 128)
     desktop.to_screen.assert_called_once_with(42, 64)
     desktop.click.assert_called_once_with("1", 1)
     desktop.click.reset_mock()
-    desktop.find_text.return_value = ([{"text": "Advanced", "x": 42, "y": 64}], 2)
+    desktop.find_click_label.return_value = ([{"text": "Advanced", "x": 42, "y": 64}], 2)
     with pytest.raises(computer.ComputerError, match="exactly one"):
         computer._execute(desktop, {"action": "click_text", "text": "Advanced"})
     desktop.click.assert_not_called()
+
+
+def test_click_label_uses_focused_accessibility_coordinates(monkeypatch):
+    desktop = computer.Desktop()
+    desktop.screen = (1920, 1080)
+    desktop.scale = 0.5
+    fallback = mock.Mock(return_value=([], 0))
+    monkeypatch.setattr(desktop, "find_text", fallback)
+    monkeypatch.setattr(computer, "_focused_text", lambda *_args, **_kwargs: [{"text": "Open", "x": 1600, "y": 600}])
+
+    assert desktop.find_click_label("Open") == ([{"text": "Open", "x": 800, "y": 300}], 1)
+    fallback.assert_not_called()
+    assert desktop.find_click_label("Open", space="screen") == ([], 0)
+    fallback.assert_called_once_with("Open", window=None)
 
 
 def test_click_text_handles_ocr_word_breaks(monkeypatch):

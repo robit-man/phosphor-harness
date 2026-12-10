@@ -10,7 +10,7 @@ MAX_TEXT = 16_000
 MAX_NODES = 500
 
 
-def editor(atspi):
+def active_windows(atspi):
     desktop = atspi.get_desktop(0)
     active = []
     for index in range(desktop.get_child_count()):
@@ -21,6 +21,11 @@ def editor(atspi):
             window = app.get_child_at_index(child)
             if window is not None and window.get_state_set().contains(atspi.StateType.ACTIVE):
                 active.append(window)
+    return active
+
+
+def editor(atspi):
+    active = active_windows(atspi)
     if len(active) != 1:
         raise RuntimeError("Focus one window before inspecting its editable text.")
     pending = deque(active)
@@ -75,6 +80,37 @@ def inspect(atspi, selection):
     return {"window": window.get_name(), "focused": True, "selected_text": selection, "start": start, "end": end}
 
 
+def labeled_controls(atspi, label):
+    windows = active_windows(atspi)
+    if len(windows) != 1:
+        return []
+    normalized = " ".join(label.casefold().split())
+    pending = deque(windows)
+    matches = []
+    for _ in range(MAX_NODES):
+        if not pending:
+            return matches
+        node = pending.popleft()
+        if node is None:
+            continue
+        state = node.get_state_set()
+        if not state.contains(atspi.StateType.SHOWING):
+            continue
+        name = node.get_name() or ""
+        if state.contains(atspi.StateType.SENSITIVE) and " ".join(name.casefold().split()) == normalized:
+            action = node.get_action_iface()
+            component = node.get_component_iface()
+            if action is not None and component is not None:
+                names = {action.get_action_name(i).casefold() for i in range(action.get_n_actions())}
+                if names & {"click", "press", "activate", "toggle"}:
+                    box = component.get_extents(atspi.CoordType.SCREEN)
+                    if box.width > 0 and box.height > 0:
+                        matches.append({"text": name, "x": box.x + box.width // 2, "y": box.y + box.height // 2})
+        remaining = max(0, MAX_NODES - len(pending))
+        pending.extend(node.get_child_at_index(i) for i in range(min(remaining, node.get_child_count())))
+    return [] if pending else matches
+
+
 def main():
     try:
         import gi
@@ -85,7 +121,8 @@ def main():
     Atspi.set_timeout(700, 700)
     try:
         selection = json.load(sys.stdin)
-        print(json.dumps(inspect(Atspi, selection), ensure_ascii=False))
+        result = labeled_controls(Atspi, selection["label"]) if isinstance(selection, dict) else inspect(Atspi, selection)
+        print(json.dumps(result, ensure_ascii=False))
     except (GLib.Error, RuntimeError, ValueError) as error:
         sys.exit(str(error))
 
