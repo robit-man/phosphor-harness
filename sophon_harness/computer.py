@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import desktop_capture, screen_text
 from .computer_errors import ComputerError
+from .desktop_controls import desktop_control
 
 SCREENSHOT_EDGE = 1280
 ZOOM_EDGE = 1024
@@ -30,6 +31,21 @@ MAX_STEPS = 24
 _BUTTONS = {"left_click": ("1", 1), "right_click": ("3", 1), "middle_click": ("2", 1),
             "double_click": ("1", 2), "triple_click": ("1", 3)}
 _SCROLL = {"up": "4", "down": "5", "left": "6", "right": "7"}
+_SYSTEM_KEYS = {
+    "xf86audionext": "media_next", "xf86audioprev": "media_previous", "xf86audioplay": "media_toggle",
+    "xf86audiopause": "media_pause", "xf86audiostop": "media_stop", "xf86audiomute": "mute_toggle",
+    "xf86audioraisevolume": "volume_up", "xf86audiolowervolume": "volume_down",
+    "xf86monbrightnessup": "brightness_up", "xf86monbrightnessdown": "brightness_down",
+}
+_LINUX_KEYS = {
+    "escape": 1, "backspace": 14, "tab": 15, "return": 28, "enter": 28, "ctrl": 29, "control": 29,
+    "shift": 42, "alt": 56, "space": 57, "caps_lock": 58, "f11": 87, "f12": 88, "home": 102,
+    "up": 103, "page_up": 104, "left": 105, "right": 106, "end": 107, "down": 108, "page_down": 109,
+    "insert": 110, "delete": 111, "super": 125,
+    **{f"f{number}": 58 + number for number in range(1, 11)},
+    **dict(zip("1234567890", range(2, 12))), **dict(zip("qwertyuiop", range(16, 26))),
+    **dict(zip("asdfghjkl", range(30, 39))), **dict(zip("zxcvbnm", range(44, 51))),
+}
 
 COMPUTER_TOOL = {
     "type": "function",
@@ -43,7 +59,7 @@ COMPUTER_TOOL = {
             "that cells path instead of x and y. click_text clicks a unique visible label using the text argument. "
             "find_text reads the screen and returns pixel positions for visible text matches. Pass steps to run "
             "several actions in order with one screenshot at the end, e.g. ctrl+l, type a URL, Return, wait. "
-            "key takes xdotool names such as Return, ctrl+l, Page_Down, End, alt+Left, super. type enters "
+            "key takes names such as F1 through F12, Return, ctrl+l, Page_Down, End, alt+Left, super. type enters "
             "literal text."
         ),
         "parameters": {
@@ -290,8 +306,29 @@ class Desktop:
 
     def key(self, keys, *, hold_s=None):
         names = keys.split()
-        if _wayland():
-            raise ComputerError("key names need xdotool; on Wayland use type, or install an X11 session")
+        if hold_s is None and len(names) == 1 and (action := _SYSTEM_KEYS.get(names[0].casefold())):
+            result = desktop_control({"action": action})
+            if not (result.get("ok") and result.get("effect_verified")):
+                raise ComputerError(result.get("message") or "The desktop did not confirm the requested key's effect.")
+            return
+        env = _display_env()
+        if _wayland() or desktop_capture.wayland_session(env) and env.get("YDOTOOL_SOCKET"):
+            try:
+                chords = [[_LINUX_KEYS[key.casefold()] for key in name.split("+")] for name in names]
+            except KeyError as error:
+                raise ComputerError(f"This Wayland keyboard backend does not recognize {error.args[0]}.") from None
+            for chord in chords:
+                pressed = [f"{code}:1" for code in chord]
+                released = [f"{code}:0" for code in reversed(chord)]
+                if hold_s is None:
+                    _run("ydotool", "key", *pressed, *released)
+                else:
+                    try:
+                        _run("ydotool", "key", *pressed)
+                        time.sleep(hold_s)
+                    finally:
+                        _run("ydotool", "key", *released)
+            return
         if hold_s is None:
             _run("xdotool", "key", "--delay", "40", *names)
         else:

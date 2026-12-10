@@ -62,6 +62,8 @@ On X11, capture uses `scrot` or ImageMagick. On Wayland, it uses GNOME Screensho
 
 Input uses `xdotool` for X11 and XWayland clients. Pure Wayland sessions can use `ydotool` for pointer and text input where the user session permits it. Install `tesseract-ocr` to locate visible labels with `find_text` or click a unique exact label with `click_text`. Set `PHOSPHOR_COMPUTER_DISPLAY` to target a specific X display, such as an Xvfb desktop.
 
+`computer` sends F1–F12 and application shortcuts to the current keyboard backend. For native Wayland keyboard input, configure a permitted `ydotool` socket and set `YDOTOOL_SOCKET` in the service environment. The `desktop_controls` tool handles media transport through MPRIS, brightness through GNOME or `brightnessctl`, and output volume through `wpctl` or `pactl`. The corresponding `XF86` media, volume, and screen brightness key names use those same session controls. Physical Fn-layer behavior depends on the keyboard firmware.
+
 ### Learned browser skills
 
 Phosphor can learn a procedure for following a named link on the current Chrome page. A demonstration must inspect the page, click a link observed in that inspection, and reach the stated same-site destination. Phosphor takes a second browser snapshot to verify the destination independently. Two settled turns with distinct source and destination pages activate the procedure as a native tool. Later turns can use it with one model tool call.

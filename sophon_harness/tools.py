@@ -14,6 +14,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from .bluetooth import BLUETOOTH_SCAN_TOOL, bluetooth_observation
+from .desktop_controls import DESKTOP_CONTROL_TOOL, desktop_control
 from .learned_skills import BrowserLearningTurn, FOLLOW_LINK, FOLLOW_LINK_SCHEMA, SkillStore, follow_link
 from .speak_thinking import SPEAK_THINKING_TOOL, TOOL_NAME as THINKING_TOOL
 from .news import NEWS_TOOL, get_headlines
@@ -26,7 +27,7 @@ CORE_TOOLS = (
     "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
     "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
     "browser_interact", "scan_bluetooth_devices", FOLLOW_LINK,
-    THINKING_TOOL, "computer",
+    THINKING_TOOL, "computer", "desktop_controls",
 )
 # None leaves native tool use unbounded: a turn ends when the model answers or is cancelled.
 VOICE_TOOL_ROUNDS = None
@@ -240,6 +241,7 @@ class PortalTools:
         tools.setdefault("regex_build", REGEX_BUILD_TOOL)
         if display_available():
             tools.setdefault("computer", COMPUTER_TOOL)
+            tools.setdefault("desktop_controls", DESKTOP_CONTROL_TOOL)
         if "workspace_file" in tools:
             tools.setdefault("regex_example", REGEX_EXAMPLE_TOOL)
             tools.setdefault("regex_infer_fields", REGEX_FIELDS_TOOL)
@@ -347,6 +349,8 @@ class PortalTools:
             return get_headlines(arguments)
         if name == "computer":
             return run_computer(arguments)
+        if name == "desktop_controls":
+            return desktop_control(arguments)
         if name == THINKING_TOOL:
             try:
                 return self._request("POST", "/api/harness/speak-thinking", json=arguments, timeout=4)
