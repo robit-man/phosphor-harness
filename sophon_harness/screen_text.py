@@ -71,12 +71,13 @@ def visible_text(desktop, full, limit_chars=3000):
         used += len(line) + 1
     return summary
 
-def find_text(desktop, query, limit=12):
+def find_text(desktop, query, limit=12, *, full=None):
     """Locate visible text in screen pixels with Tesseract OCR."""
     wanted = " ".join(query.lower().split())
     if not wanted:
         raise ComputerError("find_text needs text")
-    full = desktop.capture_full()
+    if full is None:
+        full = desktop.capture_full()
     lines = ocr_lines(full)
     size = len(wanted.split())
     matches = []

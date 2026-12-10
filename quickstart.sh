@@ -179,11 +179,17 @@ if [[ "$prepare" == no ]] && ! /usr/bin/python3 -c \
     'import gi; gi.require_version("Gtk", "3.0"); gi.require_version("AyatanaAppIndicator3", "0.1")' 2>/dev/null; then
     packages+=(python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1)
 fi
-# Computer use needs screen capture, input and OCR programs. Upgrades never add system packages.
+# Install desktop helpers during initial setup. Upgrades use the available helpers or desktop portal.
 if [[ "$prepare" == no && "$upgrade" != yes ]]; then
     for requirement in xdotool:xdotool scrot:scrot tesseract:tesseract-ocr; do
         need "${requirement%%:*}" || packages+=("${requirement#*:}")
     done
+    desktop=${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}
+    if [[ -n "${WAYLAND_DISPLAY:-}" || "${XDG_SESSION_TYPE:-}" == wayland ]] &&
+        [[ ":${desktop,,}:" == *:gnome* ]] && ! need gnome-screenshot &&
+        need apt-cache && apt-cache show gnome-screenshot >/dev/null 2>&1; then
+        packages+=(gnome-screenshot)
+    fi
 fi
 if (( ${#packages[@]} )); then
     need apt-get && need sudo || fail "install missing system packages: ${packages[*]}"

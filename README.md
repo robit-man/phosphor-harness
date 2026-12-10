@@ -58,7 +58,9 @@ Three actions make navigation fast and precise:
 - `grid` splits the screen into numbered cells, 3 by 3 or quadrants, and returns the chosen cell enlarged. The model can zoom again with a longer cell path and then click that path, so a small target takes a few steps.
 - `steps` chains several actions into one call with one screenshot at the end, such as focusing the address bar, typing a URL, pressing Return and waiting.
 
-Input runs through `xdotool` on X11, or `ydotool` on Wayland. Screenshots use `scrot`, `grim`, ImageMagick or GNOME Screenshot. Install `tesseract-ocr` for `find_text`. Screenshots are kept privately under `state/screenshots/`, and the newest 40 are retained. Set `PHOSPHOR_COMPUTER_DISPLAY` to give the model a different X display, such as an Xvfb desktop, instead of your own screen.
+On X11, capture uses `scrot` or ImageMagick. On Wayland, it uses GNOME Screenshot on GNOME, Spectacle on Plasma, or `grim` where the compositor supports it. The XDG Screenshot portal is the Wayland fallback and may request your approval. A failed or black capture returns a tool error. Phosphor keeps its newest 40 screenshots under `state/screenshots/`.
+
+Input uses `xdotool` for X11 and XWayland clients. Pure Wayland sessions can use `ydotool` for pointer and text input where the user session permits it. Install `tesseract-ocr` for `find_text`. Set `PHOSPHOR_COMPUTER_DISPLAY` to target a specific X display, such as an Xvfb desktop.
 
 ### Learned browser skills
 

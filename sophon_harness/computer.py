@@ -11,11 +11,10 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 
-from . import screen_text
+from . import desktop_capture, screen_text
 from .computer_errors import ComputerError
 
 SCREENSHOT_EDGE = 1280
@@ -87,6 +86,7 @@ def _display_env() -> dict:
     env = dict(os.environ)
     if target := os.environ.get("PHOSPHOR_COMPUTER_DISPLAY"):
         env["DISPLAY"] = target
+        env["XDG_SESSION_TYPE"] = "x11"
         env.pop("WAYLAND_DISPLAY", None)
         if authority := os.environ.get("PHOSPHOR_COMPUTER_XAUTHORITY"):
             env["XAUTHORITY"] = authority
@@ -97,7 +97,7 @@ def _display_env() -> dict:
 
 def display_available() -> bool:
     env = _display_env()
-    return bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+    return bool(env.get("DISPLAY") or desktop_capture.wayland_session(env))
 
 
 def _state_dir() -> Path:
@@ -124,7 +124,8 @@ def _run(*command, input_text=None, timeout=15):
 
 
 def _wayland() -> bool:
-    return bool(_display_env().get("WAYLAND_DISPLAY")) and not shutil.which("xdotool")
+    env = _display_env()
+    return desktop_capture.wayland_session(env) and not (env.get("DISPLAY") and shutil.which("xdotool"))
 
 
 class Desktop:
@@ -136,25 +137,7 @@ class Desktop:
 
     # Capture -------------------------------------------------------------------------------
     def _capture(self):
-        from PIL import Image
-
-        handle, raw = tempfile.mkstemp(suffix=".png", dir=_state_dir())
-        os.close(handle)
-        try:
-            if _display_env().get("WAYLAND_DISPLAY") and shutil.which("grim"):
-                _run("grim", raw)
-            elif shutil.which("scrot"):
-                _run("scrot", "--overwrite", "--pointer", raw)
-            elif shutil.which("import"):
-                _run("import", "-window", "root", raw)
-            elif shutil.which("gnome-screenshot"):
-                _run("gnome-screenshot", "-f", raw)
-            else:
-                raise ComputerError("no screenshot program found: install scrot, grim or ImageMagick")
-            with Image.open(raw) as image:
-                return image.convert("RGB")
-        finally:
-            os.unlink(raw)
+        return desktop_capture.capture(_display_env(), _state_dir())
 
     def capture_full(self):
         """Capture the screen at full resolution and update the screenshot scale."""
@@ -181,10 +164,12 @@ class Desktop:
             old.unlink(missing_ok=True)
         return path
 
-    def screenshot(self, with_text=True):
+    def screenshot(self, with_text=True, *, full=None):
         from PIL import Image, ImageDraw
 
-        image = full = self._capture()
+        if full is None:
+            full = self._capture()
+        image = full
         self.screen = image.size
         self.scale = min(1.0, SCREENSHOT_EDGE / max(image.size))
         try:
@@ -253,8 +238,8 @@ class Desktop:
     def visible_text(self, full):
         return screen_text.visible_text(self, full)
 
-    def find_text(self, query):
-        return screen_text.find_text(self, query)
+    def find_text(self, query, *, full=None):
+        return screen_text.find_text(self, query, full=full)
 
     # Input ---------------------------------------------------------------------------------
     def to_model(self, point):
@@ -449,8 +434,9 @@ def run_computer(arguments: dict) -> dict:
                     raise ComputerError("find_text must be the last step")
                 if number:
                     time.sleep(SETTLE_S)
-                matches, total = desktop.find_text(step.get("text") or "")
-                shot = desktop.screenshot(with_text=False)
+                full = desktop.capture_full()
+                matches, total = desktop.find_text(step.get("text") or "", full=full)
+                shot = desktop.screenshot(with_text=False, full=full)
                 return {"ok": True, "action": action, "completed_steps": done, "query": step.get("text"),
                         "matches": matches, "match_count": total, "screenshot": shot}
             point = _execute(desktop, step)
@@ -464,6 +450,10 @@ def run_computer(arguments: dict) -> dict:
         elif done and "at" in done[0]:
             receipt["at"] = done[0]["at"]
         return receipt
+    except desktop_capture.ScreenshotError as error:
+        return {"ok": False, "error": "computer_capture_failed",
+                "completed_steps": [step for step in done if step["action"] != "screenshot"],
+                "message": str(error), "next": "Request a fresh screenshot once capture is available."}
     except (ComputerError, TypeError, ValueError) as error:
         failure = {"ok": False, "error": "computer_action_failed", "completed_steps": done,
                    "failed_step": len(done) + 1, "message": str(error),
