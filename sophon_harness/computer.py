@@ -651,7 +651,7 @@ def _execute(desktop, arguments):
                  and screen_text.label_key(match["text"]) == wanted]
         if len(exact) != 1 or total != len(matches):
             raise ComputerError("No click was sent. click_text needs exactly one visible match. "
-                                "If a candidate matches the target on screen, click its x and y. You can also scope the "
+                                "If a candidate matches the target on screen, call left_click with its x and y. You can also scope the "
                                 "search to a window, zoom with grid, or use a keyboard shortcut.",
                                 cause="label_not_unique" if exact else "label_not_found", matches=matches)
         point = desktop.to_screen(exact[0]["x"], exact[0]["y"])
@@ -769,7 +769,7 @@ def run_computer(arguments: dict) -> dict:
                            "Nothing after the failed step ran. Inspect the screen and fix that action or choose another route.",
                            message=str(error), cause=getattr(error, "cause", "invalid_action"))
         if getattr(error, "matches", None):
-            failure["matches"] = error.matches
+            failure["matches"] = [{key: value for key, value in match.items() if key != "box"} for match in error.matches]
         try:
             failure["screenshot"] = desktop.screenshot(with_text=False)
         except ComputerError:

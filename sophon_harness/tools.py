@@ -604,6 +604,10 @@ class PortalTools:
 
         def dispatch(call, cancelled):
             request = getattr(media, "user_text", None) or messages[-1].get("content", "")
+            if (not cancelled.is_set() and call.name == "desktop_controls" and call.arguments.get("action") == "media_open_link"
+                    and not browser_learning.grounded_navigation(call.arguments.get("url"), request)):
+                return NativeToolResult(call, "error", {"error": "media_link_unverified", "retry_mode": "correct_arguments",
+                                                        "message": "Supply the exact link from a web search or the user's request."})
             if call.name == "request_camera_view":
                 return self._camera_result(call, observe, lambda: request, cancelled)
             result = self.dispatch(call, cancelled, learning=browser_learning)

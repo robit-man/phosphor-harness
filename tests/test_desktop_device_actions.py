@@ -69,6 +69,18 @@ def test_media_shuffle_reads_back_the_requested_state(monkeypatch):
     send.assert_called_once_with("set-property", service, controls.MEDIA_PATH, controls.PLAYER, "Shuffle", "b", "true")
 
 
+def test_catalog_link_opens_through_the_selected_players_matching_scheme(monkeypatch):
+    send = Mock(side_effect=[controls.MEDIA + ".jukebox", ""])
+    monkeypatch.setattr(controls, "_run", send)
+    monkeypatch.setattr(controls, "_property", lambda *args: {
+        "Identity": "Jukebox", "Metadata": {}, "PlaybackStatus": "Paused", "SupportedUriSchemes": ["jukebox"],
+    }[args[-1]])
+    result = controls.desktop_control({"action": "media_open_link", "player": "Jukebox",
+                                       "url": "https://catalog.jukebox.example/collection/abc123"})
+    assert result["launch_requested"]
+    send.assert_called_with("gio", "open", "jukebox:collection:abc123")
+
+
 def test_short_audio_file_uses_the_current_sink_and_fails_on_playback_error(monkeypatch, tmp_path):
     source = tmp_path / "clip.wav"
     source.touch()

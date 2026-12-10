@@ -64,6 +64,10 @@ _ACTION_GUIDANCE = (
     "For conversation or questions that need no action, reply directly."
 )
 _SCREEN_OBSERVATION = "_phosphor_screen_observation"
+_DESKTOP_QUERIES = frozenset({"media_status", "window_status", "capabilities", "audio_info",
+                              "brightness_status", "keyboard_brightness_status", "volume_status"})
+_TAGGED_CALL = re.compile(r"<tool_call>\s*<function=([A-Za-z0-9_.-]+)>(.*?)</function>\s*</tool_call>", re.S)
+_TAGGED_PARAMETER = re.compile(r"<parameter=([A-Za-z0-9_]+)>\r?\n(.*?)\r?\n</parameter>", re.S)
 _REASONING_SETTING_GUIDANCE = (
     "This voice interface can play the local model's live reasoning through a separate channel. "
     "Requests to make that stream audible or available are requests about a supported device setting. "
@@ -358,10 +362,15 @@ def _desktop_input_since(messages, call_id):
         if message.get("tool_call_id") == call_id:
             settled = True
             continue
-        if not settled or message.get("name") != "computer":
+        if not settled or message.get("name") not in {"computer", "desktop_controls"}:
             continue
         envelope = json.loads(message["content"])
         data = envelope.get("data") or {}
+        if message["name"] == "desktop_controls":
+            if (envelope.get("status") == "ok" and data.get("action") not in _DESKTOP_QUERIES
+                    and (data.get("effect_verified") is True or data.get("launch_requested") is True)):
+                return True
+            continue
         actions = {step.get("action") for step in data.get("completed_steps", [])}
         if envelope.get("status") == "ok":
             actions.add(data.get("action"))
@@ -1383,15 +1392,16 @@ class OrnithBackplane:
                 if any(item.name == call.name and item.arguments == call.arguments for item in novel):
                     continue
                 matching = matching_calls(call)
+                desktop_read = call.name == "desktop_controls" and call.arguments.get("action") in _DESKTOP_QUERIES
                 if (not matching or call.name == "shell" and any(call.arguments == arguments for _, arguments in pending)
-                        or call.name == "computer" and _desktop_input_since(current, matching[-1]["id"])
+                        or (call.name == "computer" or desktop_read) and _desktop_input_since(current, matching[-1]["id"])
                         or len(matching) == 1 and failed_calls.get(matching[0]["id"]) == "repeat_read_once"):
                     novel.append(call)
             return novel
 
         novel = new_calls(turn.calls)
         if not novel and any(
-            call.name == "computer" or (call.name == "shell" and (matching := matching_calls(call))
+            call.name in {"computer", "desktop_controls"} or (call.name == "shell" and (matching := matching_calls(call))
                                          and matching[-1]["id"] in failed_calls)
             for call in turn.calls
         ):
@@ -1421,13 +1431,13 @@ class OrnithBackplane:
 
     @staticmethod
     def _decode(message, allowed):
-        names = {item["function"]["name"] for item in allowed}
+        schemas = {item["function"]["name"]: item["function"]["parameters"] for item in allowed}
         calls = []
         for call in message.get("tool_calls") or []:
             try:
                 function = call["function"]
                 name, identifier = function["name"], call["id"]
-                if (call.get("type") != "function" or name not in names
+                if (call.get("type") != "function" or name not in schemas
                         or not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", identifier)):
                     raise ValueError("invalid or unavailable Ornith tool call")
                 calls.append(NativeToolCall(identifier, name, _arguments(function["arguments"])))
@@ -1436,4 +1446,38 @@ class OrnithBackplane:
         content = message.get("content")
         if content is not None and not isinstance(content, str):
             raise ValueError("invalid Ornith assistant content")
+        if not calls and content and "<tool_call>" in content:
+            return OrnithBackplane._decode_tagged(content, schemas)
         return NativeAssistantTurn((content or "").strip(), tuple(calls))
+
+    @staticmethod
+    def _decode_tagged(content, schemas):
+        # The local chat parser can return its native serialization as content. Decode only a
+        # complete trailing call sequence, and let the same allowlist and schema checks validate it.
+        start = content.index("<tool_call>")
+        remaining = content[start:].strip()
+        calls = []
+        while remaining:
+            match = _TAGGED_CALL.match(remaining)
+            if match is None or match[1] not in schemas:
+                raise ValueError("emit a complete native call to an available tool")
+            name, parameters = match.groups()
+            properties = schemas[name].get("properties", {})
+            arguments = {}
+            parameters = parameters.strip()
+            while parameters:
+                parameter = _TAGGED_PARAMETER.match(parameters)
+                if parameter is None or parameter[1] in arguments:
+                    raise ValueError("emit complete, unique native tool parameters")
+                field, raw = parameter.groups()
+                value = raw
+                if properties.get(field, {}).get("type") != "string":
+                    try:
+                        value = json.loads(raw)
+                    except json.JSONDecodeError:
+                        pass
+                arguments[field] = value
+                parameters = parameters[parameter.end():].strip()
+            calls.append(NativeToolCall(uuid4().hex, name, arguments))
+            remaining = remaining[match.end():].strip()
+        return NativeAssistantTurn(content[:start].strip(), tuple(calls))

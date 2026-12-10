@@ -40,6 +40,38 @@ class OrnithTests(unittest.TestCase):
         messages.append(NativeToolResult(move, "ok", {"action": "key"}).as_message())
         self.assertTrue(_desktop_input_since(messages, first.id))
 
+    def test_playback_status_can_be_read_again_after_opening_a_desktop_item(self):
+        from sophon_harness.desktop_controls import DESKTOP_CONTROL_TOOL
+        from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+
+        status = NativeToolCall("before", "desktop_controls", {"action": "media_status"})
+        launched = NativeToolCall("launch", "desktop_controls", {"action": "media_open_link", "url": "https://catalog.example/item/abc"})
+        messages = [
+            {"role": "user", "content": "Open the requested item, then check playback."},
+            NativeAssistantTurn("", (status,)).as_message(),
+            NativeToolResult(status, "ok", {"players": []}).as_message(),
+            NativeAssistantTurn("", (launched,)).as_message(),
+            NativeToolResult(launched, "ok", {"action": "media_open_link", "launch_requested": True}).as_message(),
+        ]
+        result = completion(finish="tool_calls", calls=[{"id": "after", "type": "function", "function": {
+            "name": "desktop_controls", "arguments": '{"action":"media_status"}',
+        }}])
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(lambda _: result)) as model:
+            turn = model.complete_turn(messages, tools=[DESKTOP_CONTROL_TOOL], max_new_tokens=160, cancelled=Event())
+        self.assertEqual(turn.calls[0].arguments, status.arguments)
+
+    def test_complete_native_serialization_is_decoded_without_rewriting_arguments(self):
+        from sophon_harness.computer import COMPUTER_TOOL
+
+        reply = ("I can select the control.\n<tool_call>\n<function=computer>\n<parameter=action>\nleft_click\n"
+                 "</parameter>\n<parameter=x>\n86\n</parameter>\n<parameter=y>\n216\n</parameter>\n"
+                 "</function>\n</tool_call>")
+        turn = OrnithBackplane._decode({"content": reply}, [COMPUTER_TOOL])
+        self.assertEqual(turn.text, "I can select the control.")
+        self.assertEqual(turn.calls[0].arguments, {"action": "left_click", "x": 86, "y": 216})
+        with self.assertRaisesRegex(ValueError, "available tool"):
+            OrnithBackplane._decode({"content": reply}, [])
+
     def test_verified_browser_result_recovers_from_repeated_navigation(self):
         from sophon_harness.learned_skills import FOLLOW_LINK, FOLLOW_LINK_SCHEMA
         from training_suite.models.native_turn import NativeToolCall

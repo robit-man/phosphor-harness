@@ -13,6 +13,7 @@ import subprocess
 import sys
 from tempfile import NamedTemporaryFile, mkdtemp
 import time
+from urllib.parse import urlsplit
 import wave
 
 from .computer_errors import ComputerError
@@ -33,7 +34,7 @@ MEDIA_METHODS = {"media_play": ("Play", "CanPlay"), "media_pause": ("Pause", "Ca
                  "media_next": ("Next", "CanGoNext"), "media_previous": ("Previous", "CanGoPrevious"),
                  "media_toggle": ("PlayPause", "CanControl"), "media_stop": ("Stop", "CanControl")}
 KEYBOARD_ACTIONS = tuple("keyboard_brightness_" + suffix for suffix in ("status", "up", "down", "set", "toggle"))
-ACTIONS = (*MEDIA_METHODS, "media_status", "media_shuffle", "audio_generate", "audio_info", "audio_play",
+ACTIONS = (*MEDIA_METHODS, "media_status", "media_shuffle", "media_open_link", "audio_generate", "audio_info", "audio_play",
            "window_status", "window_focus", "window_place", "window_close",
            "capabilities",
            *KEYBOARD_ACTIONS,
@@ -47,6 +48,8 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
                    "Use media_next to skip a track, media_previous to go back, and media_play or media_pause for playback. "
                    "Use media_status for the current track, album, playback, and shuffle state. "
                    "Use media_shuffle with enabled true or false. An optional player name selects an app. "
+                   "Use media_open_link to open a catalog page obtained from web_search in a compatible desktop player. "
+                   "Supply the observed URL and the player name, then verify the opened item in the app. "
                    "Use audio_generate to create a new mono WAV tone at a specified frequency and duration. "
                    "If no destination was requested, omit path and use the new file path from its receipt. "
                    "Use audio_info to read the duration and format of a local audio file. Use audio_play to play a short "
@@ -59,6 +62,7 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
         "action": {"type": "string", "enum": list(ACTIONS)},
         "player": {"type": "string", "maxLength": 128, "description": "Optional media player name from media_status."},
         "enabled": {"type": "boolean", "description": "Requested shuffle state for media_shuffle."},
+        "url": {"type": "string", "maxLength": 4096, "description": "Observed HTTPS catalog link for media_open_link."},
         "path": {"type": "string", "maxLength": 4096, "description": "Optional absolute WAV destination for audio_generate. Required for audio_info and audio_play."},
         "frequency_hz": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 24000,
                          "description": "Frequency of the generated tone in hertz."},
@@ -165,7 +169,7 @@ def _now_playing(service):
             "playback": _property(service, MEDIA_PATH, PLAYER, "PlaybackStatus")}
 
 
-def _media(action, requested, enabled):
+def _media(action, requested, enabled, url=None):
     listed = _run("busctl", "--user", "--timeout=3s", "--no-pager", "--no-legend", "list")
     services = {line.split()[0] for line in listed.splitlines() if line.strip()}
     players = {}
@@ -200,6 +204,21 @@ def _media(action, requested, enabled):
     before = players[service]
     if action == "media_status":
         return {"ok": True, **before}
+    if action == "media_open_link":
+        page = urlsplit(url)
+        parts = page.path.strip("/").split("/")
+        if (page.scheme != "https" or not page.hostname or page.username is not None or page.port is not None
+                or len(parts) != 2 or not all(re.fullmatch(r"[A-Za-z0-9_-]+", part) for part in parts)):
+            raise DesktopControlError("Use a catalog link with a type and item identifier in its path.")
+        schemes = _property(service, MEDIA_PATH, MEDIA, "SupportedUriSchemes")
+        matching = set(schemes) & set(page.hostname.split("."))
+        matching -= {"http", "https", "file", "data", "javascript"}
+        if len(matching) != 1:
+            raise DesktopControlError("This catalog link does not match a native URI scheme reported by the selected player.")
+        scheme = next(iter(matching))
+        _run("gio", "open", ":".join([scheme, *parts]))
+        return {"ok": True, "action": action, "player": before["player"], "url": url, "launch_requested": True,
+                "next": "Inspect the opened item in the player and verify its playback separately."}
     if action == "media_shuffle":
         if before["shuffle"] is None or not _property(service, MEDIA_PATH, PLAYER, "CanControl"):
             return {"ok": False, "error": "media_shuffle_unavailable", **before,
@@ -381,8 +400,10 @@ def desktop_control(arguments, *, tool_timeout=35):
     quadrant = arguments.get("quadrant")
     device = arguments.get("device")
     filename = arguments.get("path")
+    url = arguments.get("url")
     if (action not in ACTIONS or action.endswith("_set") and (type(level) is not int or not 0 <= level <= 100)
             or action == "media_shuffle" and type(enabled) is not bool
+            or action == "media_open_link" and (not isinstance(url, str) or not url)
             or action in {"audio_info", "audio_play"} and (not isinstance(filename, str) or not filename)
             or action == "audio_generate" and filename is not None and (not isinstance(filename, str) or not filename)
             or action in {"window_focus", "window_place", "window_close"} and not window
@@ -401,7 +422,7 @@ def desktop_control(arguments, *, tool_timeout=35):
 
             return manage_window(action, window.strip() if window else None, quadrant, run_input)
         if action.startswith("media_"):
-            return _media(action, player.strip() if player else None, enabled)
+            return _media(action, player.strip() if player else None, enabled, url)
         if action == "audio_generate":
             return _generate_tone(filename, arguments.get("frequency_hz"), arguments.get("duration_seconds"))
         if action in {"audio_info", "audio_play"}:

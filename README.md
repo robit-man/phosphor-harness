@@ -66,6 +66,8 @@ Use `computer` for clicks, Tab focus, F1–F12, and shortcuts such as `Ctrl+L` a
 
 The `desktop_controls` tool reads album, artist, playback, and shuffle state and can control playback and shuffle through MPRIS. `audio_generate` creates a constant-frequency WAV at the requested duration and reports its path. `audio_info` reads a local file's format and duration. `audio_play` plays a short file once on the current speaker at unity stream gain and waits for playback to complete. X11 and XWayland window actions use EWMH and verify focus, placement, and graceful close requests. `window_status` also reports active GNOME tiling bindings when available. `capabilities` lists the system controls it can see, including keyboard backlights exposed through UPower or the Linux LED subsystem. Display brightness uses GNOME or `brightnessctl`, and output volume uses `wpctl` or `pactl`. The corresponding `XF86` keys use those same controls. Physical Fn-layer behavior depends on the keyboard firmware.
 
+`media_open_link` opens a catalog link supplied in the current request or found by a search tool. It uses a compatible native URI scheme reported by the desktop player. The model checks the opened item and playback in subsequent actions.
+
 `workspace_file` supports verified byte-for-byte copies and SHA-256 checksums when the shell executor is available. An exact existing destination can be reused.
 
 ### Learned browser skills
