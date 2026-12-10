@@ -4,13 +4,13 @@ import json
 import sys
 
 
-def applications(gio, action, selector, content_type):
+def applications(gio, spawn_flags, action, selector, content_type):
     if action == "application_open":
         app = gio.DesktopAppInfo.new(selector)
         if app is None or app.get_is_hidden():
             return {"ok": False, "error": "application_unknown",
                     "message": "Use application_status to find an installed application ID."}
-        if not app.launch([], None):
+        if not app.launch_uris_as_manager([], None, spawn_flags):
             return {"ok": False, "error": "application_launch_failed",
                     "message": "The desktop did not accept the launch."}
         return {"ok": True, "action": action, "application": app.get_id(), "name": app.get_display_name(),
@@ -37,7 +37,8 @@ def main():
                           "message": "The system Gio application registry is unavailable. Use the desktop app launcher."}))
         return
     try:
-        result = applications(Gio, *sys.argv[1:])
+        flags = GLib.SpawnFlags.SEARCH_PATH | GLib.SpawnFlags.STDOUT_TO_DEV_NULL | GLib.SpawnFlags.STDERR_TO_DEV_NULL
+        result = applications(Gio, flags, *sys.argv[1:])
     except (GLib.Error, TypeError, ValueError):
         result = {"ok": False, "error": "application_registry_failed",
                   "message": "The desktop application request failed. Check the installed application list."}

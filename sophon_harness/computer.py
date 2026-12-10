@@ -38,6 +38,7 @@ _ACTIONS = (
 INPUT_ACTIONS = frozenset(_ACTIONS) - {"screenshot", "grid", "wait", "cursor_position", "find_text", "diagnostics",
                                        "read_focused_text", "locate_control"}
 MAX_STEPS = 24
+_REQUIRES_ARGUMENT = frozenset({"type", "key", "hold_key", "open_file", "click_text"})
 _BUTTONS = {"click": ("1", 1), "left_click": ("1", 1), "right_click": ("3", 1), "middle_click": ("2", 1),
             "double_click": ("1", 2), "triple_click": ("1", 3)}
 _SCROLL = {"up": "4", "down": "5", "left": "6", "right": "7"}
@@ -770,12 +771,15 @@ def run_computer(arguments: dict) -> dict:
                         backend="unavailable")
     desktop = _desktop = _desktop or Desktop()
     first = {key: value for key, value in arguments.items() if key != "steps"}
-    steps = [first, *(arguments.get("steps") or [])]
+    followups = arguments.get("steps") or []
+    steps = [first, *followups]
     done = []
     action = first.get("action")
     try:
         if len(steps) > MAX_STEPS + 1 or not all(isinstance(step, dict) for step in steps):
             raise ComputerError(f"pass at most {MAX_STEPS} step objects")
+        if action in _REQUIRES_ARGUMENT and len(first) == 1 and followups and followups[0].get("action") == action:
+            steps = steps[1:]
         for number, step in enumerate(steps):
             action = step.get("action")
             if action not in _ACTIONS or "steps" in step:

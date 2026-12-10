@@ -109,6 +109,15 @@ def test_steps_are_validated_before_input_runs(monkeypatch, tmp_path):
         assert execute.call_count == 4
 
 
+def test_action_only_wrapper_dispatches_the_model_supplied_keyboard_step(monkeypatch):
+    monkeypatch.setattr(computer, "display_available", lambda: True)
+    step = {"action": "key", "text": "Ctrl+S"}
+    with mock.patch.object(computer, "_execute", return_value=None) as execute, \
+            mock.patch.object(computer.Desktop, "screenshot", return_value={"path": "p"}):
+        assert computer.run_computer({"action": "key", "steps": [step]})["ok"]
+        execute.assert_called_once_with(computer._desktop, step)
+
+
 def test_computer_is_offered_with_a_display():
     from sophon_harness import tools
 
