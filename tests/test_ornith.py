@@ -27,6 +27,19 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
+    def test_desktop_retry_is_available_after_another_input(self):
+        from sophon_harness.ornith import _desktop_input_since
+        from training_suite.models.native_turn import NativeToolCall
+
+        first = NativeToolCall("earlier", "computer", {"action": "key", "text": "End"})
+        observe = NativeToolCall("observe", "computer", {"action": "screenshot"})
+        move = NativeToolCall("moved", "computer", {"action": "key", "text": "Up"})
+        messages = [NativeToolResult(first, "ok", {"action": "key"}).as_message(),
+                    NativeToolResult(observe, "ok", {"action": "screenshot"}).as_message()]
+        self.assertFalse(_desktop_input_since(messages, first.id))
+        messages.append(NativeToolResult(move, "ok", {"action": "key"}).as_message())
+        self.assertTrue(_desktop_input_since(messages, first.id))
+
     def test_verified_browser_result_recovers_from_repeated_navigation(self):
         from sophon_harness.learned_skills import FOLLOW_LINK, FOLLOW_LINK_SCHEMA
         from training_suite.models.native_turn import NativeToolCall

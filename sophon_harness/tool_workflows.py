@@ -42,13 +42,22 @@ WORKFLOWS = (
         "screenshot confirms the captured page. Verify reference facts and current conditions at a source. "
         "Use the headlines tool for news coverage."
     )),
-    ToolWorkflow("desktop_control", frozenset({"computer"}), (
+    ToolWorkflow("desktop_control", frozenset({"computer", "desktop_controls"}), (
         "Use computer click_text with the exact visible label to click a labeled control. "
         "Use find_text for reported matches if the label is ambiguous. "
+        "If several apps are visible, use the intended window's ID from window_status to restrict label search and clicks. "
         "For a control without a readable label, use grid to locate it. "
         "Use Tab or Shift+Tab to move focus, Enter or Space to activate, and application keyboard shortcuts when useful. "
-        "If a file path is known, open_file hands it to the desktop. Verify the application state and complete the remaining action. "
-        "On failure, inspect the failed action, retain completed steps, and choose a different route if needed. "
+        "When the screen receipt identifies a focused editor, use read_focused_text to inspect it. "
+        "Use select_text to select one exact passage. "
+        "Type the replacement, save in the editor, and read the text again to verify the edit. "
+        "After opening local media or selecting a track, use media_status to check the actual app, media, and playback. "
+        "For currently playing media, trust the player's album and track metadata over the page the app is displaying. "
+        "Use media_play if the requested file is loaded and paused. Use media_shuffle to set shuffle and verify it. "
+        "Use the desktop's reported tiling shortcuts with the intended window focused, or use window_place. "
+        "Verify the resulting window geometry with window_status. "
+        "A failed click does not change focus. Inspect the target or use a keyboard shortcut to focus it before typing. "
+        "Retain completed steps and use the latest receipt to recover from a failure. "
         "Use diagnostics to answer questions about recent input failures. "
         "Verify the requested change on the resulting screen before reporting success."
     )),

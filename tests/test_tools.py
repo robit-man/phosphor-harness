@@ -89,8 +89,8 @@ class ToolTests(unittest.TestCase):
                                   "speak-thinking"})
                 self.assertEqual(tools.invoke("get_current_time", {}), {"value": 323})
                 original = {"command": "printf fixture", "intent": "inspect"}
-                self.assertEqual(tools.invoke("shell", original), {"value": 323})
-                self.assertEqual(dispatched, [{}, original])
+                self.assertEqual(tools.invoke("shell", original), {"value": 323, "executor_timeout_seconds": 17})
+                self.assertEqual(dispatched, [{}, {**original, "timeout_seconds": 17}])
 
     def test_clock_receipt_includes_the_calendar_weekday(self):
         with TemporaryDirectory() as directory:

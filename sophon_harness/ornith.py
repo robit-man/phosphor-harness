@@ -25,7 +25,7 @@ from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCal
 from training_suite.sophon_speech import validate_speech_text
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
-from .computer import newest_screenshot
+from .computer import INPUT_ACTIONS, newest_screenshot
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
 from .learned_skills import FOLLOW_LINK
 from .regex_tools import tighten_quoted_escapes
@@ -53,6 +53,7 @@ _ACTION_GUIDANCE = (
     "Your job is to help the operator accomplish their request on this device. Think through the intended outcome. "
     "When the route is unclear, discover available capabilities, inspect the current state, and consider how to combine "
     "tools in sequence. Use each result to choose the next useful step and verify that the requested outcome happened. "
+    "When the task specifies a desktop app or its window, act in that app and verify its live state. "
     "When one approach fails, diagnose it and try a different permitted route supported by the evidence. Continue "
     "through as many reasoning and tool rounds as the task needs within the same request. Finish when you have a "
     "verified result or have exhausted the reasonable routes. Report a "
@@ -317,6 +318,50 @@ def _screen_text_retry(messages):
                 )
             break
     return messages
+
+
+def _compact_observation_history(messages):
+    compact = list(messages)
+    screenshots = []
+    for index, message in enumerate(messages):
+        if message["role"] != "tool" or message.get("name") not in {"computer", "web_search"}:
+            continue
+        envelope = json.loads(message["content"])
+        data = envelope.get("data")
+        if not isinstance(data, dict):
+            continue
+        if isinstance(data.get("screenshot"), dict):
+            screenshots.append((index, envelope))
+        if message.get("name") == "web_search" and isinstance(results := data.get("results"), list):
+            data["results"] = [{key: item[key] for key in ("title", "url", "link_status") if key in item}
+                               for item in results[:8] if isinstance(item, dict)]
+            encoded = json.dumps(envelope, ensure_ascii=False)
+            if len(encoded) < len(message["content"]):
+                compact[index] = {**message, "content": encoded}
+    for index, envelope in screenshots[:-1]:
+        envelope["data"].pop("screenshot")
+        compact[index] = {**messages[index], "content": json.dumps(envelope, ensure_ascii=False)}
+    return compact
+
+
+def _desktop_input_since(messages, call_id):
+    settled = False
+    for message in messages:
+        if message["role"] != "tool":
+            continue
+        if message.get("tool_call_id") == call_id:
+            settled = True
+            continue
+        if not settled or message.get("name") != "computer":
+            continue
+        envelope = json.loads(message["content"])
+        data = envelope.get("data") or {}
+        actions = {step.get("action") for step in data.get("completed_steps", [])}
+        if envelope.get("status") == "ok":
+            actions.add(data.get("action"))
+        if INPUT_ACTIONS & actions:
+            return True
+    return False
 
 
 def _context_rejected(response):
@@ -589,6 +634,10 @@ class OrnithBackplane:
                 compact = _compact_completed_turns(messages)
                 if compact == messages:
                     compact = _compact_screen_receipts(messages)
+                if compact == messages:
+                    compact = _screen_text_retry(messages)
+                if compact == messages:
+                    compact = _compact_observation_history(messages)
                 if compact == messages:
                     raise OrnithContextLimit("the current turn exceeds the model's context window")
                 messages = compact
@@ -1303,6 +1352,7 @@ class OrnithBackplane:
                 matching = [entry for entry in previous
                             if entry["function"] == {"name": call.name, "arguments": call.arguments}]
                 if (not matching or call.name == "shell" and any(call.arguments == arguments for _, arguments in pending)
+                        or call.name == "computer" and _desktop_input_since(current, matching[-1]["id"])
                         or len(matching) == 1 and failed_calls.get(matching[0]["id"]) == "repeat_read_once"):
                     novel.append(call)
             return novel

@@ -33,14 +33,14 @@ if [[ ${2:-} != --scoped ]]; then
     export CUDA_VISIBLE_DEVICES="$gpu"
 fi
 
+auto_desktop=no
 if [[ "$context" == auto ]]; then
     if (( ${#jetson_args[@]} )); then
         context=$("$voice_python" "$(dirname "$0")/context_size.py")
     else
-        context=8192
+        auto_desktop=yes
     fi
 fi
-printf 'Phosphor context size: %s tokens\n' "$context"
 pids=()
 cleanup() {
     unlink "$state/voice.ready" 2>/dev/null || :
@@ -79,20 +79,49 @@ with ExitStack() as stack:
             raise SystemExit(f"Phosphor needs free loopback port {port}: {error}")
 PY
 mkdir -p "$state/workspace"
+if (( ${#jetson_args[@]} )); then export GGML_CUDA_DISABLE_GRAPHS=1; fi
+start "$talker_python" -m sophon_harness.talker --source "$sources/sophon_realtime" \
+    --speech-weights "$weights/speech" "${jetson_args[@]}"
+ready http://127.0.0.1:18213/health "${pids[-1]}"
+model=$weights/backplane/model-q4_k_m.gguf
+projector=$weights/backplane/mmproj-bf16.gguf
+if [[ "$auto_desktop" == yes ]]; then
+    plan_text=$("$voice_python" "$(dirname "$0")/context_size.py" --model "$model" --projector "$projector" \
+        --gguf-path "$sources/llama_cpp/gguf-py" --gpu "${CUDA_VISIBLE_DEVICES:-$gpu}")
+    mapfile -t plans <<< "$plan_text"
+else
+    plans=("$context gpu")
+fi
+backplane_ready=no
+for plan in "${plans[@]}"; do
+    read -r context placement <<< "$plan"
+    placement_args=(--gpu-layers 99 --fit off)
+    case "$placement" in
+        host-kv) placement_args+=(--no-kv-offload) ;;
+        fit) placement_args=(--gpu-layers auto --fit on --fit-target 512 --no-kv-offload) ;;
+    esac
+    printf 'Phosphor memory plan: %s tokens, placement %s\n' "$context" "$placement"
+    start "$llama" --model "$model" --mmproj "$projector" \
+        --alias phosphor --host 127.0.0.1 --port 18215 --no-webui --jinja \
+        --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
+        --device CUDA0 --mmproj-device CUDA0 "${placement_args[@]}" --ctx-size "$context" \
+        --parallel 1 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on
+    if ready http://127.0.0.1:18215/health "${pids[-1]}"; then
+        backplane_ready=yes
+        break
+    fi
+    kill "${pids[-1]}" 2>/dev/null || :
+    wait "${pids[-1]}" 2>/dev/null || :
+    unset 'pids[-1]'
+done
+[[ "$backplane_ready" == yes ]] || exit 1
+context=$(curl -fsS --max-time 5 http://127.0.0.1:18215/props | "$voice_python" -c \
+    'import json, sys; print(int(json.load(sys.stdin)["default_generation_settings"]["n_ctx"]))')
+printf 'Phosphor context size: %s tokens, placement %s\n' "$context" "$placement"
 start "$tools_python" -m sophon_harness.portal_server \
     --adapters "$sources/qwen_omni_adapters" --state "$state" --workspace "$state/workspace" \
     --backplane-url http://127.0.0.1:18215 --backplane-context "$context" "${camera[@]}" "${memory_args[@]}"
 ready http://127.0.0.1:18214/api/status "${pids[-1]}" 401
-if (( ${#jetson_args[@]} )); then export GGML_CUDA_DISABLE_GRAPHS=1; fi
-start "$llama" --model "$weights/backplane/model-q4_k_m.gguf" --mmproj "$weights/backplane/mmproj-bf16.gguf" \
-    --alias phosphor --host 127.0.0.1 --port 18215 --no-webui --jinja \
-    --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
-    --device CUDA0 --mmproj-device CUDA0 --gpu-layers 99 --fit off --ctx-size "$context" \
-    --parallel 1 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on
-ready http://127.0.0.1:18215/health "${pids[-1]}"
-start "$talker_python" -m sophon_harness.talker --source "$sources/sophon_realtime" \
-    --speech-weights "$weights/speech" "${jetson_args[@]}"
-ready http://127.0.0.1:18213/health "${pids[-1]}"
 audio_devices=()
 if [[ -n "$microphone" ]]; then audio_devices+=(--source "$microphone"); fi
 if [[ -n "$speaker" ]]; then audio_devices+=(--sink "$speaker"); fi

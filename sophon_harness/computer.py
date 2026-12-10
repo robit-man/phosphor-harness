@@ -22,6 +22,7 @@ from uuid import uuid4
 from . import desktop_capture, screen_text
 from .computer_errors import ComputerError
 from .desktop_controls import desktop_control
+from .desktop_windows import window_bounds
 
 SCREENSHOT_EDGE = 1280
 ZOOM_EDGE = 1024
@@ -31,7 +32,10 @@ _ACTIONS = (
     "screenshot", "grid", "mouse_move", "left_click", "right_click", "middle_click", "double_click",
     "triple_click", "left_click_drag", "left_mouse_down", "left_mouse_up", "type", "key", "hold_key",
     "scroll", "wait", "cursor_position", "find_text", "click_text", "open_file", "diagnostics",
+    "read_focused_text", "select_text",
 )
+INPUT_ACTIONS = frozenset(_ACTIONS) - {"screenshot", "grid", "wait", "cursor_position", "find_text", "diagnostics",
+                                       "read_focused_text"}
 MAX_STEPS = 24
 _BUTTONS = {"left_click": ("1", 1), "right_click": ("3", 1), "middle_click": ("2", 1),
             "double_click": ("1", 2), "triple_click": ("1", 3)}
@@ -47,6 +51,8 @@ _SYSTEM_KEYS = {
     "xf86audiopause": "media_pause", "xf86audiostop": "media_stop", "xf86audiomute": "mute_toggle",
     "xf86audioraisevolume": "volume_up", "xf86audiolowervolume": "volume_down",
     "xf86monbrightnessup": "brightness_up", "xf86monbrightnessdown": "brightness_down",
+    "xf86kbdbrightnessup": "keyboard_brightness_up", "xf86kbdbrightnessdown": "keyboard_brightness_down",
+    "xf86kbdlightonoff": "keyboard_brightness_toggle",
 }
 _LINUX_KEYS = {
     "escape": 1, "backspace": 14, "tab": 15, "return": 28, "enter": 28, "ctrl": 29, "control": 29,
@@ -55,6 +61,7 @@ _LINUX_KEYS = {
     "insert": 110, "delete": 111, "super": 125, "minus": 12, "equal": 13, "bracketleft": 26,
     "bracketright": 27, "semicolon": 39, "apostrophe": 40, "grave": 41, "backslash": 43,
     "comma": 51, "period": 52, "slash": 53,
+    **dict(zip((f"kp_{number}" for number in range(10)), (82, 79, 80, 81, 75, 76, 77, 71, 72, 73))),
     **{f"f{number}": 58 + number for number in range(1, 11)},
     **dict(zip("1234567890", range(2, 12))), **dict(zip("qwertyuiop", range(16, 26))),
     **dict(zip("asdfghjkl", range(30, 39))), **dict(zip("zxcvbnm", range(44, 51))),
@@ -75,8 +82,9 @@ COMPUTER_TOOL = {
             "find_text reads the screen and returns pixel positions for visible text matches. Pass steps to run "
             "several actions in order with one screenshot at the end, e.g. ctrl+l, type a URL, Return, wait. "
             "key takes chords such as Ctrl+L, Shift+Tab, Alt+Left, F1 through F12, Return, Space, and Escape. "
-            "Tab and Shift+Tab move focus. Use a space between separate chords. type enters "
-            "literal text. open_file opens a known absolute local file in its default desktop application. "
+            "Tab and Shift+Tab move focus. Use KP_0 through KP_9 for keypad keys and a space between separate chords. type enters "
+            "literal text. read_focused_text reads the active editable surface. select_text selects one exact "
+            "passage from it for replacement with type. open_file opens a known absolute local file in its default desktop application. "
             "diagnostics reports recent computer tool failures with their failed actions and recovery guidance."
         ),
         "parameters": {
@@ -105,6 +113,8 @@ COMPUTER_TOOL = {
                          "description": "Text to type, key names for key or hold_key, or the visible label for find_text or click_text."},
                 "path": {"type": "string", "maxLength": 4096,
                          "description": "Absolute path of an existing local file for open_file."},
+                "window": {"type": "string", "maxLength": 180,
+                           "description": "Window ID from desktop_controls window_status to restrict find_text or click_text."},
                 "direction": {"type": "string", "enum": list(_SCROLL)},
                 "amount": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Scroll clicks."},
                 "seconds": {"type": "number", "minimum": 0, "maximum": 30, "description": "For wait and hold_key."},
@@ -176,6 +186,11 @@ def _wayland() -> bool:
     return desktop_capture.wayland_session(_display_env())
 
 
+def _focused_text(selection=None, *, timeout=9):
+    helper = Path(__file__).with_name("focused_text.py")
+    return json.loads(_run("/usr/bin/python3", str(helper), input_text=json.dumps(selection), timeout=timeout))
+
+
 def input_backend():
     if not _wayland():
         return "xdotool"
@@ -202,7 +217,8 @@ def _chords(keys):
                 parts.extend(alias.split("+"))
             elif lower in _LINUX_KEYS:
                 parts.append(lower if len(key) == 1 or lower in {"ctrl", "alt", "super", "shift", "space"}
-                             else lower.upper() if re.fullmatch(r"f\d+", lower) else lower.title())
+                             else lower.upper() if lower.startswith("kp_") or re.fullmatch(r"f\d+", lower)
+                             else lower.title())
             else:
                 parts.append(key)
         chords.append(parts)
@@ -332,6 +348,13 @@ class Desktop:
             text = self.visible_text(full) if with_text else None
         except ComputerError:
             text = None
+        editor = None
+        if with_text:
+            try:
+                accessible = _focused_text(timeout=2)
+                editor = {key: accessible[key] for key in ("window", "role", "focused")}
+            except (ComputerError, ValueError, KeyError):
+                pass
         if self.scale < 1.0:
             image = image.resize((round(image.width * self.scale), round(image.height * self.scale)), Image.LANCZOS)
         pointer = self._pointer()
@@ -344,6 +367,7 @@ class Desktop:
         return {"path": str(path), "width": image.width, "height": image.height,
                 "screen_width": self.screen[0], "screen_height": self.screen[1],
                 "pointer": None if pointer is None else [round(v * self.scale) for v in pointer],
+                **({"focused_editor": editor} if editor else {}),
                 **({"visible_text": text} if text is not None else {})}
 
     # Grid zoom -----------------------------------------------------------------------------
@@ -394,8 +418,16 @@ class Desktop:
     def visible_text(self, full):
         return screen_text.visible_text(self, full)
 
-    def find_text(self, query, *, full=None):
-        return screen_text.find_text(self, query, full=full)
+    def find_text(self, query, *, full=None, window=None):
+        if not window:
+            return screen_text.find_text(self, query, full=full)
+        if full is None:
+            full = self.capture_full()
+        x, y, width, height = window_bounds(_run, window)
+        region = max(0, x), max(0, y), min(full.width, x + width), min(full.height, y + height)
+        if region[0] >= region[2] or region[1] >= region[3]:
+            raise ComputerError("The requested window is outside the visible screenshot.")
+        return screen_text.find_text(self, query, full=full, region=region)
 
     # Input ---------------------------------------------------------------------------------
     def to_model(self, point):
@@ -580,14 +612,16 @@ def _execute(desktop, arguments):
             desktop.move(point)
         desktop.click(*_BUTTONS[action])
     elif action == "click_text":
-        label = " ".join((arguments.get("text") or "").casefold().split())
-        if not label:
+        label = arguments.get("text") or ""
+        wanted = screen_text.label_key(label)
+        if not wanted:
             raise ComputerError("click_text needs the visible label in text")
-        matches, total = desktop.find_text(label)
+        matches, total = desktop.find_text(label, window=arguments.get("window"))
         exact = [match for match in matches if not match.get("approximate")
-                 and " ".join(match["text"].casefold().split()) == label]
+                 and screen_text.label_key(match["text"]) == wanted]
         if len(exact) != 1 or total != len(matches):
-            raise ComputerError("click_text needs exactly one visible match. Inspect matches with find_text or use grid.",
+            raise ComputerError("No click was sent. click_text needs exactly one visible match. "
+                                "Use find_text, grid, or an app shortcut to locate and focus the target.",
                                 cause="label_not_unique" if exact else "label_not_found")
         point = desktop.to_screen(exact[0]["x"], exact[0]["y"])
         desktop.move(point)
@@ -669,10 +703,16 @@ def run_computer(arguments: dict) -> dict:
                 if number:
                     time.sleep(SETTLE_S)
                 full = desktop.capture_full()
-                matches, total = desktop.find_text(step.get("text") or "", full=full)
+                matches, total = desktop.find_text(step.get("text") or "", full=full, window=step.get("window"))
                 shot = desktop.screenshot(with_text=False, full=full)
                 return {"ok": True, "action": action, "backend": input_backend(), "completed_steps": done, "query": step.get("text"),
                         "matches": matches, "match_count": total, "screenshot": shot}
+            if action in {"read_focused_text", "select_text"}:
+                if number != len(steps) - 1:
+                    raise ComputerError(f"{action} must be the last step so its receipt is visible before further edits")
+                selection = (step.get("text") or "") if action == "select_text" else None
+                return {"ok": True, "action": action, "backend": "at-spi", "completed_steps": done,
+                        **_focused_text(selection)}
             point = _execute(desktop, step)
             done.append({"action": action, **({"at": list(desktop.to_model(point))} if point else {}),
                          **({"launch_requested": True} if action == "open_file" else {})})

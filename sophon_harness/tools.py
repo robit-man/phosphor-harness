@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from shlex import join as shell_join
 from threading import Event, RLock
 from urllib.parse import quote, urlsplit
 
@@ -47,6 +48,45 @@ _TOOL_DIRECTIVE = re.compile(
     re.I,
 )
 _TOOL_ALIASES = {"safe_math_eval": "calculator"}
+_COPY_FILE = '''set -eu
+source=$1
+destination=$2
+test -f "$source"
+if [[ -n "$3" ]]; then
+    checksum=$(sha256sum < "$source")
+    if [[ "${checksum%% *}" != "$3" ]]; then
+        echo 'The source file has a different SHA-256 digest.' >&2
+        exit 3
+    fi
+fi
+if [[ ! -e "$destination" && ! -L "$destination" ]]; then
+    temporary=$(mktemp --tmpdir="$(dirname -- "$destination")" .phosphor-copy.XXXXXX)
+    trap 'rm -f -- "$temporary"' EXIT
+    cp -- "$source" "$temporary"
+    cmp -s -- "$source" "$temporary"
+    if ! ln -T -- "$temporary" "$destination"; then
+        test -f "$destination"
+    fi
+fi
+test -f "$destination"
+cmp -s -- "$source" "$destination"
+sha256sum < "$destination"
+'''
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _workspace_operations(definition):
+    function = definition["function"]
+    schema = function["parameters"]
+    properties = schema["properties"]
+    actions = properties["action"]
+    return {**definition, "function": {**function, "description": function.get("description", "") +
+            " Use copy with path and destination for an exact file copy. Use checksum to read a file's SHA-256 "
+            "or compare it with expected_sha256.", "parameters": {**schema, "properties": {**properties,
+                "action": {**actions, "enum": [*actions["enum"], "copy", "checksum"]},
+                "destination": {"type": "string", "minLength": 1, "maxLength": 4096,
+                                "description": "Destination file for copy. The parent directory may be created with mkdir."},
+            }}}}
 
 
 def current_turn(messages, audio_index):
@@ -117,6 +157,28 @@ def _json_page_first(value) -> str:
     ordered = {key: value[key] for key in _PAGE_FIRST if key in value}
     ordered.update((key, value[key]) for key in sorted(value) if key not in ordered)
     return json.dumps(ordered, ensure_ascii=False, allow_nan=False)
+
+
+def _browser_summary(value):
+    retained = {key: value[key] for key in (
+        "url", "final_url", "title", "action_receipt", "coordinate_space", "viewport", "interaction_mode",
+        "rendered", "ready_state", "task_blocked", "next_action", "http_status", "browser_visible_on_desktop",
+    ) if key in value}
+    fields = ("id", "role", "label", "name", "text", "href", "type", "disabled", "checked", "focused", "x", "y", "width", "height")
+    elements = value.get("elements")
+    if isinstance(elements, list):
+        kept = []
+        for element in elements:
+            if isinstance(element, dict) and element.get("id"):
+                item = {key: element[key][:160] if isinstance(element[key], str) else element[key]
+                        for key in fields if key in element and element[key] not in (None, "")}
+                if len(_json([*kept, item])) > 2800:
+                    break
+                kept.append(item)
+        retained.update(elements=kept, element_count=len(elements))
+    if isinstance(value.get("visible_text"), str):
+        retained["visible_text"] = value["visible_text"][:1300]
+    return retained
 
 
 def _middle_cut(text: str, limit: int, full_output: str | None) -> str:
@@ -243,6 +305,8 @@ class PortalTools:
             tools.setdefault("computer", COMPUTER_TOOL)
             tools.setdefault("desktop_controls", DESKTOP_CONTROL_TOOL)
         if "workspace_file" in tools:
+            if "shell" in tools:
+                tools["workspace_file"] = _workspace_operations(tools["workspace_file"])
             tools.setdefault("regex_example", REGEX_EXAMPLE_TOOL)
             tools.setdefault("regex_infer_fields", REGEX_FIELDS_TOOL)
         if "network_io" in tools:
@@ -268,11 +332,53 @@ class PortalTools:
         return definitions
 
     def _adapter_result(self, name, arguments):
+        deadline = None
+        if name == "shell":
+            # Leave time for the executor to reap its process and return a receipt before the HTTP deadline.
+            maximum = max(1, int(self.tool_timeout_s) - 3)
+            requested = arguments.get("timeout_seconds")
+            if requested is None or type(requested) is int and requested > maximum:
+                arguments = {**arguments, "timeout_seconds": maximum}
+                deadline = maximum
         value = self._request("POST", f"/api/tools/{quote(name, safe='')}/call",
                               json={"arguments": arguments})["result"]
         if not isinstance(value, dict):
             raise ValueError("expected an object tool receipt")
+        if deadline is not None:
+            value["executor_timeout_seconds"] = deadline
         return value
+
+    def _workspace_operation(self, arguments):
+        action = arguments["action"]
+        paths = [arguments.get("path")] + ([arguments.get("destination")] if action == "copy" else [])
+        if any(not isinstance(path, str) or not path or "\0" in path for path in paths):
+            return {"ok": False, "error": "ToolInputError", "message": "Supply the source path and, for copy, a destination file."}
+        paths = [str(Path(path).expanduser()) for path in paths]
+        expected = arguments.get("expected_sha256")
+        if expected is not None and (not isinstance(expected, str) or not _SHA256.fullmatch(expected)):
+            return {"ok": False, "error": "ToolInputError", "message": "Use a 64-character lowercase SHA-256 digest."}
+        command = _COPY_FILE if action == "copy" else 'test -f "$1" && sha256sum < "$1"'
+        arguments_for_shell = [*paths, expected or ""] if action == "copy" else paths
+        options = {"command": shell_join(["bash", "-c", command, "phosphor-file", *arguments_for_shell]),
+                   "intent": "mutate_filesystem" if action == "copy" else "verify"}
+        if action == "copy":
+            options["mutation_paths"] = [paths[1]]
+        result = self._adapter_result("shell", options)
+        words = result.get("stdout", "").split()
+        if result.get("exit_code") != 0 or len(words) != 2 or words[1] != "-" or not _SHA256.fullmatch(words[0]):
+            return {"ok": False, "action": action, "error": "workspace_operation_failed",
+                    "message": result.get("stderr", "").strip()[:350] or
+                    "Check that the source exists and the destination parent exists. A different existing file was preserved.",
+                    "timed_out": bool(result.get("timed_out"))}
+        digest = words[0]
+        receipt = {"ok": True, "action": action, "path": paths[-1], "sha256": digest,
+                   "effect_verified": expected is None or expected == digest,
+                   "task_progress": result.get("task_progress") is True}
+        if action == "copy":
+            receipt["source_path"] = paths[0]
+        if expected is not None and expected != digest:
+            receipt.update(ok=False, error="checksum_mismatch", message="The source file has a different SHA-256 digest.")
+        return receipt
 
     def _browser(self, arguments):
         return self._adapter_result("browser_interact", arguments)
@@ -378,7 +484,10 @@ class PortalTools:
             adapter_name = "bluetooth_io"
             adapter_arguments = {"action": "scan", "timeout_s": 5}
         try:
-            value = self._adapter_result(adapter_name, adapter_arguments)
+            if name == "workspace_file" and arguments.get("action") in {"copy", "checksum"}:
+                value = self._workspace_operation(arguments)
+            else:
+                value = self._adapter_result(adapter_name, adapter_arguments)
             if name == "get_current_time" and isinstance(value.get("date"), str):
                 local_date = date.fromisoformat(value["date"])
                 value["weekday"] = local_date.strftime("%A")
@@ -404,8 +513,11 @@ class PortalTools:
                 if name == "peripheral_inventory":
                     bounded["observed_device_categories"] = sorted(_DEVICE_TOOLS.keys() & receipt.keys())
                 full_output = _save_full_receipt(name, serialized)
-                bounded.update(truncated=True, full_output=full_output,
-                               receipt=_middle_cut(_json_page_first(receipt), MAX_RECEIPT, full_output))
+                bounded.update(truncated=True, full_output=full_output)
+                if name == "browser_interact":
+                    bounded.update(_browser_summary(receipt))
+                else:
+                    bounded["receipt"] = _middle_cut(_json_page_first(receipt), MAX_RECEIPT, full_output)
                 return bounded
             return receipt
         except httpx.HTTPStatusError as failure:

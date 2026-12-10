@@ -181,9 +181,12 @@ if [[ "$prepare" == no ]] && ! /usr/bin/python3 -c \
 fi
 # Install desktop helpers during initial setup. Upgrades use the available helpers or desktop portal.
 if [[ "$prepare" == no && "$upgrade" != yes ]]; then
-    for requirement in xdotool:xdotool scrot:scrot tesseract:tesseract-ocr; do
+    for requirement in xdotool:xdotool wmctrl:wmctrl xwininfo:x11-utils xrandr:x11-xserver-utils scrot:scrot tesseract:tesseract-ocr; do
         need "${requirement%%:*}" || packages+=("${requirement#*:}")
     done
+    if ! /usr/bin/python3 -c 'import gi; gi.require_version("Atspi", "2.0")' 2>/dev/null; then
+        packages+=(gir1.2-atspi-2.0)
+    fi
     desktop=${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}
     if [[ -n "${WAYLAND_DISPLAY:-}" || "${XDG_SESSION_TYPE:-}" == wayland ]] &&
         [[ ":${desktop,,}:" == *:gnome* ]] && ! need gnome-screenshot &&

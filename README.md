@@ -62,9 +62,11 @@ On X11, capture uses `scrot` or ImageMagick. On Wayland, it uses GNOME Screensho
 
 Input uses `xdotool` on X11 and the compositor input service on GNOME Wayland. GNOME may show a sharing indicator while the local desktop input session is active. The harness closes that session after 30 seconds of inactivity. Other Wayland desktops can use `ydotool` 1.0+ with an authorized `ydotoold` instance. Set `YDOTOOL_SOCKET` to select its socket explicitly. `ydotool` uses relative motion for absolute clicks, so precise pointing requires an appropriate pointer acceleration profile. Set `PHOSPHOR_COMPUTER_DISPLAY` to target a specific X display, such as Xvfb.
 
-Use `computer` for clicks, Tab focus, F1–F12, and shortcuts such as `Ctrl+L` and `Shift+Tab`. Install `tesseract-ocr` to use `find_text` and `click_text`. `open_file` sends a known absolute file path to the desktop’s default application. Confirm playback or other intended effects in the application. The `diagnostics` action shows recent failures with the backend, failed action, completed actions, and a recovery hint. Its bounded local history excludes typed text, file paths and screenshots.
+Use `computer` for clicks, Tab focus, F1–F12, and shortcuts such as `Ctrl+L` and `Shift+Tab`. Install `tesseract-ocr` to use `find_text` and `click_text`. `read_focused_text` and `select_text` use AT-SPI to inspect and select text in an accessible editor or field. `open_file` sends a known absolute file path to the desktop’s default application. Confirm playback or other intended effects in the application. The `diagnostics` action shows recent failures with the backend, failed action, completed actions, and a recovery hint. Its bounded local history excludes typed text, file paths and screenshots.
 
-The `desktop_controls` tool handles media transport through MPRIS, brightness through GNOME or `brightnessctl`, and output volume through `wpctl` or `pactl`. The corresponding `XF86` media, volume, and screen brightness key names use those same session controls. Physical Fn-layer behavior depends on the keyboard firmware.
+The `desktop_controls` tool reads album, artist, playback, and shuffle state and can control playback and shuffle through MPRIS. Its X11 and XWayland window actions use EWMH and verify focus, placement, and graceful close requests. `window_status` also reports active GNOME tiling bindings when available. `capabilities` lists the system controls it can see, including keyboard backlights exposed through UPower or the Linux LED subsystem. Display brightness uses GNOME or `brightnessctl`, and output volume uses `wpctl` or `pactl`. The corresponding `XF86` keys use those same controls. Physical Fn-layer behavior depends on the keyboard firmware.
+
+`workspace_file` supports verified byte-for-byte copies and SHA-256 checksums when the shell executor is available. An exact existing destination can be reused.
 
 ### Learned browser skills
 
@@ -185,7 +187,7 @@ Direct requests for today's date use the local clock tool and speak the calendar
 
 For English audio turns, the 9B backplane can extract an ordered list of visible links and a local clock reading from the request before it acts. The browser portion uses the learned link tool when it is available. A verified intermediate link leaves later links pending, and a browser result cannot satisfy a clock request. The model emits the native calls and the harness checks them against the pending work. The reply uses the verified title and clock fields. A missing label can trigger one repair using labels Chrome observed and the user named. When the label remains ambiguous, the harness asks for clarification using the observed choices. Other requests continue through the regular tool loop.
 
-The automatic installer chooses an Orin context budget from available unified memory before loading the voice models. `--manual --context TOKENS` sets a fixed window. Other platforms default to 8,192 tokens unless a size is supplied.
+Automatic context selection uses the available unified memory on Orin. On discrete GPUs the runtime measures host RAM and free VRAM after the voice worker has warmed up, estimates context cache size from model metadata, and tries a GPU or host cache as capacity permits. It logs the selected plan and verifies the actual context from the running model. `--manual --context TOKENS` sets a fixed window.
 
 The voice profile accepts `tool_timeout_s` for longer calls. A transport timeout may leave the outcome unknown, so verify command effects before requesting another execution.
 

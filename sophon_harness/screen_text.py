@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import os
 import subprocess
+from unicodedata import normalize
 
 from .computer_errors import ComputerError
+
+
+def label_key(text):
+    """Compare labels independently of word breaks inserted or missed by OCR."""
+    return "".join(normalize("NFKC", text).casefold().split())
 
 
 def ocr_lines(full):
@@ -71,26 +77,31 @@ def visible_text(desktop, full, limit_chars=3000):
         used += len(line) + 1
     return summary
 
-def find_text(desktop, query, limit=12, *, full=None):
+def find_text(desktop, query, limit=12, *, full=None, region=None):
     """Locate visible text in screen pixels with Tesseract OCR."""
     wanted = " ".join(query.lower().split())
-    if not wanted:
+    compact = label_key(wanted)
+    if not compact:
         raise ComputerError("find_text needs text")
     if full is None:
         full = desktop.capture_full()
-    lines = ocr_lines(full)
+    if region is None:
+        lines = ocr_lines(full)
+    else:
+        left, top, _, _ = region
+        lines = [[(word, x + left, y + top, width, height) for word, x, y, width, height in line]
+                 for line in ocr_lines(full.crop(region))]
     size = len(wanted.split())
     matches = []
     for words in lines:
         for start in range(len(words)):
             for count in range(1, min(size + 2, len(words) - start) + 1):
                 span = words[start:start + count]
-                joined = " ".join(word[0] for word in span).lower()
-                if wanted in joined:
-                    # Trim words that only surround the match, so the click lands on the text itdesktop.
-                    while len(span) > 1 and wanted in " ".join(word[0] for word in span[1:]).lower():
+                if compact in label_key(" ".join(word[0] for word in span)):
+                    # Trim surrounding OCR tokens so the click lands on the matched label.
+                    while len(span) > 1 and compact in label_key(" ".join(word[0] for word in span[1:])):
                         span = span[1:]
-                    while len(span) > 1 and wanted in " ".join(word[0] for word in span[:-1]).lower():
+                    while len(span) > 1 and compact in label_key(" ".join(word[0] for word in span[:-1])):
                         span = span[:-1]
                     left = min(w[1] for w in span); top = min(w[2] for w in span)
                     right = max(w[1] + w[3] for w in span); bottom = max(w[2] + w[4] for w in span)
@@ -106,7 +117,7 @@ def find_text(desktop, query, limit=12, *, full=None):
                    if not any(abs(close["x"] - hit["x"]) < 12 and abs(close["y"] - hit["y"]) < 12 for hit in exact))
     unique = {}
     for match in matches:
-        unique.setdefault((match["text"].lower(), match["x"] // 6, match["y"] // 6), match)
+        unique.setdefault((label_key(match["text"]), match["x"] // 6, match["y"] // 6), match)
     matches = sorted(unique.values(), key=lambda match: (match["y"], match["x"]))
     return matches[:limit], len(matches)
 

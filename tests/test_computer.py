@@ -106,6 +106,19 @@ def test_click_text_requires_a_unique_exact_observation():
     desktop.click.assert_not_called()
 
 
+def test_click_text_handles_ocr_word_breaks(monkeypatch):
+    from PIL import Image
+
+    desktop = computer.Desktop()
+    desktop._capture = mock.Mock(return_value=Image.new("RGB", (900, 600)))
+    desktop.move = mock.Mock()
+    desktop.click = mock.Mock()
+    lines = [[("Icon", 10, 20, 20, 12), ("Choosea", 40, 20, 50, 12), ("document", 94, 20, 60, 12)]]
+    monkeypatch.setattr(computer.screen_text, "ocr_lines", lambda _: lines)
+    assert computer._execute(desktop, {"action": "click_text", "text": "Choose a document"}) == (97, 26)
+    desktop.click.assert_called_once_with("1", 1)
+
+
 def test_malformed_arguments_say_what_to_send():
     for bad, words in (({"action": "type", "text": {"a": 1}}, "text must be a string"),
                        ({"action": "left_click", "x": "left", "y": 2}, "x must be a whole number"),

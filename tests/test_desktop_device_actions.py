@@ -39,6 +39,46 @@ def test_media_does_not_choose_between_two_playing_apps(monkeypatch):
     call.assert_not_called()
 
 
+def test_media_stop_verifies_a_player_that_enters_paused(monkeypatch):
+    service = controls.MEDIA + ".media_app"
+    monkeypatch.setattr(controls, "_run", Mock(return_value=service))
+    send = Mock()
+    monkeypatch.setattr(controls, "_bus", send)
+    monkeypatch.setattr(controls, "_property", lambda *args: {
+        "Identity": "Media App", "PlaybackStatus": "Paused" if send.called else "Playing", "CanControl": True,
+        "Metadata": {"xesam:artist": {"data": "Solo Artist"}},
+    }[args[-1]])
+    result = controls.desktop_control({"action": "media_stop"})
+    assert result["effect_verified"] and result["playback"] == "Paused"
+    assert result["artists"] == ["Solo Artist"]
+
+
+def test_media_shuffle_reads_back_the_requested_state(monkeypatch):
+    service = controls.MEDIA + ".media_app"
+    monkeypatch.setattr(controls, "_run", Mock(return_value=service))
+    send = Mock()
+    monkeypatch.setattr(controls, "_bus", send)
+    monkeypatch.setattr(controls, "_property", lambda *args: {
+        "Identity": "Media App", "PlaybackStatus": "Playing", "CanControl": True, "Shuffle": send.called,
+        "Metadata": {"xesam:album": {"data": "Collection"}},
+    }[args[-1]])
+    result = controls.desktop_control({"action": "media_shuffle", "enabled": True})
+    assert result["effect_verified"] and result["shuffle"] and result["album"] == "Collection"
+    send.assert_called_once_with("set-property", service, controls.MEDIA_PATH, controls.PLAYER, "Shuffle", "b", "true")
+
+
+def test_keyboard_brightness_uses_the_exposed_device(monkeypatch, tmp_path):
+    hardware = tmp_path / "kbd_backlight"
+    hardware.mkdir()
+    brightness = hardware / "brightness"
+    brightness.write_text("1")
+    monkeypatch.setattr(controls, "_keyboard_devices", lambda: {"kbd_backlight": (hardware, 3)})
+    monkeypatch.setattr(controls.shutil, "which", lambda _: None)
+    result = controls.desktop_control({"action": "keyboard_brightness_up"})
+    assert result["effect_verified"] and result["hardware_level"] == 2
+    assert brightness.read_text() == "2"
+
+
 def test_brightness_changes_through_the_session_service(monkeypatch):
     monkeypatch.setattr(controls, "_property", Mock(side_effect=[65, 60]))
     send = Mock()
