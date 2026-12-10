@@ -36,6 +36,7 @@ MEDIA_METHODS = {"media_play": ("Play", "CanPlay"), "media_pause": ("Pause", "Ca
 KEYBOARD_ACTIONS = tuple("keyboard_brightness_" + suffix for suffix in ("status", "up", "down", "set", "toggle"))
 ACTIONS = (*MEDIA_METHODS, "media_status", "media_shuffle", "media_open_link", "audio_generate", "audio_info", "audio_play",
            "window_status", "window_focus", "window_place", "window_close",
+           "application_status", "application_open",
            "capabilities",
            *KEYBOARD_ACTIONS,
            "brightness_status", "brightness_up", "brightness_down",
@@ -56,6 +57,7 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
                    "audio file once through the current speaker and wait for completion. Supply its absolute path. "
                    "Use window_status for window IDs, geometry and known tiling shortcuts. "
                    "Use window_focus for the intended app, window_place to position it, or window_close to request a graceful close. "
+                   "Use application_status to discover installed apps by name or MIME type, and application_open to launch a listed app by ID. "
                    "Brightness and volume can be read, stepped up or down, or set to a percentage. "
                    "Check effect_verified before reporting a change.",
     "parameters": {"type": "object", "additionalProperties": False, "required": ["action"], "properties": {
@@ -68,6 +70,9 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
                          "description": "Frequency of the generated tone in hertz."},
         "duration_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 60},
         "window": {"type": "string", "maxLength": 180, "description": "Window ID or app name from window_status."},
+        "application": {"type": "string", "maxLength": 180,
+                        "description": "Name query for application_status, or an installed ID for application_open."},
+        "mime_type": {"type": "string", "maxLength": 128, "description": "Optional file MIME type for application_status."},
         "quadrant": {"type": "string", "enum": list(QUADRANTS), "description": "Destination for window_place."},
         "level": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Percentage for a brightness or volume set action."},
         "device": {"type": "string", "maxLength": 180, "description": "Keyboard backlight ID from capabilities, if multiple are exposed."},
@@ -401,6 +406,8 @@ def desktop_control(arguments, *, tool_timeout=35):
     device = arguments.get("device")
     filename = arguments.get("path")
     url = arguments.get("url")
+    application = arguments.get("application")
+    mime_type = arguments.get("mime_type")
     if (action not in ACTIONS or action.endswith("_set") and (type(level) is not int or not 0 <= level <= 100)
             or action == "media_shuffle" and type(enabled) is not bool
             or action == "media_open_link" and (not isinstance(url, str) or not url)
@@ -408,6 +415,10 @@ def desktop_control(arguments, *, tool_timeout=35):
             or action == "audio_generate" and filename is not None and (not isinstance(filename, str) or not filename)
             or action in {"window_focus", "window_place", "window_close"} and not window
             or action == "window_place" and quadrant not in QUADRANTS
+            or application is not None and (not isinstance(application, str) or not application.strip())
+            or action == "application_open" and (not application or not application.endswith(".desktop")
+                                                   or application.startswith(".") or "/" in application)
+            or mime_type is not None and (not isinstance(mime_type, str) or not mime_type.strip())
             or window is not None and (not isinstance(window, str) or not window.strip())
             or device is not None and (not isinstance(device, str) or not device.strip())
             or player is not None and (not isinstance(player, str) or not player.strip())):
@@ -421,6 +432,9 @@ def desktop_control(arguments, *, tool_timeout=35):
             from .computer import _run as run_input
 
             return manage_window(action, window.strip() if window else None, quadrant, run_input)
+        if action.startswith("application_"):
+            helper = Path(__file__).with_name("desktop_applications.py")
+            return json.loads(_run("/usr/bin/python3", str(helper), action, application or "", mime_type or ""))
         if action.startswith("media_"):
             return _media(action, player.strip() if player else None, enabled, url)
         if action == "audio_generate":

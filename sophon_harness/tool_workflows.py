@@ -43,6 +43,8 @@ WORKFLOWS = (
         "Use the headlines tool for news coverage."
     )),
     ToolWorkflow("desktop_control", frozenset({"computer", "desktop_controls"}), (
+        "Use desktop_controls application_status to find an installed app by name or by MIME type, and application_open "
+        "to launch an application by its returned ID. Use the resulting window for graphical work. "
         "Use computer click_text with the exact visible label to click a labeled control. "
         "Use find_text for reported matches if the label is ambiguous. "
         "If several apps are visible, use the intended window's ID from window_status to restrict label search, clicks, or the grid. "

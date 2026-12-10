@@ -65,7 +65,7 @@ _ACTION_GUIDANCE = (
     "For conversation or questions that need no action, reply directly."
 )
 _SCREEN_OBSERVATION = "_phosphor_screen_observation"
-_DESKTOP_QUERIES = frozenset({"media_status", "window_status", "capabilities", "audio_info",
+_DESKTOP_QUERIES = frozenset({"media_status", "window_status", "application_status", "capabilities", "audio_info",
                               "brightness_status", "keyboard_brightness_status", "volume_status"})
 _TAGGED_CALL = re.compile(r"<tool_call>\s*<function=([A-Za-z0-9_.-]+)>(.*?)</function>\s*</tool_call>", re.S)
 _TAGGED_PARAMETER = re.compile(r"<parameter=([A-Za-z0-9_]+)>\r?\n(.*?)\r?\n</parameter>", re.S)
@@ -1103,10 +1103,15 @@ class OrnithBackplane:
                        "distinctive_controls click arguments from the receipt or use locate_control. Check focus before typing.")
             visual = shown[1]
             if focus := screenshot_focus(messages[shown[0]]):
-                window, visual = focus
+                window, visual, controls = focus
                 caption += (f" This closer image shows focused window {window}. To click a point in this image, "
                             "use x and y in this image. Use space screen for the full-screen coordinates returned by find_text. "
                             "Use screenshot with space screen for the whole desktop.")
+                if controls:
+                    positions = ", ".join(f"{i} {hit['color']} at ({hit['x']}, {hit['y']})"
+                                          for i, hit in enumerate(controls, start=1))
+                    caption += (f" The numbered outlines mark measured positions. They are {positions}. "
+                                "Use the listed pixel position if the marked region is your intended target.")
             rendered.insert(after, {"role": "user", _SCREEN_OBSERVATION: True,
                                     "content": [{"type": "text", "text": caption}, image_part(visual)]})
         if (request and _DIRECT_DATE.fullmatch(request.strip().replace("’", "'").rstrip(" .?!"))

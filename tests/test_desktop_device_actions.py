@@ -2,7 +2,28 @@ import json
 from unittest.mock import Mock
 import wave
 
-from sophon_harness import computer, desktop_controls as controls
+from sophon_harness import computer, desktop_applications, desktop_controls as controls
+
+
+def test_application_discovery_reports_default_before_a_separate_launch():
+    app = Mock()
+    app.get_id.return_value = "org.example.Notes.desktop"
+    app.get_display_name.return_value = "Notes"
+    app.should_show.return_value = True
+    app.get_is_hidden.return_value = False
+    app.launch.return_value = True
+    registry = Mock()
+    registry.AppInfo.get_all_for_type.return_value = [app]
+    registry.AppInfo.get_default_for_type.return_value = app
+    registry.DesktopAppInfo.new.return_value = app
+
+    result = desktop_applications.applications(registry, "application_status", "", "text/plain")
+    assert result["applications"] == [{"id": app.get_id(), "name": "Notes", "default": True}]
+    app.launch.assert_not_called()
+
+    result = desktop_applications.applications(registry, "application_open", app.get_id(), "")
+    assert result["launch_requested"]
+    app.launch.assert_called_once_with([], None)
 
 
 def test_media_selects_the_playing_player_and_observes_the_next_track(monkeypatch):

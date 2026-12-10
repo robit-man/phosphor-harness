@@ -393,6 +393,7 @@ class Desktop:
                                           "space": "window", "window": window}}
                         for hit in regions
                     ]
+                    detail["annotated_path"] = str(self._save(_mark_controls(crop, regions), "window-controls"))
                 self.preview_window = window
         return {"path": str(path), "width": image.width, "height": image.height,
                 "screen_width": self.screen[0], "screen_height": self.screen[1],
@@ -605,6 +606,9 @@ class Desktop:
             _run("xdotool", "click", "--repeat", str(amount), "--delay", "30", _SCROLL[direction])
 
     def open_file(self, value):
+        if not value:
+            raise ComputerError("Supply an existing absolute file path. Use desktop_controls application_status to "
+                                "discover installed apps, or application_open to launch one.", cause="file_path_required")
         if isinstance(value, str) and value.lower().startswith(("http://", "https://")):
             raise ComputerError("This address needs a link tool. Use desktop_controls media_open_link for a known "
                                 "media catalog link, or use browser_interact to open a web page.", cause="use_link_tool")
@@ -836,8 +840,8 @@ def screenshot_focus(message):
         focus = json.loads(message["content"])["data"]["screenshot"]["focus_preview"]
         window = focus["window"]
         if isinstance(window, str) and re.fullmatch(r"0x[0-9a-f]+", window):
-            if path := _screenshot_path(focus["path"]):
-                return window, path
+            if path := _screenshot_path(focus.get("annotated_path")) or _screenshot_path(focus["path"]):
+                return window, path, focus.get("distinctive_controls", [])
     except (TypeError, ValueError, KeyError):
         pass
     return None
@@ -900,6 +904,26 @@ def distinctive_controls(image):
         color = colors[int(np.bincount(hue_bins).argmax())]
         hints.append({**hit, "color": color, "shape": "round"})
     return hints[:6]
+
+
+def _mark_controls(image, controls):
+    from PIL import ImageDraw, ImageFont
+
+    marked = image.copy()
+    draw = ImageDraw.Draw(marked)
+    try:
+        font = ImageFont.load_default(size=16)
+    except TypeError:
+        font = ImageFont.load_default()
+    for number, hit in enumerate(controls, start=1):
+        x, y = hit["x"], hit["y"]
+        radius = max(hit["width"], hit["height"]) // 2 + 3
+        box = (x - radius, y - radius, x + radius, y + radius)
+        draw.ellipse(box, outline="black", width=3)
+        draw.ellipse(box, outline="white", width=1)
+        label_x = x + radius + 3 if x + radius + 20 < image.width else x - radius - 16
+        draw.text((label_x, y - 9), str(number), fill="white", stroke_width=2, stroke_fill="black", font=font)
+    return marked
 
 
 def newest_screenshot(messages, turn_index):
