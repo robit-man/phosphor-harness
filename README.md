@@ -60,7 +60,7 @@ Three actions make navigation fast and precise:
 
 On X11, capture uses `scrot` or ImageMagick. On Wayland, it uses GNOME Screenshot on GNOME, Spectacle on Plasma, or `grim` where the compositor supports it. The XDG Screenshot portal is the Wayland fallback and may request your approval. A failed or black capture returns a tool error. Phosphor keeps its newest 40 screenshots under `state/screenshots/`.
 
-Input uses `xdotool` for X11 and XWayland clients. Pure Wayland sessions can use `ydotool` for pointer and text input where the user session permits it. Install `tesseract-ocr` for `find_text`. Set `PHOSPHOR_COMPUTER_DISPLAY` to target a specific X display, such as an Xvfb desktop.
+Input uses `xdotool` for X11 and XWayland clients. Pure Wayland sessions can use `ydotool` for pointer and text input where the user session permits it. Install `tesseract-ocr` to locate visible labels with `find_text` or click a unique exact label with `click_text`. Set `PHOSPHOR_COMPUTER_DISPLAY` to target a specific X display, such as an Xvfb desktop.
 
 ### Learned browser skills
 

@@ -91,6 +91,20 @@ def test_obvious_argument_spellings_are_accepted():
     assert (step["x"], step["y"], step["cells"], step["seconds"]) == (640, 361, [5, 3], 1.5)
 
 
+def test_click_text_requires_a_unique_exact_observation():
+    desktop = mock.Mock()
+    desktop.find_text.return_value = ([{"text": "Advanced", "x": 42, "y": 64}], 1)
+    desktop.to_screen.return_value = (84, 128)
+    assert computer._execute(desktop, {"action": "click_text", "text": "Advanced"}) == (84, 128)
+    desktop.to_screen.assert_called_once_with(42, 64)
+    desktop.click.assert_called_once_with("1", 1)
+    desktop.click.reset_mock()
+    desktop.find_text.return_value = ([{"text": "Advanced", "x": 42, "y": 64}], 2)
+    with pytest.raises(computer.ComputerError, match="exactly one"):
+        computer._execute(desktop, {"action": "click_text", "text": "Advanced"})
+    desktop.click.assert_not_called()
+
+
 def test_malformed_arguments_say_what_to_send():
     for bad, words in (({"action": "type", "text": {"a": 1}}, "text must be a string"),
                        ({"action": "left_click", "x": "left", "y": 2}, "x must be a whole number"),

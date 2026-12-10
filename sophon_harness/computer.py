@@ -24,7 +24,7 @@ SETTLE_S = 0.35
 _ACTIONS = (
     "screenshot", "grid", "mouse_move", "left_click", "right_click", "middle_click", "double_click",
     "triple_click", "left_click_drag", "left_mouse_down", "left_mouse_up", "type", "key", "hold_key",
-    "scroll", "wait", "cursor_position", "find_text",
+    "scroll", "wait", "cursor_position", "find_text", "click_text",
 )
 MAX_STEPS = 24
 _BUTTONS = {"left_click": ("1", 1), "right_click": ("3", 1), "middle_click": ("2", 1),
@@ -40,8 +40,8 @@ COMPUTER_TOOL = {
             "returns a new screenshot you can see. x and y are pixels in the latest full screenshot. To hit a "
             "small target precisely, call grid: it numbers cells across the screen (1 is top left, reading "
             "order); call grid again with a longer cells path such as [5, 3] to zoom further, then click with "
-            "that cells path instead of x and y. find_text reads the screen and returns the click point of "
-            "every visible match of text, for headings, links and buttons; click its x and y. Pass steps to run "
+            "that cells path instead of x and y. click_text clicks a unique visible label using the text argument. "
+            "find_text reads the screen and returns pixel positions for visible text matches. Pass steps to run "
             "several actions in order with one screenshot at the end, e.g. ctrl+l, type a URL, Return, wait. "
             "key takes xdotool names such as Return, ctrl+l, Page_Down, End, alt+Left, super. type enters "
             "literal text."
@@ -69,7 +69,7 @@ COMPUTER_TOOL = {
                 "divisions": {"type": "integer", "enum": [2, 3],
                               "description": "Cells per side for grid: 2 is quadrants, 3 is a 3 by 3 grid."},
                 "text": {"type": "string", "maxLength": 4000,
-                         "description": "Text for type, key names for key or hold_key, or the text to find."},
+                         "description": "Text to type, key names for key or hold_key, or the visible label for find_text or click_text."},
                 "direction": {"type": "string", "enum": list(_SCROLL)},
                 "amount": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Scroll clicks."},
                 "seconds": {"type": "number", "minimum": 0, "maximum": 30, "description": "For wait and hold_key."},
@@ -265,7 +265,8 @@ class Desktop:
         if _wayland():
             _run("ydotool", "mousemove", "--absolute", "-x", str(point[0]), "-y", str(point[1]))
         else:
-            _run("xdotool", "mousemove", "--sync", str(point[0]), str(point[1]))
+            # Waiting for movement hangs when the pointer is already at the target.
+            _run("xdotool", "mousemove", str(point[0]), str(point[1]))
 
     def click(self, button, repeat):
         if _wayland():
@@ -359,12 +360,24 @@ def _execute(desktop, arguments):
     """Run one literal action; return the screen point it acted on, if any."""
     action = arguments.get("action")
     divisions = arguments.get("divisions") or 3
-    point = None if action in ("screenshot", "wait", "type", "key", "hold_key", "cursor_position", "find_text") \
+    point = None if action in ("screenshot", "wait", "type", "key", "hold_key", "cursor_position", "find_text", "click_text") \
         else desktop.target(arguments, divisions)
     if action in _BUTTONS:
         if point is not None:
             desktop.move(point)
         desktop.click(*_BUTTONS[action])
+    elif action == "click_text":
+        label = " ".join((arguments.get("text") or "").casefold().split())
+        if not label:
+            raise ComputerError("click_text needs the visible label in text")
+        matches, total = desktop.find_text(label)
+        exact = [match for match in matches if not match.get("approximate")
+                 and " ".join(match["text"].casefold().split()) == label]
+        if len(exact) != 1 or total != len(matches):
+            raise ComputerError("click_text needs exactly one visible match. Inspect matches with find_text or use grid.")
+        point = desktop.to_screen(exact[0]["x"], exact[0]["y"])
+        desktop.move(point)
+        desktop.click(*_BUTTONS["left_click"])
     elif action == "mouse_move":
         if point is None:
             raise ComputerError("mouse_move needs x and y or cells")

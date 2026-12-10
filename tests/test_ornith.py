@@ -428,7 +428,7 @@ class OrnithTests(unittest.TestCase):
         with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
             turn = model._structured_generation([{"role": "user", "content": "What time is it?"}],
                                                 tools, 160, Event())
-        self.assertEqual(budgets, [160, 320])
+        self.assertEqual(budgets, [256, 512])
         self.assertEqual([call.id for call in turn.calls], ["complete"])
 
     def test_explicit_calculator_request_keeps_native_args_and_excludes_other_schemas(self):
@@ -653,6 +653,68 @@ if __name__ == "__main__":
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithScreenshotTests(unittest.TestCase):
+    def test_repeated_desktop_action_can_recover_with_another_native_tool_round(self):
+        from sophon_harness.computer import COMPUTER_TOOL
+        from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+
+        previous = NativeToolCall("first-click", "computer", {"action": "left_click", "x": 4, "y": 8})
+        replies = iter([
+            {"action": "left_click", "x": 4, "y": 8},
+            {"action": "find_text", "text": "Advanced settings"},
+        ])
+        sent = []
+
+        def handler(request):
+            sent.append(json.loads(request.content))
+            return completion(finish="tool_calls", calls=[{"id": f"action-{len(sent)}", "type": "function",
+                "function": {"name": "computer", "arguments": json.dumps(next(replies))}}])
+
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model.complete_turn([
+                {"role": "user", "content": "Open the advanced settings and check the current mode."},
+                NativeAssistantTurn("", (previous,)).as_message(),
+                NativeToolResult(previous, "ok", {"ok": True, "action": "left_click"}).as_message(),
+            ], tools=[COMPUTER_TOOL], max_new_tokens=160, cancelled=Event())
+        self.assertEqual([request["tool_choice"] for request in sent], ["auto", "auto"])
+        self.assertIn("duplicates an earlier action", sent[1]["messages"][0]["content"])
+        self.assertEqual(turn.calls[0].arguments, {"action": "find_text", "text": "Advanced settings"})
+
+    def test_context_recovery_keeps_the_request_and_current_screen_receipts(self):
+        from sophon_harness.ornith import _SCREEN_OBSERVATION
+
+        sent = []
+
+        def handler(request):
+            sent.append(json.loads(request.content)["messages"])
+            if len(sent) <= 2:
+                return httpx.Response(400, json={"error": {
+                    "message": "request (9502 tokens) exceeds the available context size (8192 tokens)",
+                }})
+            return completion(content="The new panel is open.")
+
+        user = {"role": "user", "content": "Open the new panel and verify its title."}
+        call = {"role": "assistant", "content": "", "tool_calls": [{"id": "inspect"}]}
+        screen = {"role": "user", _SCREEN_OBSERVATION: True, "content": [
+            {"type": "text", "text": "Screen after your last computer action:"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]}
+        receipt = {"role": "tool", "name": "computer", "tool_call_id": "inspect", "content": json.dumps({
+            "status": "ok", "data": {"action": "screenshot", "screenshot": {
+                "width": 900, "height": 600, "visible_text": ["0,0: New panel", "x" * 1600],
+            }},
+        })}
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            answer = model._chat([{"role": "user", "content": "Previous unrelated question."},
+                                  user, call, receipt, screen], max_tokens=160)
+        self.assertEqual(sent[1][:3], [user, call, receipt])
+        self.assertEqual(sent[2][:2], [user, call])
+        self.assertEqual(sent[2][-1]["content"], screen["content"])
+        self.assertNotIn(_SCREEN_OBSERVATION, sent[2][-1])
+        compact_screen = json.loads(sent[2][2]["content"])["data"]["screenshot"]
+        self.assertEqual(compact_screen["width"], 900)
+        self.assertEqual(compact_screen["visible_text"][0], "0,0: New panel")
+        self.assertEqual(answer["content"], "The new panel is open.")
+
     def test_newest_computer_screenshot_reaches_the_model_as_an_image(self):
         import os
         from pathlib import Path
@@ -686,6 +748,9 @@ class OrnithScreenshotTests(unittest.TestCase):
             with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
                 model.complete_turn(messages, tools=[COMPUTER_TOOL], max_new_tokens=100, cancelled=Event())
         rendered = sent[0]["messages"]
+        self.assertEqual(sent[0]["tool_choice"], "auto")
+        self.assertTrue(sent[0]["chat_template_kwargs"]["enable_thinking"])
+        self.assertGreater(sent[0]["max_tokens"], 100)
         images = [(index, part) for index, message in enumerate(rendered) if isinstance(message.get("content"), list)
                   for part in message["content"] if part.get("type") == "image_url"]
         self.assertEqual(len(images), 1)

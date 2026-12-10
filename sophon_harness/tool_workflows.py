@@ -42,6 +42,13 @@ WORKFLOWS = (
         "screenshot confirms the captured page. Verify reference facts and current conditions at a source. "
         "Use the headlines tool for news coverage."
     )),
+    ToolWorkflow("desktop_control", frozenset({"computer"}), (
+        "Use computer click_text with the exact visible label to click a labeled control. "
+        "Use find_text for reported matches if the label is ambiguous. "
+        "For a control without a readable label, use grid to locate it. "
+        "If the screen shows the action had no effect, gather better evidence and choose a different next step. "
+        "Verify the requested change on the resulting screen before reporting success."
+    )),
 )
 
 

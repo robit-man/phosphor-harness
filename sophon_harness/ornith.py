@@ -45,13 +45,22 @@ FAILURE_INSTRUCTIONS = (
 # Adapted from the pinned Qwen Omni Adapters live-call system prompt.
 _VOICE_GUIDANCE = (
     "Speak naturally to the person in the current exchange and answer their latest words directly. "
-    "Use acoustic observations as context when they matter to the request. Keep everyday replies to one or two "
-    "short sentences. Use supplied tools to carry out requested actions on this device. Treat those schemas as "
-    "executable capabilities. Check the tool result before reporting an outcome, and use any failure receipt "
-    "to recover or explain the blocker. For a current date, time, or time zone, call get_current_time "
+    "Use acoustic observations when they matter. For a current date, time, or time zone, call get_current_time "
     "during the current turn. Use the receipt's formatted date verbatim when giving the full date, "
     "including its verified weekday. A previous answer does not check the current clock."
 )
+_ACTION_GUIDANCE = (
+    "Your job is to help the operator accomplish their request on this device. Think through the intended outcome. "
+    "When the route is unclear, discover available capabilities, inspect the current state, and consider how to combine "
+    "tools in sequence. Use each result to choose the next useful step and verify that the requested outcome happened. "
+    "When one approach fails, diagnose it and try a different permitted route supported by the evidence. Continue "
+    "through as many reasoning and tool rounds as the task needs within the same request. Finish when you have a "
+    "verified result or have exhausted the reasonable routes. Report a "
+    "specific blocker only after that investigation. Ask only for essential information you cannot obtain or required "
+    "authorization. Respect access controls. Keep the final answer concise and say what the evidence established. "
+    "For conversation or questions that need no action, reply directly."
+)
+_SCREEN_OBSERVATION = "_phosphor_screen_observation"
 _REASONING_SETTING_GUIDANCE = (
     "This voice interface can play the local model's live reasoning through a separate channel. "
     "Requests to make that stream audible or available are requests about a supported device setting. "
@@ -168,6 +177,10 @@ class OrnithTokenLimit(ValueError):
     """The response ran out of generation tokens before it could finish."""
 
 
+class OrnithContextLimit(ValueError):
+    """The current request still exceeds the model window after compaction."""
+
+
 class OrnithTurnInterrupted(RuntimeError):
     """The acoustic session superseded an in-flight request."""
 
@@ -242,18 +255,48 @@ def _system_instruction(messages, text):
 
 
 def _compact_completed_turns(messages):
-    last_user = max((i for i, message in enumerate(messages) if message["role"] == "user"), default=0)
+    user_turns = [i for i, message in enumerate(messages)
+                  if message["role"] == "user" and not message.get(_SCREEN_OBSERVATION)]
+    if len(user_turns) < 2:
+        return messages
+    last_user = user_turns[-1]
     earlier = messages[:last_user]
     compact = [message for message in earlier
-               if message["role"] != "tool" and not message.get("tool_calls")]
+               if message["role"] != "tool" and not (message.get("tool_calls") or message.get(_SCREEN_OBSERVATION))]
     if len(compact) != len(earlier):
         return [*compact, *messages[last_user:]]
-    user_turns = [i for i, message in enumerate(earlier) if message["role"] == "user"]
-    if not user_turns:
-        return messages
-    first_user = user_turns[0]
-    next_user = user_turns[1] if len(user_turns) > 1 else last_user
-    return [*messages[:first_user], *messages[next_user:]]
+    return [*messages[:user_turns[0]], *messages[user_turns[1]:]]
+
+
+def _compact_screen_receipts(messages):
+    screens = []
+    for index, message in enumerate(messages):
+        if message["role"] != "tool" or message.get("name") != "computer":
+            continue
+        envelope = json.loads(message["content"])
+        data = envelope.get("data")
+        screen = data.get("screenshot") if isinstance(data, dict) else None
+        if isinstance(screen, dict):
+            screens.append((index, message, envelope, screen))
+    compact = list(messages)
+    for position, (index, message, envelope, screen) in enumerate(screens):
+        lines = screen.get("visible_text")
+        if not isinstance(lines, list) or not lines:
+            continue
+        if position < len(screens) - 1:
+            screen.pop("visible_text")
+        elif sum(len(line) + 1 for line in lines) > 1200:
+            kept, size = [], 0
+            for line in lines:
+                if size + len(line) + 1 > 1200:
+                    break
+                kept.append(line)
+                size += len(line) + 1
+            screen["visible_text"] = [*kept, "[More screen text is available through find_text or grid.]"]
+        else:
+            continue
+        compact[index] = {**message, "content": json.dumps(envelope, ensure_ascii=False)}
+    return compact
 
 
 def _context_rejected(response):
@@ -509,7 +552,9 @@ class OrnithBackplane:
         try:
             while True:
                 payload = {
-                    "model": self.model, "messages": messages, "max_tokens": max_tokens,
+                    "model": self.model, "max_tokens": max_tokens,
+                    "messages": [{key: value for key, value in message.items() if key != _SCREEN_OBSERVATION}
+                                 for message in messages],
                     "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, **options,
                 }
                 if diagnostics is not None:
@@ -522,8 +567,10 @@ class OrnithBackplane:
                     response.raise_for_status()
                     break
                 compact = _compact_completed_turns(messages)
-                if len(compact) == len(messages):
-                    response.raise_for_status()
+                if compact == messages:
+                    compact = _compact_screen_receipts(messages)
+                if compact == messages:
+                    raise OrnithContextLimit("the current turn exceeds the model's context window")
                 messages = compact
             choice = response.json()["choices"][0]
             if choice["finish_reason"] == "length":
@@ -755,7 +802,8 @@ class OrnithBackplane:
             return NativeAssistantTurn("The tool returned a result I couldn't read aloud safely.", ())
 
     def _structured_generation(self, rendered, tools, max_new_tokens, cancelled, *, require_tool=False,
-                               replacement=None, dictated_content=None, require_stdin=False, workflow=(), task_progress=None):
+                               replacement=None, dictated_content=None, require_stdin=False, workflow=(), task_progress=None,
+                               following_receipt=False):
         options = {"tools": tools, "tool_choice": "required" if require_tool else "auto"} if tools else {}
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
         if THINKING_TOOL in schemas:
@@ -782,6 +830,14 @@ class OrnithBackplane:
             else:
                 options["reasoning_budget_tokens"] = 96
                 max_new_tokens = max(max_new_tokens, 640)
+        elif following_receipt:
+            options["chat_template_kwargs"] = {"enable_thinking": True}
+            options["reasoning_budget_tokens"] = 128
+            max_new_tokens = max(max_new_tokens, 384)
+        elif tools and task_progress is None:
+            options["chat_template_kwargs"] = {"enable_thinking": True}
+            options["reasoning_budget_tokens"] = 64
+            max_new_tokens = max(max_new_tokens, 256)
         for attempt in range(2):
             if cancelled.is_set():
                 return None
@@ -807,6 +863,10 @@ class OrnithBackplane:
                         if error.validator == "const" and error.absolute_path:
                             field = error.absolute_path[-1]
                             raise ValueError(f"set {call.name}.{field} to {error.validator_value!r}")
+                        if error.validator == "enum" and error.absolute_path:
+                            field = error.absolute_path[-1]
+                            choices = ", ".join(map(str, error.validator_value))
+                            raise ValueError(f"choose {call.name}.{field} from: {choices}")
                         raise ValueError(f"{call.name} failed its {error.validator} schema rule")
                     if task_progress is not None:
                         task_progress.validate_call(call)
@@ -820,6 +880,10 @@ class OrnithBackplane:
                         raise ValueError(f"write the dictated lines with this exact content: {dictated_content!r}")
                     calls.append(call)
                 return NativeAssistantTurn("" if task_progress is not None else turn.text, tuple(calls))
+            except OrnithContextLimit:
+                if task_progress is not None or cancelled.is_set():
+                    return None
+                return NativeAssistantTurn("The model ran out of context before it could finish checking that.", ())
             except ValueError as error:
                 if cancelled.is_set():
                     return None
@@ -890,8 +954,10 @@ class OrnithBackplane:
             after = shown[0] + 1
             while after < len(rendered) and rendered[after]["role"] == "tool":
                 after += 1
-            rendered.insert(after, {"role": "user", "content": [
-                {"type": "text", "text": "Screen after your last computer action:"}, image_part(shown[1]),
+            rendered.insert(after, {"role": "user", _SCREEN_OBSERVATION: True, "content": [
+                {"type": "text", "text": "Screen after your last computer action. Continue the same request. "
+                 "To click a control with readable text, use the computer action click_text and put its exact visible label in text."},
+                image_part(shown[1]),
             ]})
         if (request and _DIRECT_DATE.fullmatch(request.strip().replace("’", "'").rstrip(" .?!"))
                 and any(tool["function"]["name"] == "get_current_time" for tool in tools or ())):
@@ -900,6 +966,8 @@ class OrnithBackplane:
             if media.audio_observation:
                 rendered[audio_index]["content"] += "\n\nAcoustic observation: " + json.dumps(media.audio_observation)
             rendered = _system_instruction(rendered, _VOICE_GUIDANCE)
+        if tools:
+            rendered = _system_instruction(rendered, _ACTION_GUIDANCE)
         if request and media is not None and media.grounded_task is not None and not media.visual_evidence:
             if task_turn := self._grounded_turn(
                 media.grounded_task, request, rendered, current, tools or [], cancelled,
@@ -1182,6 +1250,7 @@ class OrnithBackplane:
             dictated_content=dictated_content,
             require_stdin=stdin_next,
             workflow=tuple(workflow.name for workflow in workflows),
+            following_receipt=bool(result_names),
         )
         if turn is None:
             return None
@@ -1194,20 +1263,34 @@ class OrnithBackplane:
             turn = NativeAssistantTurn(turn.text, calls)
         if turn.text == "I couldn't form a valid tool request for that turn." and result_names:
             return self._final_answer(rendered, max(max_new_tokens, 256), cancelled,
-                                      failure_text="I couldn't summarize the tool result. Ask me to try again.",
+                                      failure_text="I couldn't verify the requested outcome from the tool results.",
                                       verified_browser=verified_browser)
         previous = [call for calls in rounds for call in calls]
-        novel = []
-        for call in turn.calls:
-            if any(item.name == call.name and item.arguments == call.arguments for item in novel):
-                continue
-            matching = [entry for entry in previous
-                        if entry["function"] == {"name": call.name, "arguments": call.arguments}]
-            if not matching:
-                novel.append(call)
-            elif (call.name == "shell" and any(call.arguments == arguments for _, arguments in pending)
-                  or len(matching) == 1 and failed_calls.get(matching[0]["id"]) == "repeat_read_once"):
-                novel.append(call)
+
+        def new_calls(proposed):
+            novel = []
+            for call in proposed:
+                if any(item.name == call.name and item.arguments == call.arguments for item in novel):
+                    continue
+                matching = [entry for entry in previous
+                            if entry["function"] == {"name": call.name, "arguments": call.arguments}]
+                if (not matching or call.name == "shell" and any(call.arguments == arguments for _, arguments in pending)
+                        or len(matching) == 1 and failed_calls.get(matching[0]["id"]) == "repeat_read_once"):
+                    novel.append(call)
+            return novel
+
+        novel = new_calls(turn.calls)
+        if turn.calls and not novel and any(call.name == "computer" for call in turn.calls):
+            alternative = self._structured_generation(_system_instruction(
+                rendered, "The proposed desktop action duplicates an earlier action and was not executed. "
+                "Use the current screen and receipts to choose a different useful tool action. "
+                "When the target is uncertain, locate it with a fresh observation before acting. "
+                "Give a final answer when the result is verified or a specific blocker remains.",
+            ), allowed, max_new_tokens, cancelled, following_receipt=True)
+            if alternative is None:
+                return None
+            turn = alternative
+            novel = new_calls(turn.calls)
         if turn.calls and not novel:
             return self._final_answer(rendered, max_new_tokens, cancelled,
                                       failure_text="The tool couldn't complete that request with the available information.",
