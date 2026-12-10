@@ -1,7 +1,7 @@
 """Literal desktop control: screenshots, pointer and keyboard, executed exactly as requested.
 
 Every action returns a fresh screenshot, which the backplane attaches to the model's context as an
-image. Coordinates are pixels of the latest full screenshot. For small targets the model can zoom
+image. Coordinates are pixels of the latest screenshot view. For small targets the model can zoom
 with ``grid``: the screen (or a cell) is split into numbered cells, the chosen cell is cropped and
 enlarged, and a click can then name the cell path instead of guessing coordinates.
 """
@@ -30,15 +30,15 @@ ZOOM_EDGE = 1024
 KEEP_SCREENSHOTS = 40
 SETTLE_S = 0.35
 _ACTIONS = (
-    "screenshot", "grid", "mouse_move", "left_click", "right_click", "middle_click", "double_click",
+    "screenshot", "grid", "mouse_move", "click", "left_click", "right_click", "middle_click", "double_click",
     "triple_click", "left_click_drag", "left_mouse_down", "left_mouse_up", "type", "key", "hold_key",
     "scroll", "wait", "cursor_position", "find_text", "click_text", "open_file", "diagnostics",
-    "read_focused_text", "select_text",
+    "read_focused_text", "select_text", "locate_control",
 )
 INPUT_ACTIONS = frozenset(_ACTIONS) - {"screenshot", "grid", "wait", "cursor_position", "find_text", "diagnostics",
-                                       "read_focused_text"}
+                                       "read_focused_text", "locate_control"}
 MAX_STEPS = 24
-_BUTTONS = {"left_click": ("1", 1), "right_click": ("3", 1), "middle_click": ("2", 1),
+_BUTTONS = {"click": ("1", 1), "left_click": ("1", 1), "right_click": ("3", 1), "middle_click": ("2", 1),
             "double_click": ("1", 2), "triple_click": ("1", 3)}
 _SCROLL = {"up": "4", "down": "5", "left": "6", "right": "7"}
 _EVDEV_BUTTONS = {"1": 272, "2": 274, "3": 273}
@@ -76,14 +76,16 @@ COMPUTER_TOOL = {
         "name": "computer",
         "description": (
             "Control this computer's screen directly with the mouse and keyboard, like a person. Every action "
-            "returns a new screenshot you can see. x and y are pixels in the latest full screenshot. To hit a "
+            "returns a new screenshot you can see. x and y are pixels in the latest screenshot view. To hit a "
             "small target precisely, call grid: it numbers cells in the focused window when available (1 is top left, reading "
             "order); call grid again with a longer cells path such as [5, 3] to zoom further, then click with "
             "that cells path instead of x and y. Use space screen when working across the whole desktop. "
             "click_text clicks a unique visible label using the text argument. "
             "A screenshot can show the focused window in detail. Set space to screen for the full desktop view. "
-            "find_text reads the screen and returns pixel positions for visible text matches. Pass steps to run "
-            "several actions in order with one screenshot at the end, e.g. ctrl+l, type a URL, Return, wait. "
+            "find_text reads the screen and returns pixel positions for visible text matches. "
+            "locate_control estimates the position of a described visual control such as an icon. "
+            "For a distinctive color, pass color and optionally shape to list positions measured directly from the screen. "
+            "Pass steps to run several actions in order with one screenshot at the end, e.g. ctrl+l, type a URL, Return, wait. "
             "key takes chords such as Ctrl+L, Shift+Tab, Alt+Left, F1 through F12, Return, Space, and Escape. "
             "Tab and Shift+Tab move focus. Use KP_0 through KP_9 for keypad keys and a space between separate chords. type enters "
             "literal text. read_focused_text reads the active editable surface. select_text selects one exact "
@@ -113,13 +115,15 @@ COMPUTER_TOOL = {
                 "divisions": {"type": "integer", "enum": [2, 3],
                               "description": "Cells per side for grid: 2 is quadrants, 3 is a 3 by 3 grid."},
                 "text": {"type": "string", "maxLength": 4000,
-                         "description": "Text to type, key names for key or hold_key, or the visible label for find_text or click_text."},
+                         "description": "Text to type, key names, a visible label, or the icon description for locate_control."},
                 "path": {"type": "string", "maxLength": 4096,
                          "description": "Absolute path of an existing local file for open_file."},
                 "window": {"type": "string", "maxLength": 180,
                            "description": "Window ID from the screenshot or window_status. Scopes text lookup, grid, and window-space coordinates."},
                 "space": {"type": "string", "enum": ["screen", "window"],
-                          "description": "Use window for x/y pixels in a focused window preview, with its window ID. The default is the full screenshot."},
+                          "description": "Use screen for full-screen x/y, such as find_text matches. The default follows the latest screenshot view."},
+                "color": {"type": "string", "maxLength": 32, "description": "CSS color name or hex color for locate_control."},
+                "shape": {"type": "string", "enum": ["round"], "description": "Optional round silhouette for locate_control."},
                 "direction": {"type": "string", "enum": list(_SCROLL)},
                 "amount": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Scroll clicks."},
                 "seconds": {"type": "number", "minimum": 0, "maximum": 30, "description": "For wait and hold_key."},
@@ -287,6 +291,7 @@ class Desktop:
         self.scale = 1.0
         self.screen = (0, 0)
         self.grid_window = None
+        self.preview_window = None
         self._input_process = None
         self._input_lock = Lock()
 
@@ -372,6 +377,7 @@ class Desktop:
             draw.line((x, y - 9, x, y + 9), fill=(255, 0, 255), width=2)
         path = self._save(image, "screen")
         detail = None
+        self.preview_window = None
         if preview and focus:
             window, (left, top, right, bottom) = focus
             left, top = max(0, left), max(0, top)
@@ -381,9 +387,17 @@ class Desktop:
                 scale = min(1.0, FOCUSED_EDGE / max(width, height))
                 crop = full.crop((left, top, right, bottom)).resize((round(width * scale), round(height * scale)), Image.LANCZOS)
                 detail = {"path": str(self._save(crop, "window")), "window": window, "width": crop.width, "height": crop.height}
+                if regions := distinctive_controls(crop):
+                    detail["distinctive_controls"] = [
+                        {**hit, "click": {"action": "left_click", "x": hit["x"], "y": hit["y"],
+                                          "space": "window", "window": window}}
+                        for hit in regions
+                    ]
+                self.preview_window = window
         return {"path": str(path), "width": image.width, "height": image.height,
                 "screen_width": self.screen[0], "screen_height": self.screen[1],
                 "pointer": None if pointer is None else [round(v * self.scale) for v in pointer],
+                **({"focused_window": focus[0]} if focus else {}),
                 **({"focus_preview": detail} if detail else {}),
                 **({"focused_editor": editor} if editor else {}),
                 **({"visible_text": text} if text is not None else {})}
@@ -413,6 +427,7 @@ class Desktop:
         from PIL import Image, ImageDraw, ImageFont
 
         full = self._capture()
+        self.preview_window = None
         self.screen = full.size
         self.scale = min(1.0, SCREENSHOT_EDGE / max(full.size))
         if window is None and space != "screen" and _display_env().get("DISPLAY"):
@@ -477,8 +492,9 @@ class Desktop:
             left, top, right, bottom = self.region(arguments["cells"], divisions, window=window)
             return round((left + right) / 2), round((top + bottom) / 2)
         if "x" in arguments and "y" in arguments:
-            if arguments.get("space") == "window":
-                window = arguments.get("window")
+            space = arguments.get("space") or ("window" if self.preview_window else "screen")
+            if space == "window":
+                window = arguments.get("window") or self.preview_window
                 if not window:
                     raise ComputerError("Window-space coordinates need the ID from the window preview.")
                 if not self.screen[0]:
@@ -664,8 +680,9 @@ def _execute(desktop, arguments):
                  and screen_text.label_key(match["text"]) == wanted]
         if len(exact) != 1 or total != len(matches):
             raise ComputerError("No click was sent. click_text needs exactly one visible match. "
-                                "If a candidate matches the target on screen, call left_click with its x and y. You can also scope the "
-                                "search to a window, zoom with grid, or use a keyboard shortcut.",
+                                "To click a known text match, call left_click with its x and y in space screen. "
+                                "For a visible icon, call locate_control with its description and any distinctive color or shape. "
+                                "You can also use the window grid or a keyboard shortcut.",
                                 cause="label_not_unique" if exact else "label_not_found", matches=matches)
         point = desktop.to_screen(exact[0]["x"], exact[0]["y"])
         desktop.move(point)
@@ -750,9 +767,9 @@ def run_computer(arguments: dict) -> dict:
                     time.sleep(SETTLE_S)
                 full = desktop.capture_full()
                 matches, total = desktop.find_text(step.get("text") or "", full=full, window=step.get("window"))
-                shot = desktop.screenshot(with_text=False, full=full)
+                shot = desktop.screenshot(with_text=False, full=full, preview=step.get("space") != "screen")
                 return {"ok": True, "action": action, "backend": input_backend(), "completed_steps": done, "query": step.get("text"),
-                        "matches": matches, "match_count": total, "screenshot": shot}
+                        "matches": matches, "match_count": total, "coordinate_space": "screen", "screenshot": shot}
             if action in {"read_focused_text", "select_text"}:
                 if number != len(steps) - 1:
                     raise ComputerError(f"{action} must be the last step so its receipt is visible before further edits")
@@ -817,6 +834,65 @@ def screenshot_focus(message):
     except (TypeError, ValueError, KeyError):
         pass
     return None
+
+
+def color_regions(path, color, shape):
+    """Return centers and extents of visible connected regions in the requested color."""
+    import numpy as np
+    from PIL import Image, ImageColor
+    target = Image.new("RGB", (1, 1), ImageColor.getrgb(color)).convert("HSV").getpixel((0, 0))
+    with Image.open(path) as image:
+        hue, saturation, value = np.asarray(image.convert("HSV"), dtype=np.int16).transpose(2, 0, 1)
+    if target[1] < 45:
+        mask = (saturation < 55) & (np.abs(value - target[2]) <= 65)
+    else:
+        difference = np.abs(hue - target[0])
+        mask = (np.minimum(difference, 256 - difference) <= 22) & (saturation >= 75) & (value >= 65)
+    return [hit for hit, _ in _visible_regions(mask, shape)]
+
+
+def _visible_regions(mask, shape):
+    import numpy as np
+    from scipy import ndimage
+
+    labels, _ = ndimage.label(mask)
+    sizes = np.bincount(labels.ravel())
+    regions = []
+    for index, region in enumerate(ndimage.find_objects(labels), start=1):
+        if region is None or sizes[index] < 35:
+            continue
+        rows, columns = region
+        width, height = columns.stop - columns.start, rows.stop - rows.start
+        if min(width, height) < 5:
+            continue
+        if shape == "round":
+            fill = sizes[index] / (width * height)
+            if not 0.75 <= width / height <= 1.33 or not 0.49 <= fill <= 0.89:
+                continue
+        regions.append(({"x": (columns.start + columns.stop) // 2, "y": (rows.start + rows.stop) // 2,
+                         "width": width, "height": height, "pixels": int(sizes[index])}, region))
+    return sorted(regions, key=lambda item: -item[0]["pixels"])[:12]
+
+
+def distinctive_controls(image):
+    """Measure prominent saturated round regions in a focused view without identifying their function."""
+    try:
+        import numpy as np
+
+        hue, saturation, value = np.asarray(image.convert("HSV")).transpose(2, 0, 1)
+        mask = (saturation >= 100) & (value >= 85)
+        regions = _visible_regions(mask, "round")
+    except ImportError:
+        return []
+    hints = []
+    colors = ("red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta", "red")
+    for hit, region in regions:
+        if not 11 <= min(hit["width"], hit["height"]) <= min(image.size) * 0.25:
+            continue
+        hue_bins = np.digitize(hue[region][mask[region]], [10, 27, 47, 112, 139, 184, 209, 245])
+        color = colors[int(np.bincount(hue_bins).argmax())]
+        hints.append({**hit, "color": color, "shape": "round"})
+    return hints[:6]
 
 
 def newest_screenshot(messages, turn_index):

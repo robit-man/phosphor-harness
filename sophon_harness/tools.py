@@ -604,6 +604,30 @@ class PortalTools:
 
         def dispatch(call, cancelled):
             request = getattr(media, "user_text", None) or messages[-1].get("content", "")
+            if call.name == "computer" and call.arguments.get("action") == "locate_control":
+                if cancelled.is_set():
+                    return NativeToolResult(call, "cancelled", None)
+                locator = getattr(runtime.backplane, "locate_screen_control", None)
+                target = call.arguments.get("text")
+                if locator is None or not isinstance(target, str) or not target.strip() or call.arguments.get("steps"):
+                    return NativeToolResult(call, "error", {"error": "visual_locator_unavailable",
+                        "message": "Use locate_control alone with a visible control description, or use the desktop grid."})
+                capture = run_computer({"action": "screenshot", "space": call.arguments.get("space")})
+                if not capture.get("ok"):
+                    return NativeToolResult(call, "error", capture)
+                screenshot = capture["screenshot"]
+                window = call.arguments.get("window")
+                if window and screenshot.get("focused_window") != window:
+                    return NativeToolResult(call, "error", {"error": "locator_window_mismatch",
+                        "message": "Focus the requested window, then locate the control in it."})
+                try:
+                    located = locator(screenshot, target, color=call.arguments.get("color"), shape=call.arguments.get("shape"))
+                except (RuntimeError, ValueError):
+                    if cancelled.is_set():
+                        return NativeToolResult(call, "cancelled", None)
+                    return NativeToolResult(call, "error", {"error": "visual_locator_failed",
+                        "message": "The visual locator did not return a usable point. Try the grid or keyboard focus."})
+                return NativeToolResult(call, "ok", {**located, "action": "locate_control", "screenshot": screenshot})
             if (not cancelled.is_set() and call.name == "desktop_controls" and call.arguments.get("action") == "media_open_link"
                     and not browser_learning.grounded_navigation(call.arguments.get("url"), request)):
                 return NativeToolResult(call, "error", {"error": "media_link_unverified", "retry_mode": "correct_arguments",

@@ -68,11 +68,32 @@ def test_grid_defaults_to_the_focused_window_and_keeps_its_click_scope(monkeypat
 def test_window_preview_coordinates_reproject_and_clamp(monkeypatch):
     desktop = computer.Desktop()
     desktop.screen = (3840, 2160)
+    desktop.preview_window = "0x22"
     monkeypatch.setattr(computer, "window_bounds", lambda *_: (1920, 1080, 1920, 1080))
 
     assert desktop.target({"x": 120, "y": 90, "space": "window", "window": "0x22"}, 3) == (2160, 1260)
+    assert desktop.target({"x": 120, "y": 90}, 3) == (2160, 1260)
+    assert desktop.target({"x": 120, "y": 90, "space": "screen"}, 3) == (120, 90)
     with pytest.raises(computer.ComputerError, match="outside"):
         desktop.target({"x": 960, "y": 90, "space": "window", "window": "0x22"}, 3)
+
+
+def test_color_regions_find_round_controls_and_ignore_bands(tmp_path):
+    from PIL import Image, ImageDraw
+
+    path = tmp_path / "screen.png"
+    frame = Image.new("RGB", (160, 100))
+    paint = ImageDraw.Draw(frame)
+    paint.ellipse((20, 10, 44, 34), fill="#325edb")
+    paint.rectangle((10, 65, 105, 80), fill="#325edb")
+    frame.save(path)
+
+    regions = computer.color_regions(path, "blue", "round")
+
+    assert [(region["x"], region["y"]) for region in regions] == [(32, 22)]
+    assert [(region["x"], region["y"], region["color"]) for region in computer.distinctive_controls(frame)] == [
+        (32, 22, "blue"),
+    ]
 
 
 def test_steps_are_validated_before_input_runs(monkeypatch, tmp_path):

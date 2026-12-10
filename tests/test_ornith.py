@@ -72,6 +72,21 @@ class OrnithTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "available tool"):
             OrnithBackplane._decode({"content": reply}, [])
 
+    def test_visual_locator_converts_a_normalized_point_to_focused_window_pixels(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        payload = completion(content='{"found":true,"x":750,"y":100,"observation":"A gear icon."}')
+        with TemporaryDirectory() as directory, OrnithBackplane(
+            "http://127.0.0.1", "ornith", transport=httpx.MockTransport(lambda _: payload),
+        ) as model:
+            frame = Path(directory) / "window.png"
+            frame.write_bytes(b"\x89PNG\r\n\x1a\n")
+            result = model.locate_screen_control({"focus_preview": {"path": str(frame), "window": "0x22", "width": 800,
+                                                                    "height": 600}}, "Locate the settings icon.")
+        self.assertEqual(result["estimated_click"], {"action": "left_click", "x": 600, "y": 60, "space": "window",
+                                                       "window": "0x22"})
+
     def test_verified_browser_result_recovers_from_repeated_navigation(self):
         from sophon_harness.learned_skills import FOLLOW_LINK, FOLLOW_LINK_SCHEMA
         from training_suite.models.native_turn import NativeToolCall
