@@ -5,6 +5,7 @@ import io
 import json
 import subprocess
 import tarfile
+from urllib.error import HTTPError
 
 import pytest
 
@@ -103,6 +104,7 @@ def fake_release(monkeypatch, version="0.4.22"):
     latest = json.dumps({"name": "phosphor-harness", "version": version,
                          "dist": {"tarball": url, "integrity": integrity}}).encode()
     monkeypatch.setattr(update, "fetch", lambda target, _limit: tarball if target == url else latest)
+    return latest, url, tarball
 
 
 def record_commands(monkeypatch, active):
@@ -143,3 +145,55 @@ def test_updater_leaves_a_stopped_voice_service_stopped(tmp_path, monkeypatch):
     commands = record_commands(monkeypatch, [False])
     update.update(tmp_path)
     assert not any(command[:3] == ["systemctl", "--user", "start"] for command in commands)
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_tarball_404_retries_at_a_fresh_url_and_checks_integrity(tmp_path, monkeypatch, valid):
+    (tmp_path / "installed.json").write_text('{"version":"0.4.21","args":[]}')
+    latest, tarball_url, tarball = fake_release(monkeypatch)
+    commands = record_commands(monkeypatch, [False])
+    calls, delays = [], []
+
+    def fetch(url, limit):
+        calls.append(url)
+        if url.endswith("/latest"):
+            return latest
+        assert limit == update.MAX_PACKAGE_BYTES
+        if url == tarball_url:
+            raise HTTPError(url, 404, "Not Found", None, None)
+        assert url.startswith(tarball_url + "?phosphor-retry=")
+        return tarball if valid else b"wrong tarball"
+
+    monkeypatch.setattr(update, "fetch", fetch)
+    monkeypatch.setattr(update.time, "sleep", delays.append)
+    if valid:
+        update.update(tmp_path)
+        assert [command[0] for command in commands] == ["systemctl", "bash"]
+    else:
+        with pytest.raises(ValueError, match="integrity check"):
+            update.update(tmp_path)
+        assert commands == []
+    assert len(calls) == 3 and delays == [2]
+
+
+def test_persistent_tarball_404_defers_without_installing(tmp_path, monkeypatch, capsys):
+    installed = tmp_path / "installed.json"
+    current = '{"version":"0.4.21","args":[]}'
+    installed.write_text(current)
+    latest, tarball_url, _ = fake_release(monkeypatch)
+    commands = record_commands(monkeypatch, [])
+    attempts, delays = [], []
+
+    def fetch(url, _limit):
+        if url.endswith("/latest"):
+            return latest
+        attempts.append(url)
+        raise HTTPError(url, 404, "Not Found", None, None)
+
+    monkeypatch.setattr(update, "fetch", fetch)
+    monkeypatch.setattr(update.time, "sleep", delays.append)
+    update.update(tmp_path)
+    assert not commands and installed.read_text() == current
+    assert delays == [2, 6]
+    assert attempts[0] == tarball_url and len(set(attempts)) == 3
+    assert "next update check" in capsys.readouterr().out

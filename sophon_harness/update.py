@@ -10,7 +10,9 @@ import re
 import subprocess
 import sys
 import tarfile
+import time
 from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
@@ -34,6 +36,23 @@ def fetch(url, limit):
     if len(data) > limit:
         raise ValueError("The npm response exceeds its size limit.")
     return data
+
+
+def fetch_tarball(url):
+    """Retry a newly advertised tarball through a fresh CDN cache key."""
+    for delay in (0, 2, 6):
+        target = url
+        if delay:
+            time.sleep(delay)
+            target = f"{url}?phosphor-retry={time.time_ns()}"
+        try:
+            return fetch(target, MAX_PACKAGE_BYTES)
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            if delay == 0:
+                print("npm returned HTTP 404 for the new tarball. Retrying with a fresh URL.", flush=True)
+    return None
 
 
 def version_key(version):
@@ -95,7 +114,10 @@ def update(root):
     expected_url = f"https://{REGISTRY}/{PACKAGE}/-/{PACKAGE}-{version}.tgz"
     if dist["tarball"] != expected_url:
         raise ValueError("Unexpected npm tarball URL.")
-    data = fetch(expected_url, MAX_PACKAGE_BYTES)
+    data = fetch_tarball(expected_url)
+    if data is None:
+        print(f"Phosphor {version} is still unavailable from npm. Retrying at the next update check.", flush=True)
+        return
     integrity = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode("ascii")
     if integrity != dist["integrity"]:
         raise ValueError("The downloaded npm package failed its integrity check.")
