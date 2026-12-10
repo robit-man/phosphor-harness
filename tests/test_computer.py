@@ -38,7 +38,8 @@ def test_grid_regions_subdivide_exactly():
     assert desktop.region([4], 2) == (450, 300, 900, 600)
 
 
-def test_steps_are_validated_before_input_runs():
+def test_steps_are_validated_before_input_runs(monkeypatch, tmp_path):
+    monkeypatch.setenv("PHOSPHOR_SCREENSHOT_DIR", str(tmp_path / "screens"))
     with mock.patch.object(computer, "display_available", return_value=True), \
             mock.patch.object(computer, "_execute") as execute, \
             mock.patch.object(computer.Desktop, "screenshot", return_value={"path": "p"}):
@@ -113,7 +114,8 @@ def test_malformed_arguments_say_what_to_send():
             computer.normalized(bad)
 
 
-def test_a_failed_step_returns_the_screen_and_how_to_recover():
+def test_a_failed_step_returns_the_screen_and_how_to_recover(monkeypatch, tmp_path):
+    monkeypatch.setenv("PHOSPHOR_SCREENSHOT_DIR", str(tmp_path / "screens"))
     with mock.patch.object(computer, "display_available", return_value=True), \
             mock.patch.object(computer.Desktop, "type") as typed, \
             mock.patch.object(computer.Desktop, "screenshot", return_value={"path": "p"}):
@@ -121,3 +123,36 @@ def test_a_failed_step_returns_the_screen_and_how_to_recover():
         assert done["ok"] and typed.call_args.args == ("98101",)
         failed = computer.run_computer({"action": "left_click", "x": "left", "y": 2})
         assert failed["ok"] is False and failed["screenshot"] == {"path": "p"} and "Nothing after" in failed["next"]
+        [logged] = computer.run_computer({"action": "diagnostics"})["recent_failures"]
+        assert logged["failure_id"] == failed["failure_id"]
+        assert logged["failed_action"] == "left_click" and logged["cause"] == "invalid_action"
+        assert "message" not in logged and "screenshot" not in logged
+
+
+def test_wayland_shortcuts_and_pointer_use_the_native_session(monkeypatch):
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "ubuntu:GNOME")
+    monkeypatch.delenv("PHOSPHOR_COMPUTER_DISPLAY", raising=False)
+    monkeypatch.delenv("YDOTOOL_SOCKET", raising=False)
+    desktop = computer.Desktop()
+    desktop.screen = (1920, 1080)
+    with mock.patch.object(desktop, "_mutter") as native:
+        desktop.move((564, 274))
+        desktop.key("Shift + Tab Control+L Ctrl++")
+    assert native.call_args_list == [mock.call("move", 564, 274, 1920, 1080),
+                                      mock.call("keys", [["shift", "Tab"], ["ctrl", "l"], ["ctrl", "plus"]], None,
+                                                timeout=15)]
+    monkeypatch.setenv("PHOSPHOR_COMPUTER_DISPLAY", ":99")
+    assert computer.input_backend() == "xdotool"
+
+
+def test_mutter_geometry_handles_scaled_and_rotated_monitors():
+    from sophon_harness.mutter_input import display_bounds
+
+    left, right = ("DP-1", "A", "1", "0"), ("DP-2", "B", "2", "0")
+    monitors = [(spec, [("active", 1920, 1080, 60, 1, [1], {"is-current": True})], {}) for spec in (left, right)]
+    logical = [(-960, 250, 2.0, 0, False, [left], {}), (0, 0, 1.0, 1, True, [right], {})]
+    assert display_bounds(monitors, logical, {"layout-mode": 1}) == (
+        (-960, 0, 2040, 1920), [(-960, 250, 960, 540), (0, 0, 1080, 1920)],
+    )

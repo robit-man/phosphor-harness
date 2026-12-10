@@ -299,6 +299,26 @@ def _compact_screen_receipts(messages):
     return compact
 
 
+def _screen_text_retry(messages):
+    observation = next((i for i, message in enumerate(messages) if message.get(_SCREEN_OBSERVATION)), None)
+    if observation is None:
+        return messages
+    for item in reversed(messages[:observation]):
+        if item["role"] != "tool" or item.get("name") != "computer":
+            continue
+        data = json.loads(item["content"]).get("data") or {}
+        if screen := data.get("screenshot"):
+            if screen.get("visible_text") or data.get("matches"):
+                return _system_instruction(
+                    [*messages[:observation], *messages[observation + 1:]],
+                    "The screenshot exhausted the available generation budget. Use the latest computer receipt's "
+                    "screen text or matches for the next step. Use the keyboard or gather a more specific screen "
+                    "observation if the text does not establish where to click.",
+                )
+            break
+    return messages
+
+
 def _context_rejected(response):
     if response.status_code != 400:
         return False
@@ -842,8 +862,10 @@ class OrnithBackplane:
             if cancelled.is_set():
                 return None
             try:
+                narrate = (task_progress is None or attempt == 0) and options.get(
+                    "chat_template_kwargs", {}).get("enable_thinking", True)
                 message = self._chat(
-                    rendered, max_tokens=max_new_tokens, narrate_progress=task_progress is None or attempt == 0,
+                    rendered, max_tokens=max_new_tokens, narrate_progress=narrate,
                     workflow=workflow, **options,
                 )
                 if cancelled.is_set():
@@ -893,7 +915,13 @@ class OrnithBackplane:
                 )
                 if attempt == 0:
                     if isinstance(error, OrnithTokenLimit):
-                        max_new_tokens = max(max_new_tokens, min(1024 if file_work else 512, max_new_tokens * 2))
+                        limit = 1024 if file_work or following_receipt else 512
+                        max_new_tokens = max(max_new_tokens, min(limit, max_new_tokens * 2))
+                        if following_receipt and not file_work:
+                            # Preserve a chance to emit the next native call if private reasoning filled the first budget.
+                            options["chat_template_kwargs"] = {"enable_thinking": False}
+                            options.pop("reasoning_budget_tokens", None)
+                            rendered = _screen_text_retry(rendered)
                     retry = "Emit one exact native tool call, or give a short plain-text answer when no tool is needed."
                     if task_progress is not None:
                         name = task_progress.next_tool

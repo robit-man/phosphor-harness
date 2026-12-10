@@ -59,6 +59,7 @@ def test_wayland_f12_and_shortcuts_use_linux_keyboard_events(monkeypatch):
     send = Mock()
     monkeypatch.setattr(computer, "_run", send)
     monkeypatch.setattr(computer, "_wayland", lambda: True)
+    monkeypatch.setenv("YDOTOOL_SOCKET", "/run/user/1000/ydotool.sock")
     computer.Desktop().key("F12 ctrl+l")
     assert [call.args for call in send.call_args_list] == [
         ("ydotool", "key", "88:1", "88:0"), ("ydotool", "key", "29:1", "38:1", "38:0", "29:0"),

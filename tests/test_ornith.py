@@ -431,6 +431,38 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(budgets, [256, 512])
         self.assertEqual([call.id for call in turn.calls], ["complete"])
 
+    def test_followup_after_token_limit_preserves_a_native_tool_retry(self):
+        from sophon_harness.computer import COMPUTER_TOOL
+        from sophon_harness.ornith import _SCREEN_OBSERVATION
+
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            if len(requests) == 1:
+                return completion(finish="length")
+            return completion(finish="tool_calls", calls=[{
+                "id": "recovered", "type": "function", "function": {
+                    "name": "computer", "arguments": '{"action":"key","text":"Tab"}',
+                },
+            }])
+
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            messages = [
+                {"role": "user", "content": "Move focus to the next control."},
+                {"role": "tool", "name": "computer", "content": json.dumps({"data": {"screenshot": {
+                    "visible_text": ["23,45: First control"],
+                }}})},
+                {"role": "user", _SCREEN_OBSERVATION: True, "content": [{"type": "image_url"}]},
+            ]
+            turn = model._structured_generation(messages, [COMPUTER_TOOL], 160, Event(), following_receipt=True)
+        self.assertEqual([r["max_tokens"] for r in requests], [384, 768])
+        self.assertEqual([r["chat_template_kwargs"]["enable_thinking"] for r in requests], [True, False])
+        self.assertEqual([r["tool_choice"] for r in requests], ["auto", "auto"])
+        self.assertEqual(requests[0]["messages"][-1]["content"], [{"type": "image_url"}])
+        self.assertEqual(requests[1]["messages"][-1]["content"], messages[1]["content"])
+        self.assertEqual(turn.calls[0].arguments, {"action": "key", "text": "Tab"})
+
     def test_explicit_calculator_request_keeps_native_args_and_excludes_other_schemas(self):
         requests = []
 

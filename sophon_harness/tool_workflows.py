@@ -46,7 +46,10 @@ WORKFLOWS = (
         "Use computer click_text with the exact visible label to click a labeled control. "
         "Use find_text for reported matches if the label is ambiguous. "
         "For a control without a readable label, use grid to locate it. "
-        "If the screen shows the action had no effect, gather better evidence and choose a different next step. "
+        "Use Tab or Shift+Tab to move focus, Enter or Space to activate, and application keyboard shortcuts when useful. "
+        "If a file path is known, open_file hands it to the desktop. Verify the application state and complete the remaining action. "
+        "On failure, inspect the failed action, retain completed steps, and choose a different route if needed. "
+        "Use diagnostics to answer questions about recent input failures. "
         "Verify the requested change on the resulting screen before reporting success."
     )),
 )
@@ -85,7 +88,7 @@ def workflow_context(turn, allowed, requested):
         if isinstance(result, dict):
             if call["name"] == FOLLOW_LINK and isinstance(hops := result.get("verified_hops"), list):
                 step["verified_hops"] = len(hops)
-            for field in ("error", "retry_mode", "status"):
+            for field in ("error", "cause", "failed_action", "backend", "retry_mode", "status"):
                 if value := _label(result.get(field)):
                     step["result_status" if field == "status" else field] = value
             if type(result.get("matching_count")) is int:

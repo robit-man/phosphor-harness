@@ -404,6 +404,10 @@ class DuplexVoice:
             detail = {}
             if event.status == "error" and isinstance(error := data.get("error"), str) and error.isascii() and error.isidentifier():
                 detail["error_code"] = error
+                if event.call.name == "computer":
+                    for field in ("failure_id", "cause", "failed_action", "failed_step", "backend", "completed_actions", "retry_mode"):
+                        if field in data:
+                            detail[field] = data[field]
             if self.log_voice_diagnostics:
                 action = event.call.arguments.get("action")
                 if isinstance(action, str) and len(action) <= 48 and action.isascii() and action.isidentifier():

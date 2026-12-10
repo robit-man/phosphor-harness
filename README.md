@@ -60,9 +60,11 @@ Three actions make navigation fast and precise:
 
 On X11, capture uses `scrot` or ImageMagick. On Wayland, it uses GNOME Screenshot on GNOME, Spectacle on Plasma, or `grim` where the compositor supports it. The XDG Screenshot portal is the Wayland fallback and may request your approval. A failed or black capture returns a tool error. Phosphor keeps its newest 40 screenshots under `state/screenshots/`.
 
-Input uses `xdotool` for X11 and XWayland clients. Pure Wayland sessions can use `ydotool` for pointer and text input where the user session permits it. Install `tesseract-ocr` to locate visible labels with `find_text` or click a unique exact label with `click_text`. Set `PHOSPHOR_COMPUTER_DISPLAY` to target a specific X display, such as an Xvfb desktop.
+Input uses `xdotool` on X11 and the compositor input service on GNOME Wayland. GNOME may show a sharing indicator while the local desktop input session is active. The harness closes that session after 30 seconds of inactivity. Other Wayland desktops can use `ydotool` 1.0+ with an authorized `ydotoold` instance. Set `YDOTOOL_SOCKET` to select its socket explicitly. `ydotool` uses relative motion for absolute clicks, so precise pointing requires an appropriate pointer acceleration profile. Set `PHOSPHOR_COMPUTER_DISPLAY` to target a specific X display, such as Xvfb.
 
-`computer` sends F1–F12 and application shortcuts to the current keyboard backend. For native Wayland keyboard input, configure a permitted `ydotool` socket and set `YDOTOOL_SOCKET` in the service environment. The `desktop_controls` tool handles media transport through MPRIS, brightness through GNOME or `brightnessctl`, and output volume through `wpctl` or `pactl`. The corresponding `XF86` media, volume, and screen brightness key names use those same session controls. Physical Fn-layer behavior depends on the keyboard firmware.
+Use `computer` for clicks, Tab focus, F1–F12, and shortcuts such as `Ctrl+L` and `Shift+Tab`. Install `tesseract-ocr` to use `find_text` and `click_text`. `open_file` sends a known absolute file path to the desktop’s default application. Confirm playback or other intended effects in the application. The `diagnostics` action shows recent failures with the backend, failed action, completed actions, and a recovery hint. Its bounded local history excludes typed text, file paths and screenshots.
+
+The `desktop_controls` tool handles media transport through MPRIS, brightness through GNOME or `brightnessctl`, and output volume through `wpctl` or `pactl`. The corresponding `XF86` media, volume, and screen brightness key names use those same session controls. Physical Fn-layer behavior depends on the keyboard firmware.
 
 ### Learned browser skills
 

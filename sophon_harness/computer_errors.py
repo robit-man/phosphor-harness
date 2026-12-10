@@ -2,4 +2,6 @@
 
 
 class ComputerError(RuntimeError):
-    pass
+    def __init__(self, message, *, cause="invalid_action"):
+        super().__init__(message)
+        self.cause = cause

@@ -442,7 +442,7 @@ class PortalTools:
             mode = "change_capability"
         elif name in REPEATABLE_READS and result.get("retryable") is True:
             mode = "repeat_read_once"
-        elif error in {"ToolInputError", "browser_navigation_ungrounded"} or (name == "shell" and error == "shell_exit_nonzero"
+        elif error in {"ToolInputError", "browser_navigation_ungrounded", "computer_action_failed"} or (name == "shell" and error == "shell_exit_nonzero"
                                            and result.get("intent") in {"inspect", "verify"}):
             mode = "correct_arguments"
         else:

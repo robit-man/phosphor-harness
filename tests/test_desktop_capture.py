@@ -88,6 +88,7 @@ def test_capture_failure_keeps_completed_input_and_does_not_repeat_capture(monke
         raise desktop_capture.ScreenshotError("Wayland screenshot request was denied")
 
     monkeypatch.setattr(computer, "_desktop", desktop)
+    monkeypatch.setattr(computer, "_diagnostics", lambda *_: [])
     monkeypatch.setattr(computer, "display_available", lambda: True)
     monkeypatch.setattr(desktop, "_capture", fail)
     monkeypatch.setattr(desktop, "key", lambda keys, **_: actions.append(keys))

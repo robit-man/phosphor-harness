@@ -8,11 +8,16 @@ enlarged, and a click can then name the cell path instead of guessing coordinate
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import select
 import shutil
 import subprocess
 import time
 from pathlib import Path
+from threading import Lock
+from uuid import uuid4
 
 from . import desktop_capture, screen_text
 from .computer_errors import ComputerError
@@ -25,12 +30,18 @@ SETTLE_S = 0.35
 _ACTIONS = (
     "screenshot", "grid", "mouse_move", "left_click", "right_click", "middle_click", "double_click",
     "triple_click", "left_click_drag", "left_mouse_down", "left_mouse_up", "type", "key", "hold_key",
-    "scroll", "wait", "cursor_position", "find_text", "click_text",
+    "scroll", "wait", "cursor_position", "find_text", "click_text", "open_file", "diagnostics",
 )
 MAX_STEPS = 24
 _BUTTONS = {"left_click": ("1", 1), "right_click": ("3", 1), "middle_click": ("2", 1),
             "double_click": ("1", 2), "triple_click": ("1", 3)}
 _SCROLL = {"up": "4", "down": "5", "left": "6", "right": "7"}
+_EVDEV_BUTTONS = {"1": 272, "2": 274, "3": 273}
+_KEY_ALIASES = {
+    "control": "ctrl", "ctl": "ctrl", "esc": "Escape", "enter": "Return", "return": "Return",
+    "pageup": "Page_Up", "pagedown": "Page_Down", "pgup": "Page_Up", "pgdn": "Page_Down",
+    "backtab": "shift+Tab", "win": "super", "windows": "super", "meta": "super", "del": "Delete",
+}
 _SYSTEM_KEYS = {
     "xf86audionext": "media_next", "xf86audioprev": "media_previous", "xf86audioplay": "media_toggle",
     "xf86audiopause": "media_pause", "xf86audiostop": "media_stop", "xf86audiomute": "mute_toggle",
@@ -41,11 +52,15 @@ _LINUX_KEYS = {
     "escape": 1, "backspace": 14, "tab": 15, "return": 28, "enter": 28, "ctrl": 29, "control": 29,
     "shift": 42, "alt": 56, "space": 57, "caps_lock": 58, "f11": 87, "f12": 88, "home": 102,
     "up": 103, "page_up": 104, "left": 105, "right": 106, "end": 107, "down": 108, "page_down": 109,
-    "insert": 110, "delete": 111, "super": 125,
+    "insert": 110, "delete": 111, "super": 125, "minus": 12, "equal": 13, "bracketleft": 26,
+    "bracketright": 27, "semicolon": 39, "apostrophe": 40, "grave": 41, "backslash": 43,
+    "comma": 51, "period": 52, "slash": 53,
     **{f"f{number}": 58 + number for number in range(1, 11)},
     **dict(zip("1234567890", range(2, 12))), **dict(zip("qwertyuiop", range(16, 26))),
     **dict(zip("asdfghjkl", range(30, 39))), **dict(zip("zxcvbnm", range(44, 51))),
 }
+_SHIFTED_KEYS = {"plus": 13, "underscore": 12, "question": 53, "colon": 39, "quotedbl": 40}
+_DIAGNOSTICS_LOCK = Lock()
 
 COMPUTER_TOOL = {
     "type": "function",
@@ -59,8 +74,10 @@ COMPUTER_TOOL = {
             "that cells path instead of x and y. click_text clicks a unique visible label using the text argument. "
             "find_text reads the screen and returns pixel positions for visible text matches. Pass steps to run "
             "several actions in order with one screenshot at the end, e.g. ctrl+l, type a URL, Return, wait. "
-            "key takes names such as F1 through F12, Return, ctrl+l, Page_Down, End, alt+Left, super. type enters "
-            "literal text."
+            "key takes chords such as Ctrl+L, Shift+Tab, Alt+Left, F1 through F12, Return, Space, and Escape. "
+            "Tab and Shift+Tab move focus. Use a space between separate chords. type enters "
+            "literal text. open_file opens a known absolute local file in its default desktop application. "
+            "diagnostics reports recent computer tool failures with their failed actions and recovery guidance."
         ),
         "parameters": {
             "type": "object",
@@ -86,6 +103,8 @@ COMPUTER_TOOL = {
                               "description": "Cells per side for grid: 2 is quadrants, 3 is a 3 by 3 grid."},
                 "text": {"type": "string", "maxLength": 4000,
                          "description": "Text to type, key names for key or hold_key, or the visible label for find_text or click_text."},
+                "path": {"type": "string", "maxLength": 4096,
+                         "description": "Absolute path of an existing local file for open_file."},
                 "direction": {"type": "string", "enum": list(_SCROLL)},
                 "amount": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Scroll clicks."},
                 "seconds": {"type": "number", "minimum": 0, "maximum": 30, "description": "For wait and hold_key."},
@@ -127,21 +146,117 @@ def _state_dir() -> Path:
 
 
 def _run(*command, input_text=None, timeout=15):
+    env = _display_env()
+    if command[0] == "ydotool":
+        client = shutil.which("ydotool")
+        if not client:
+            local_client = Path.home() / ".local/bin/ydotool"
+            client = str(local_client) if os.access(local_client, os.X_OK) else None
+        if not client:
+            raise ComputerError("Wayland input requires GNOME's input service or ydotool 1.0+ and a permitted daemon socket.",
+                                cause="input_backend_missing")
+        command = (client, *command[1:])
     try:
         done = subprocess.run(command, input=input_text, capture_output=True, text=True, timeout=timeout,
-                              env=_display_env())
+                              env=env)
     except FileNotFoundError as error:
-        raise ComputerError(f"{command[0]} is not installed") from error
+        raise ComputerError(f"{command[0]} is not installed", cause="input_backend_missing") from error
     except subprocess.TimeoutExpired as error:
-        raise ComputerError(f"{command[0]} timed out") from error
+        raise ComputerError(f"{command[0]} timed out. Inspect the desktop before retrying.", cause="input_timeout") from error
     if done.returncode:
-        raise ComputerError(f"{command[0]} failed: {(done.stderr or done.stdout).strip()[:300]}")
+        raise ComputerError(f"{command[0]} failed: {(done.stderr or done.stdout).strip()[:300]}",
+                            cause="application_open_failed" if command[0] == "gio" else "input_backend_failed")
+    if command[0] == "xdotool" and "No such key name" in done.stderr:
+        raise ComputerError("X11 did not recognize a key. Inspect the screen before retrying the shortcut.",
+                            cause="invalid_shortcut")
     return done.stdout
 
 
 def _wayland() -> bool:
+    return desktop_capture.wayland_session(_display_env())
+
+
+def input_backend():
+    if not _wayland():
+        return "xdotool"
     env = _display_env()
-    return desktop_capture.wayland_session(env) and not (env.get("DISPLAY") and shutil.which("xdotool"))
+    desktops = (env.get("XDG_CURRENT_DESKTOP", "") + ":" + env.get("XDG_SESSION_DESKTOP", "")).casefold().split(":")
+    if not env.get("YDOTOOL_SOCKET") and any(name.startswith("gnome") for name in desktops):
+        return "mutter"
+    return "ydotool"
+
+
+def _chords(keys):
+    names = re.sub(r"\s*\+\s*", "+", keys.strip()).split()
+    chords = []
+    for name in names:
+        if name == "+" or name.endswith("++"):
+            name = name[:-1] + "plus"
+        parts = []
+        for key in name.split("+"):
+            lower = key.casefold()
+            if not key:
+                raise ComputerError("Each shortcut needs a key after '+', such as Ctrl+L.", cause="invalid_shortcut")
+            alias = _KEY_ALIASES.get(lower.replace("-", "").replace("_", ""))
+            if alias:
+                parts.extend(alias.split("+"))
+            elif lower in _LINUX_KEYS:
+                parts.append(lower if len(key) == 1 or lower in {"ctrl", "alt", "super", "shift", "space"}
+                             else lower.upper() if re.fullmatch(r"f\d+", lower) else lower.title())
+            else:
+                parts.append(key)
+        chords.append(parts)
+    if not chords:
+        raise ComputerError("Supply a key name such as Tab or a shortcut such as Ctrl+L.", cause="invalid_shortcut")
+    return chords
+
+
+def _linux_chord(chord):
+    codes = []
+    for name in chord:
+        name = name.casefold()
+        if name in _SHIFTED_KEYS:
+            if _LINUX_KEYS["shift"] not in codes:
+                codes.append(_LINUX_KEYS["shift"])
+            codes.append(_SHIFTED_KEYS[name])
+        else:
+            codes.append(_LINUX_KEYS[name])
+    return codes
+
+
+def _diagnostics(failure=None):
+    """Keep a small private history without input, screen contents, or opened paths."""
+    with _DIAGNOSTICS_LOCK:
+        try:
+            folder = _state_dir().parent / "diagnostics"
+            path = folder / "computer-failures.json"
+            try:
+                entries = json.loads(path.read_text())
+            except (FileNotFoundError, ValueError):
+                entries = []
+            if failure:
+                entries = [failure, *entries][:20]
+                folder.mkdir(mode=0o700, exist_ok=True)
+                temp = folder / (".computer-" + failure["failure_id"])
+                try:
+                    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
+                        json.dump(entries, output)
+                    temp.replace(path)
+                finally:
+                    temp.unlink(missing_ok=True)
+            return entries
+        except OSError:
+            return []
+
+
+def _failure(error, action, steps, next_step, *, message, cause, backend=None):
+    record = {"failure_id": uuid4().hex[:12], "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "error": error, "cause": cause, "failed_action": action if action in _ACTIONS else None,
+              "backend": backend or input_backend(),
+              "failed_step": len(steps) + 1, "completed_actions": [step["action"] for step in steps],
+              "next": next_step}
+    _diagnostics(record)
+    return {"ok": False, **record, "message": message, "completed_steps": steps}
 
 
 class Desktop:
@@ -150,6 +265,31 @@ class Desktop:
     def __init__(self):
         self.scale = 1.0
         self.screen = (0, 0)
+        self._input_process = None
+        self._input_lock = Lock()
+
+    def _mutter(self, action, *arguments, timeout=15):
+        with self._input_lock:
+            process = self._input_process
+            try:
+                if process is None or process.poll() is not None:
+                    helper = Path(__file__).with_name("mutter_input.py")
+                    process = self._input_process = subprocess.Popen(
+                        ("/usr/bin/python3", str(helper)), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        text=True, env=_display_env())
+                process.stdin.write(json.dumps((action, arguments)) + "\n")
+                process.stdin.flush()
+                if not select.select([process.stdout], [], [], timeout)[0]:
+                    raise TimeoutError("GNOME input timed out")
+                response = json.loads(process.stdout.readline())
+            except (OSError, ValueError) as error:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                raise ComputerError(f"GNOME input {action} ended without a receipt. Inspect the screen before retrying.",
+                                    cause="input_receipt_unavailable") from error
+        if not response["ok"]:
+            raise ComputerError(f"GNOME input {action} failed: {response['message'][:300]}",
+                                cause=response.get("cause", "input_backend_failed"))
 
     # Capture -------------------------------------------------------------------------------
     def _capture(self):
@@ -278,14 +418,26 @@ class Desktop:
         return None
 
     def move(self, point):
-        if _wayland():
+        backend = input_backend()
+        if backend == "mutter":
+            if not self.screen[0]:
+                self.capture_full()
+            self._mutter("move", *point, *self.screen)
+            time.sleep(0.035)
+        elif backend == "ydotool":
             _run("ydotool", "mousemove", "--absolute", "-x", str(point[0]), "-y", str(point[1]))
         else:
             # Waiting for movement hangs when the pointer is already at the target.
             _run("xdotool", "mousemove", str(point[0]), str(point[1]))
 
     def click(self, button, repeat):
-        if _wayland():
+        backend = input_backend()
+        if backend == "mutter":
+            for _ in range(repeat):
+                self._mutter("button", _EVDEV_BUTTONS[button], True)
+                self._mutter("button", _EVDEV_BUTTONS[button], False)
+                time.sleep(0.08)
+        elif backend == "ydotool":
             code = {"1": "0xC0", "3": "0xC1", "2": "0xC2"}[button]
             for _ in range(repeat):
                 _run("ydotool", "click", code)
@@ -293,13 +445,19 @@ class Desktop:
             _run("xdotool", "click", "--repeat", str(repeat), "--delay", "80", button)
 
     def button(self, down):
-        if _wayland():
+        backend = input_backend()
+        if backend == "mutter":
+            self._mutter("button", _EVDEV_BUTTONS["1"], down)
+        elif backend == "ydotool":
             _run("ydotool", "click", "0x40" if down else "0x80")
         else:
             _run("xdotool", "mousedown" if down else "mouseup", "1")
 
     def type(self, text):
-        if _wayland():
+        backend = input_backend()
+        if backend == "mutter":
+            self._mutter("type", text, timeout=120)
+        elif backend == "ydotool":
             _run("ydotool", "type", "--", text, timeout=120)
         else:
             _run("xdotool", "type", "--delay", "12", "--", text, timeout=120)
@@ -311,12 +469,17 @@ class Desktop:
             if not (result.get("ok") and result.get("effect_verified")):
                 raise ComputerError(result.get("message") or "The desktop did not confirm the requested key's effect.")
             return
-        env = _display_env()
-        if _wayland() or desktop_capture.wayland_session(env) and env.get("YDOTOOL_SOCKET"):
+        chords = _chords(keys)
+        backend = input_backend()
+        if backend == "mutter":
+            self._mutter("keys", chords, hold_s, timeout=15 if hold_s is None else 15 + hold_s * len(chords))
+            return
+        if backend == "ydotool":
             try:
-                chords = [[_LINUX_KEYS[key.casefold()] for key in name.split("+")] for name in names]
+                chords = [_linux_chord(chord) for chord in chords]
             except KeyError as error:
-                raise ComputerError(f"This Wayland keyboard backend does not recognize {error.args[0]}.") from None
+                raise ComputerError(f"This Wayland keyboard backend does not recognize {error.args[0]}.",
+                                    cause="invalid_shortcut") from None
             for chord in chords:
                 pressed = [f"{code}:1" for code in chord]
                 released = [f"{code}:0" for code in reversed(chord)]
@@ -329,6 +492,7 @@ class Desktop:
                     finally:
                         _run("ydotool", "key", *released)
             return
+        names = ["+".join(chord) for chord in chords]
         if hold_s is None:
             _run("xdotool", "key", "--delay", "40", *names)
         else:
@@ -339,11 +503,22 @@ class Desktop:
                 _run("xdotool", "keyup", *names)
 
     def scroll(self, direction, amount):
-        if _wayland():
-            dx, dy = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}[direction]
+        backend = input_backend()
+        if backend == "mutter":
+            axis, sign = {"up": (0, -1), "down": (0, 1), "left": (1, -1), "right": (1, 1)}[direction]
+            self._mutter("scroll", axis, sign * amount)
+        elif backend == "ydotool":
+            dx, dy = {"up": (0, 1), "down": (0, -1), "left": (-1, 0), "right": (1, 0)}[direction]
             _run("ydotool", "mousemove", "--wheel", "-x", str(dx * amount), "-y", str(dy * amount))
         else:
             _run("xdotool", "click", "--repeat", str(amount), "--delay", "30", _SCROLL[direction])
+
+    def open_file(self, value):
+        path = Path(value or "")
+        if not path.is_absolute() or not path.is_file() or not os.access(path, os.R_OK):
+            raise ComputerError("open_file needs the absolute path of a readable, existing regular file.",
+                                cause="file_unavailable")
+        _run("gio", "open", path.as_uri())
 
 
 _desktop = None
@@ -397,7 +572,8 @@ def _execute(desktop, arguments):
     """Run one literal action; return the screen point it acted on, if any."""
     action = arguments.get("action")
     divisions = arguments.get("divisions") or 3
-    point = None if action in ("screenshot", "wait", "type", "key", "hold_key", "cursor_position", "find_text", "click_text") \
+    point = None if action in ("screenshot", "wait", "type", "key", "hold_key", "cursor_position", "find_text", "click_text",
+                               "open_file") \
         else desktop.target(arguments, divisions)
     if action in _BUTTONS:
         if point is not None:
@@ -411,7 +587,8 @@ def _execute(desktop, arguments):
         exact = [match for match in matches if not match.get("approximate")
                  and " ".join(match["text"].casefold().split()) == label]
         if len(exact) != 1 or total != len(matches):
-            raise ComputerError("click_text needs exactly one visible match. Inspect matches with find_text or use grid.")
+            raise ComputerError("click_text needs exactly one visible match. Inspect matches with find_text or use grid.",
+                                cause="label_not_unique" if exact else "label_not_found")
         point = desktop.to_screen(exact[0]["x"], exact[0]["y"])
         desktop.move(point)
         desktop.click(*_BUTTONS["left_click"])
@@ -451,6 +628,8 @@ def _execute(desktop, arguments):
         desktop.scroll(arguments.get("direction") or "down", arguments.get("amount") or 3)
     elif action == "wait":
         time.sleep(arguments.get("seconds", 1))
+    elif action == "open_file":
+        desktop.open_file(arguments.get("path"))
     elif action not in ("screenshot", "cursor_position"):
         raise ComputerError(f"unknown action {action!r}")
     return point
@@ -459,12 +638,17 @@ def _execute(desktop, arguments):
 def run_computer(arguments: dict) -> dict:
     """Execute one action, or a sequence of steps, and return the screenshot that follows."""
     global _desktop
+    if arguments.get("action") == "diagnostics" and not arguments.get("steps"):
+        return {"ok": True, "action": "diagnostics", "recent_failures": _diagnostics()}
     if not display_available():
-        return {"ok": False, "error": "no_display", "message": "No graphical session is reachable from Phosphor."}
+        return _failure("no_display", arguments.get("action"), [], "Check that the graphical session is running.",
+                        message="No graphical session is reachable from Phosphor.", cause="display_unavailable",
+                        backend="unavailable")
     desktop = _desktop = _desktop or Desktop()
     first = {key: value for key, value in arguments.items() if key != "steps"}
     steps = [first, *(arguments.get("steps") or [])]
     done = []
+    action = first.get("action")
     try:
         if len(steps) > MAX_STEPS + 1 or not all(isinstance(step, dict) for step in steps):
             raise ComputerError(f"pass at most {MAX_STEPS} step objects")
@@ -477,7 +661,7 @@ def run_computer(arguments: dict) -> dict:
                 if number != len(steps) - 1:
                     raise ComputerError("grid must be the last step")
                 shot = desktop.grid(step.get("cells") or [], step.get("divisions") or 3)
-                return {"ok": True, "action": action, "completed_steps": done, "screenshot": shot,
+                return {"ok": True, "action": action, "backend": input_backend(), "completed_steps": done, "screenshot": shot,
                         "next": "Zoom with a longer cells path, or click with this cells path."}
             if action == "find_text":
                 if number != len(steps) - 1:
@@ -487,27 +671,31 @@ def run_computer(arguments: dict) -> dict:
                 full = desktop.capture_full()
                 matches, total = desktop.find_text(step.get("text") or "", full=full)
                 shot = desktop.screenshot(with_text=False, full=full)
-                return {"ok": True, "action": action, "completed_steps": done, "query": step.get("text"),
+                return {"ok": True, "action": action, "backend": input_backend(), "completed_steps": done, "query": step.get("text"),
                         "matches": matches, "match_count": total, "screenshot": shot}
             point = _execute(desktop, step)
-            done.append({"action": action, **({"at": list(desktop.to_model(point))} if point else {})})
+            done.append({"action": action, **({"at": list(desktop.to_model(point))} if point else {}),
+                         **({"launch_requested": True} if action == "open_file" else {})})
         if steps[-1].get("action") != "screenshot":
             time.sleep(SETTLE_S)
+        action = "screenshot"
         shot = desktop.screenshot()
-        receipt = {"ok": True, "action": first.get("action"), "screenshot": shot}
+        receipt = {"ok": True, "action": first.get("action"), "backend": input_backend(), "screenshot": shot}
         if len(done) > 1:
             receipt["completed_steps"] = done
         elif done and "at" in done[0]:
             receipt["at"] = done[0]["at"]
+        elif done and done[0].get("launch_requested"):
+            receipt.update(launch_requested=True, next="Verify that the app opened the file and started playback if requested.")
         return receipt
     except desktop_capture.ScreenshotError as error:
-        return {"ok": False, "error": "computer_capture_failed",
-                "completed_steps": [step for step in done if step["action"] != "screenshot"],
-                "message": str(error), "next": "Request a fresh screenshot once capture is available."}
-    except (ComputerError, TypeError, ValueError) as error:
-        failure = {"ok": False, "error": "computer_action_failed", "completed_steps": done,
-                   "failed_step": len(done) + 1, "message": str(error),
-                   "next": "Nothing after the failed step ran. Fix that step and send it again."}
+        return _failure("computer_capture_failed", "screenshot", [step for step in done if step["action"] != "screenshot"],
+                        "Request a fresh screenshot once capture is available. Preserve completed input.",
+                        message=str(error), cause="capture_backend_failed")
+    except (ComputerError, OSError, TypeError, ValueError) as error:
+        failure = _failure("computer_action_failed", action, done,
+                           "Nothing after the failed step ran. Inspect the screen and fix that action or choose another route.",
+                           message=str(error), cause=getattr(error, "cause", "invalid_action"))
         try:
             failure["screenshot"] = desktop.screenshot(with_text=False)
         except ComputerError:
