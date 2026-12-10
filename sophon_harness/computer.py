@@ -605,6 +605,9 @@ class Desktop:
             _run("xdotool", "click", "--repeat", str(amount), "--delay", "30", _SCROLL[direction])
 
     def open_file(self, value):
+        if isinstance(value, str) and value.lower().startswith(("http://", "https://")):
+            raise ComputerError("This address needs a link tool. Use desktop_controls media_open_link for a known "
+                                "media catalog link, or use browser_interact to open a web page.", cause="use_link_tool")
         path = Path(value or "")
         if not path.is_absolute() or not path.is_file() or not os.access(path, os.R_OK):
             raise ComputerError("open_file needs the absolute path of a readable, existing regular file.",
@@ -712,7 +715,8 @@ def _execute(desktop, arguments):
         desktop.button(action == "left_mouse_down")
     elif action == "type":
         if not arguments.get("text"):
-            raise ComputerError("type needs text")
+            raise ComputerError("To clear a focused editable field, use key with Ctrl+A BackSpace. "
+                                "Use type to insert nonempty text.", cause="empty_text")
         desktop.type(arguments["text"])
     elif action in ("key", "hold_key"):
         if not arguments.get("text"):
@@ -796,9 +800,12 @@ def run_computer(arguments: dict) -> dict:
                         "Request a fresh screenshot once capture is available. Preserve completed input.",
                         message=str(error), cause="capture_backend_failed")
     except (ComputerError, OSError, TypeError, ValueError) as error:
+        cause = getattr(error, "cause", "invalid_action")
+        next_step = ("Use the appropriate link tool with the address already observed."
+                     if cause == "use_link_tool" else
+                     "Nothing after the failed step ran. Inspect the screen and fix that action or choose another route.")
         failure = _failure("computer_action_failed", action, done,
-                           "Nothing after the failed step ran. Inspect the screen and fix that action or choose another route.",
-                           message=str(error), cause=getattr(error, "cause", "invalid_action"))
+                           next_step, message=str(error), cause=cause)
         if getattr(error, "matches", None):
             failure["matches"] = [{key: value for key, value in match.items() if key != "box"} for match in error.matches]
         try:
