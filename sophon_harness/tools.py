@@ -16,6 +16,7 @@ import httpx
 
 from .bluetooth import BLUETOOTH_SCAN_TOOL, bluetooth_observation
 from .desktop_controls import DESKTOP_CONTROL_TOOL, desktop_control
+from .file_locations import FILE_LOCATIONS_TOOL, file_locations
 from .learned_skills import BrowserLearningTurn, FOLLOW_LINK, FOLLOW_LINK_SCHEMA, SkillStore, follow_link
 from .speak_thinking import SPEAK_THINKING_TOOL, TOOL_NAME as THINKING_TOOL
 from .news import NEWS_TOOL, get_headlines
@@ -28,7 +29,7 @@ CORE_TOOLS = (
     "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
     "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
     "browser_interact", "scan_bluetooth_devices", FOLLOW_LINK,
-    THINKING_TOOL, "computer", "desktop_controls", "workspace_file",
+    THINKING_TOOL, "computer", "desktop_controls", "workspace_file", "file_locations",
 )
 # None leaves native tool use unbounded: a turn ends when the model answers or is cancelled.
 VOICE_TOOL_ROUNDS = None
@@ -339,6 +340,7 @@ class PortalTools:
             tools.setdefault("computer", COMPUTER_TOOL)
             tools.setdefault("desktop_controls", DESKTOP_CONTROL_TOOL)
         if "workspace_file" in tools:
+            tools.setdefault("file_locations", FILE_LOCATIONS_TOOL)
             if "shell" in tools:
                 tools["workspace_file"] = _workspace_operations(tools["workspace_file"])
             tools.setdefault("regex_example", REGEX_EXAMPLE_TOOL)
@@ -491,6 +493,8 @@ class PortalTools:
             return run_computer(arguments)
         if name == "desktop_controls":
             return desktop_control(arguments, tool_timeout=self.tool_timeout_s)
+        if name == "file_locations":
+            return file_locations()
         if name == THINKING_TOOL:
             try:
                 return self._request("POST", "/api/harness/speak-thinking", json=arguments, timeout=4)
@@ -537,6 +541,8 @@ class PortalTools:
             receipt = _text_receipt(value, self.token)
             if name == "episodic_search":
                 receipt = _compact_episodic_receipt(receipt)
+            if name == "workspace_file" and arguments.get("action") == "list" and arguments.get("path") in (".", ""):
+                receipt["standard_folders"] = file_locations()["folders"]
             if name == "web_fetch" and receipt.get("truncated") is True:
                 receipt["source_content_truncated"] = True
                 receipt["more_content"] = (

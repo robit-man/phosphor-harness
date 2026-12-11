@@ -59,7 +59,9 @@ _ACTION_GUIDANCE = (
     "When the task specifies a desktop app or its window, act in that app and verify its live state. "
     "Use desktop_controls for live player, application, window and device state. Use computer for screen input. "
     "The local desktop_controls tool can also generate, measure, and play audio files. "
-    "Use workspace_file for direct local file and directory operations. Verify edits by reading the actual output. "
+    "Use workspace_file for local file and directory operations. For a user-named folder such as Desktop, "
+    "use file_locations or the standard_folders in the workspace receipt to obtain its configured path. "
+    "Verify edits by reading the actual output. "
     "Use tool_search to discover installed capabilities such as workspace_file. Use web_search to obtain public information. "
     "For a known file or folder, inspect that target directly. Bound discovery to the information needed for the next step. "
     "When one approach fails, diagnose it and try a different permitted route supported by the evidence. Continue "
@@ -139,7 +141,8 @@ _SPAN_GUIDANCE = (
     "date_format and give the corresponding strftime layout. A quoted span includes its opening and closing quotes."
 )
 _FILE_TOOL_INSTRUCTIONS = (
-    "For file and shell tasks, use relative workspace paths unless the user supplied an absolute path. "
+    "For file and shell tasks, use relative workspace paths when the user did not specify another location. "
+    "If the user selected a different folder, use its observed absolute path. "
     "The receipt's artifact paths are logs, not the shell working directory. Keep tool calls concise. "
     "Use typed tools for any part of a task they support, even if another part needed the shell. To inspect audio files "
     "or play short clips on the speakers, prefer desktop_controls audio_info or audio_play. Use the shell receipt's cwd "
