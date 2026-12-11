@@ -53,14 +53,11 @@ _VOICE_GUIDANCE = (
     "including its verified weekday. A previous answer does not check the current clock."
 )
 _ACTION_GUIDANCE = (
-    "Help the operator accomplish their request on this device. For local work, prefer the shell when available. "
-    "Choose and combine installed commands yourself. Check what is already installed and consult its local help "
-    "before writing your own implementation. "
-    "Use desktop or device tools when the task needs their live interfaces. Choose another permitted approach "
-    "when a receipt shows a failure. Work through the request in this turn. Verify the requested result from "
-    "the resulting device state or artifact contents before reporting success. "
-    "Ask for essential information or authorization when needed. Respect access controls. "
-    "Reply directly when the request needs no tools."
+    "Help the operator accomplish their request. Start local work in Bash when available. Use an installed command "
+    "if it already implements the operation. Read its help to choose exact options. Write code when existing commands "
+    "are insufficient. Use desktop or device tools when useful. Adapt your approach based on tool results. "
+    "Verify the requested result with a read-only check of the output. Respect access controls and ask for essential "
+    "information when needed. Reply directly when the request needs no tools."
 )
 _SCREEN_OBSERVATION = "_phosphor_screen_observation"
 _DESKTOP_QUERIES = frozenset({"media_status", "window_status", "application_status", "capabilities", "audio_info",
