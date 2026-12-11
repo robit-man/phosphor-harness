@@ -39,6 +39,15 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(data["output_artifacts"], {"stdout": "file"})
         self.assertLess(len(data["stdout"]), 1_500)
 
+    def test_inline_formatting_keeps_the_model_reported_path(self):
+        from sophon_harness.ornith import _spoken_turn
+        from training_suite.models.native_turn import NativeAssistantTurn
+
+        turn = _spoken_turn(NativeAssistantTurn("Saved it at `/tmp/draft.txt`.", ()))
+        self.assertEqual(turn.text, "Saved it at /tmp/draft.txt.")
+        with self.assertRaises(ValueError):
+            _spoken_turn(NativeAssistantTurn("```sh\nprintf draft\n```", ()))
+
     def test_initial_live_reply_uses_a_speech_budget_without_enabling_reasoning_audio(self):
         requests = []
 

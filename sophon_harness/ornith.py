@@ -260,6 +260,15 @@ def _system_instruction(messages, text):
     return [{"role": "system", "content": text}, *messages]
 
 
+def _spoken_turn(turn):
+    text = turn.text
+    delimiters = text.count("`")
+    if delimiters and delimiters % 2 == 0 and "``" not in text:
+        text = text.replace("`", "")
+    validate_speech_text(text)
+    return NativeAssistantTurn(text, turn.calls)
+
+
 def _compact_completed_turns(messages):
     user_turns = [i for i, message in enumerate(messages)
                   if message["role"] == "user" and not message.get(_SCREEN_OBSERVATION)]
@@ -896,8 +905,7 @@ class OrnithBackplane:
                 answer = NativeAssistantTurn(reply.strip(), ())
             answer = validate_visible_turn(answer)
             if answer.text:
-                validate_speech_text(answer.text)
-                return answer
+                return _spoken_turn(answer)
         except ValueError:
             if cancelled.is_set():
                 return None
@@ -1572,14 +1580,13 @@ class OrnithBackplane:
                                       failure_text="The tool couldn't complete that request with the available information.",
                                       verified_browser=verified_browser)
         try:
-            validate_speech_text(turn.text)
+            return _spoken_turn(NativeAssistantTurn(turn.text, tuple(novel)))
         except ValueError:
             if novel:
                 return NativeAssistantTurn("", tuple(novel))
             return self._final_answer(rendered, max_new_tokens, cancelled,
                                       failure_text="I have a result, but couldn't express it as a spoken answer.",
                                       verified_browser=verified_browser, structured_speech=True)
-        return NativeAssistantTurn(turn.text, tuple(novel))
 
     @staticmethod
     def _decode(message, allowed):
