@@ -24,6 +24,7 @@ from .portal_server import read_token
 from .regex_tools import REGEX_BUILD_TOOL, REGEX_EXAMPLE_TOOL, REGEX_FIELDS_TOOL, build_regex, infer_workspace_field_regex, read_regex_example
 from .wifi import WIFI_SCAN_TOOL, wifi_observation
 from .computer import COMPUTER_TOOL, display_available, run_computer
+from .workspace_zip import MAX_MEMBERS
 
 CORE_TOOLS = (
     "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
@@ -87,10 +88,15 @@ def _workspace_operations(definition):
     actions = properties["action"]
     return {**definition, "function": {**function, "description": function.get("description", "") +
             " Use copy with path and destination for an exact file copy. Use checksum to read a file's SHA-256 "
-            "or compare it with expected_sha256.", "parameters": {**schema, "properties": {**properties,
-                "action": {**actions, "enum": [*actions["enum"], "copy", "checksum"]},
+            "or compare it with expected_sha256. Use zip_create with the destination path and the exact list of "
+            "source files. Use zip_list to check the resulting ZIP member names and integrity.",
+            "parameters": {**schema, "properties": {**properties,
+                "action": {**actions, "enum": [*actions["enum"], "copy", "checksum", "zip_create", "zip_list"]},
                 "destination": {"type": "string", "minLength": 1, "maxLength": 4096,
                                 "description": "Destination file for copy. The parent directory may be created with mkdir."},
+                "sources": {"type": "array", "minItems": 1, "maxItems": MAX_MEMBERS, "uniqueItems": True,
+                            "description": "The exact absolute paths to include using zip_create.",
+                            "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
             }}}}
 
 
@@ -419,6 +425,28 @@ class PortalTools:
     def _browser(self, arguments):
         return self._adapter_result("browser_interact", arguments)
 
+    def _workspace_zip(self, arguments):
+        action = arguments["action"]
+        destination = arguments.get("path")
+        sources = arguments.get("sources", [])
+        creating = action == "zip_create"
+        if (not isinstance(sources, list) or creating and not 1 <= len(sources) <= MAX_MEMBERS
+                or not creating and sources
+                or any(not isinstance(name, str) or len(name) > 4096 or "\0" in name
+                       or not Path(name).is_absolute() for name in [destination, *sources])):
+            return {"ok": False, "error": "ToolInputError",
+                    "message": "Supply the absolute ZIP path and, for zip_create, the absolute paths of its source files."}
+        helper = Path(__file__).with_name("workspace_zip.py")
+        options = {"command": shell_join(["/usr/bin/python3", str(helper), action, destination, *sources]),
+                   "intent": "mutate_filesystem" if creating else "verify"}
+        if creating:
+            options["mutation_paths"] = [destination]
+        result = self._adapter_result("shell", options)
+        if result.get("exit_code") == 0:
+            return json.loads(result.get("stdout", ""))
+        return {"ok": False, "error": "zip_operation_failed",
+                "message": "The ZIP operation did not finish. Check the archive path and file permissions."}
+
     def attach(self, path: Path) -> dict:
         import mimetypes
 
@@ -524,6 +552,8 @@ class PortalTools:
         try:
             if name == "workspace_file" and arguments.get("action") in {"copy", "checksum"}:
                 value = self._workspace_operation(arguments)
+            elif name == "workspace_file" and arguments.get("action") in {"zip_create", "zip_list"}:
+                value = self._workspace_zip(arguments)
             else:
                 value = self._adapter_result(adapter_name, adapter_arguments)
             if name == "get_current_time" and isinstance(value.get("date"), str):

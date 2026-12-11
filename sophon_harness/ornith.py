@@ -1566,7 +1566,7 @@ class OrnithBackplane:
             turn = alternative
             novel = new_calls(turn.calls)
         if (not novel and request and steps
-                and any(call.name in {"computer", "desktop_controls"} for call in turn.calls)):
+                and any(call.name in {"computer", "desktop_controls", "workspace_file"} for call in turn.calls)):
             alternate = self._structured_generation(
                 _resume_from_task_evidence(rendered, request, steps, turn.calls),
                 allowed, max_new_tokens, cancelled, following_receipt=True,

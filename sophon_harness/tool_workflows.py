@@ -40,6 +40,7 @@ WORKFLOWS = (
         "verified a link effect independently, use only the titles and URLs in its verified hops. "
         "Continue if a later requested hop is missing from that receipt. A rendered "
         "screenshot confirms the captured page. Verify reference facts and current conditions at a source. "
+        "Follow linked definitions for dependent facts and preserve any version or platform conditions in the source. "
         "Use the headlines tool for news coverage."
     )),
     ToolWorkflow("desktop_control", frozenset({"computer", "desktop_controls"}), (

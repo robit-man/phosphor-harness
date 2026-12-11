@@ -1,10 +1,13 @@
 import json
 from pathlib import Path
+import shlex
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+from zipfile import ZipFile
 
 import httpx
 
@@ -19,6 +22,40 @@ def definition(name):
 
 
 class ToolTests(unittest.TestCase):
+    def test_zip_workspace_operation_uses_the_adapter_and_preserves_existing_archives(self):
+        commands = []
+
+        def execute(name, options):
+            self.assertEqual(name, "shell")
+            commands.append(options)
+            result = subprocess.run(shlex.split(options["command"]), capture_output=True, text=True, check=False)
+            return {"exit_code": result.returncode, "stdout": result.stdout}
+
+        tools = object.__new__(PortalTools)
+        tools._adapter_result = execute
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            draft = root / "draft notes.txt"
+            draft.write_text("notes")
+            figure = root / "figure.bin"
+            figure.write_bytes(b"\0\xff")
+            destination = root / "packet.zip"
+            args = {"action": "zip_create", "path": str(destination), "sources": [str(draft), str(figure)]}
+            created = tools._workspace_zip(args)
+            self.assertTrue(created["effect_verified"])
+            self.assertEqual(created["entries"], [draft.name, figure.name])
+            self.assertEqual(commands[0]["mutation_paths"], [str(destination)])
+            with ZipFile(destination) as archive:
+                self.assertEqual(archive.read(figure.name), b"\0\xff")
+
+            original = destination.read_bytes()
+            self.assertEqual(tools._workspace_zip(args)["error"], "zip_destination_exists")
+            self.assertEqual(destination.read_bytes(), original)
+            inspected = tools._workspace_zip({"action": "zip_list", "path": str(destination)})
+            self.assertTrue(inspected["integrity_verified"])
+            self.assertEqual(inspected["entries"], created["entries"])
+            self.assertEqual(commands[-1]["intent"], "verify")
+
     def test_wayland_backend_failure_prefers_available_desktop_capabilities(self):
         names = ("tool_search", "native_ui", "gui_interact", "computer", "desktop_controls")
         tools = object.__new__(PortalTools)

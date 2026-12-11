@@ -95,6 +95,31 @@ class OrnithTests(unittest.TestCase):
         self.assertIn('"blocked_repeats"', requests[-1]["messages"][-1]["content"])
         self.assertFalse(any("tool_calls" in message for message in requests[-1]["messages"]))
 
+    def test_repeated_file_mutation_can_recover_without_executing_the_copy_again(self):
+        from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+
+        arguments = {"action": "copy", "path": "draft.txt", "destination": "review.txt"}
+        call = NativeToolCall("copied", "workspace_file", arguments)
+        messages = [
+            {"role": "user", "content": "Copy the draft and verify the resulting file."},
+            NativeAssistantTurn("", (call,)).as_message(),
+            NativeToolResult(call, "ok", {"path": "review.txt", "effect_verified": True}).as_message(),
+        ]
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            selected = arguments if len(requests) == 1 else {"action": "read", "path": "review.txt"}
+            return completion(finish="tool_calls", calls=[{"id": "file", "type": "function", "function": {
+                "name": "workspace_file", "arguments": json.dumps(selected),
+            }}])
+
+        tools = [{"type": "function", "function": {"name": "workspace_file", "parameters": {"type": "object"}}}]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model.complete_turn(messages, tools=tools, max_new_tokens=160, cancelled=Event())
+        self.assertEqual(turn.calls[0].arguments, {"action": "read", "path": "review.txt"})
+        self.assertIn('"blocked_repeats"', requests[-1]["messages"][-1]["content"])
+
     def test_compacting_prior_turn_keeps_verified_artifact_reference(self):
         from sophon_harness.ornith import _compact_completed_turns
         from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
