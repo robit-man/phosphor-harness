@@ -31,7 +31,7 @@ from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
 from .learned_skills import FOLLOW_LINK
 from .regex_tools import tighten_quoted_escapes
 from .speak_thinking import ProgressChatStream, TOOL_NAME as THINKING_TOOL
-from .tool_workflows import workflow_context
+from .tool_workflows import tool_evidence, workflow_context
 from .tools import FILE_TOOL_ROUNDS, VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
@@ -57,6 +57,11 @@ _ACTION_GUIDANCE = (
     "When the route is unclear, discover available capabilities, inspect the current state, and consider how to combine "
     "tools in sequence. Use each result to choose the next useful step and verify that the requested outcome happened. "
     "When the task specifies a desktop app or its window, act in that app and verify its live state. "
+    "Use desktop_controls for live player, application, window and device state. Use computer for screen input. "
+    "The local desktop_controls tool can also generate, measure, and play audio files. "
+    "Use workspace_file for direct local file and directory operations. Verify edits by reading the actual output. "
+    "Use tool_search to discover installed capabilities such as workspace_file. Use web_search to obtain public information. "
+    "For a known file or folder, inspect that target directly. Bound discovery to the information needed for the next step. "
     "When one approach fails, diagnose it and try a different permitted route supported by the evidence. Continue "
     "through as many reasoning and tool rounds as the task needs within the same request. Finish when you have a "
     "verified result or have exhausted the reasonable routes. Report a "
@@ -276,8 +281,51 @@ def _compact_completed_turns(messages):
     compact = [message for message in earlier
                if message["role"] != "tool" and not (message.get("tool_calls") or message.get(_SCREEN_OBSERVATION))]
     if len(compact) != len(earlier):
-        return [*compact, *messages[last_user:]]
+        reduced = [*compact, *messages[last_user:]]
+        if evidence := tool_evidence(earlier)[-8:]:
+            reduced = _system_instruction(reduced, "Prior task evidence, which may need a fresh check: " +
+                                          json.dumps(evidence, ensure_ascii=False))
+        return reduced
     return [*messages[:user_turns[0]], *messages[user_turns[1]:]]
+
+
+def _attach_task_evidence(messages, steps):
+    """Place changing progress at the end of the prompt so earlier tokens can be reused."""
+    for index in range(len(messages) - 1, -1, -1):
+        item = messages[index]
+        if item.get("role") == "tool":
+            envelope = json.loads(item["content"])
+            envelope["task_evidence"] = steps
+            annotated = {**item, "content": json.dumps(envelope, ensure_ascii=False)}
+            return [*messages[:index], annotated, *messages[index + 1:]]
+    return messages
+
+
+def _has_multiple_task_effects(steps):
+    effects = set()
+    for step in steps:
+        if step["status"] != "ok":
+            continue
+        changes_file = step["tool"] == "workspace_file" and step.get("action") in {"copy", "mkdir", "write", "append", "replace"}
+        if changes_file or step.get("effect_verified") or step.get("filesystem_change_verified"):
+            effects.add((step["tool"], step.get("action"), step.get("destination") or step.get("path") or step.get("player")))
+    return len(effects) > 1 or bool(effects and len({step["tool"] for step in steps if step["status"] == "ok"}) > 2)
+
+
+def _resume_from_task_evidence(rendered, request, steps, repeated):
+    evidence = {"observed_steps": steps, "blocked_repeats": [{
+        "tool": call.name, "action": call.arguments.get("action"), "path": call.arguments.get("path"),
+    } for call in repeated[:4]]}
+    return [
+        *[item for item in rendered if item["role"] == "system"],
+        {"role": "user", "content": request},
+        {"role": "user", _SCREEN_OBSERVATION: True, "content": (
+            "Retained tool evidence for this request. Reconcile the original requirements with observed effects. "
+            "The blocked repeats did not run again. Continue with a different permitted action that advances an "
+            "unfinished requirement, or report the specific verified outcome and remaining blocker. "
+            + json.dumps(evidence, ensure_ascii=False)
+        )},
+    ]
 
 
 def _compact_screen_receipts(messages):
@@ -639,13 +687,18 @@ class OrnithBackplane:
         if progress is not None:
             options["chat_template_kwargs"] = {**options.get("chat_template_kwargs", {}), "enable_thinking": True}
             options.setdefault("reasoning_budget_tokens", 64)
+        newest_user = max((i for i, item in enumerate(messages)
+                           if item["role"] == "user" and not item.get(_SCREEN_OBSERVATION)), default=0)
+        if sum(len(item["content"]) for item in messages[:newest_user]
+               if item["role"] == "tool" and isinstance(item.get("content"), str)) > 9_000:
+            messages = _compact_completed_turns(messages)
         try:
             while True:
                 payload = {
                     "model": self.model, "max_tokens": max_tokens,
                     "messages": [{key: value for key, value in message.items() if key != _SCREEN_OBSERVATION}
                                  for message in messages],
-                    "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, **options,
+                    "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "cache_prompt": True, **options,
                 }
                 if diagnostics is not None:
                     diagnostics(tools=[tool["function"]["name"] for tool in payload.get("tools", ())],
@@ -935,7 +988,7 @@ class OrnithBackplane:
 
     def _structured_generation(self, rendered, tools, max_new_tokens, cancelled, *, require_tool=False,
                                replacement=None, dictated_content=None, require_stdin=False, workflow=(), task_progress=None,
-                               following_receipt=False):
+                               following_receipt=False, live_voice=False, file_context=False):
         options = {"tools": tools, "tool_choice": "required" if require_tool else "auto"} if tools else {}
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
         if THINKING_TOOL in schemas:
@@ -948,7 +1001,8 @@ class OrnithBackplane:
                 "put the subsequent labels in then_follow. Use direct URL navigation for an address supplied "
                 "by the user or grounded in an observation. A snapshot only observes the page.",
             )
-        file_work = bool(_FILE_TOOLS.intersection(schemas))
+        file_work = (file_context or schemas.keys() == {"workspace_file"}
+                     or bool((_FILE_TOOLS - {"workspace_file"}).intersection(schemas)))
         if file_work:
             rendered = _system_instruction(rendered, _FILE_TOOL_INSTRUCTIONS)
             if schemas.keys() == {"regex_build"}:
@@ -967,9 +1021,10 @@ class OrnithBackplane:
             options["reasoning_budget_tokens"] = 128
             max_new_tokens = max(max_new_tokens, 384)
         elif tools and task_progress is None:
-            options["chat_template_kwargs"] = {"enable_thinking": True}
-            options["reasoning_budget_tokens"] = 64
-            max_new_tokens = max(max_new_tokens, 256)
+            if not live_voice or self._progress.get() is not None or require_tool:
+                options["chat_template_kwargs"] = {"enable_thinking": True}
+                options["reasoning_budget_tokens"] = 64
+            max_new_tokens = max(max_new_tokens, 384 if live_voice or "workspace_file" in schemas else 256)
         for attempt in range(2):
             if cancelled.is_set():
                 return None
@@ -1029,14 +1084,16 @@ class OrnithBackplane:
                     str(error) if task_progress is not None else type(error).__name__,
                 )
                 if attempt == 0:
-                    if isinstance(error, OrnithTokenLimit):
-                        limit = 1024 if file_work or following_receipt else 512
+                    if isinstance(error, OrnithTokenLimit) or tools and task_progress is None:
+                        wide = file_work or following_receipt or "workspace_file" in schemas
+                        limit = 1024 if wide else 512
                         max_new_tokens = max(max_new_tokens, min(limit, max_new_tokens * 2))
-                        if following_receipt and not file_work:
-                            # Preserve a chance to emit the next native call if private reasoning filled the first budget.
+                        if not file_work and (following_receipt or self._progress.get() is None):
+                            # Leave room to emit a complete native call on the retry.
                             options["chat_template_kwargs"] = {"enable_thinking": False}
                             options.pop("reasoning_budget_tokens", None)
-                            rendered = _screen_text_retry(rendered)
+                            if following_receipt and isinstance(error, OrnithTokenLimit):
+                                rendered = _screen_text_retry(rendered)
                     retry = "Emit one exact native tool call, or give a short plain-text answer when no tool is needed."
                     if task_progress is not None:
                         name = task_progress.next_tool
@@ -1388,15 +1445,14 @@ class OrnithBackplane:
         verified_browser = any(step.get("skill_effect_verified") is True for step in steps)
         if workflows:
             instructions = " ".join(workflow.guidance for workflow in workflows)
-            if steps:
-                instructions += (" The committed turn's tool outcomes in order are " + json.dumps(steps) +
-                                 ". Use the most recent evidence for the requested action. "
-                                 "A discovery result can satisfy a discovery request. "
-                                 "An execution error can require a different observed input or a clear blocker.")
-                if steps[-1].get("final_action") is True:
-                    instructions += (" The browser has verified its own last action. Complete any other actions "
-                                     "the user requested before reporting their results.")
             rendered = _system_instruction(rendered, instructions)
+        if steps:
+            rendered = _attach_task_evidence(rendered, steps)
+            rendered = _system_instruction(rendered, (
+                "Use the task_evidence in the latest tool result to retain completed effects, remaining work and active blockers. "
+                "Treat successful observations as evidence of state. Verify the requested effect before claiming completion. "
+                "A browser final_action covers that browser step. Complete any other actions the operator requested."
+            ))
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
             require_tool=(verify_next or stdin_next or inspect_source_next or compile_next or read_example_next or save_pattern_next
@@ -1406,7 +1462,8 @@ class OrnithBackplane:
             dictated_content=dictated_content,
             require_stdin=stdin_next,
             workflow=tuple(workflow.name for workflow in workflows),
-            following_receipt=bool(result_names),
+            following_receipt=bool(result_names), live_voice=audio_index is not None,
+            file_context="workspace_file" in result_names,
         )
         if turn is None:
             return None
@@ -1421,6 +1478,18 @@ class OrnithBackplane:
             return self._final_answer(rendered, max(max_new_tokens, 256), cancelled,
                                       failure_text="I couldn't verify the requested outcome from the tool results.",
                                       verified_browser=verified_browser)
+        if not turn.calls and turn.text and _has_multiple_task_effects(steps):
+            revised = self._structured_generation(_system_instruction(rendered, (
+                "Before closing this task, audit every requested outcome against the actual tool evidence. "
+                "A successful write does not prove particular content is present. Compare the latest read or "
+                "state to each requirement. If a required effect is still missing and a tool can address it, "
+                "issue the native tool call to complete it. Otherwise report the evidence and any specific gap."
+            )), allowed, max(max_new_tokens, 256), cancelled,
+                following_receipt=True, workflow=tuple(workflow.name for workflow in workflows))
+            if cancelled.is_set():
+                return None
+            if revised is not None:
+                turn = revised
         previous = [call for calls in rounds for call in calls]
 
         def matching_calls(call):
@@ -1474,6 +1543,17 @@ class OrnithBackplane:
                 return None
             turn = alternative
             novel = new_calls(turn.calls)
+        if (not novel and request and steps
+                and any(call.name in {"computer", "desktop_controls"} for call in turn.calls)):
+            alternate = self._structured_generation(
+                _resume_from_task_evidence(rendered, request, steps, turn.calls),
+                allowed, max_new_tokens, cancelled, following_receipt=True,
+            )
+            if cancelled.is_set():
+                return None
+            if alternate is not None:
+                turn = alternate
+                novel = new_calls(turn.calls)
         if turn.calls and not novel:
             return self._final_answer(rendered, max_new_tokens, cancelled,
                                       failure_text="The tool couldn't complete that request with the available information.",

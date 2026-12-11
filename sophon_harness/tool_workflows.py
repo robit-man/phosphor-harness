@@ -82,15 +82,24 @@ def _label(value):
     return value if isinstance(value, str) and len(value) <= 48 and value.isascii() and value.isidentifier() else None
 
 
-def workflow_context(turn, allowed, requested):
-    """Return guidance and completed actions from the committed turn's verified tool messages."""
-    available = {definition["function"]["name"] for definition in allowed}
-    relevant = (available - set(CORE_TOOLS)) | requested
+def _player_evidence(player):
+    fields = ("id", "player", "title", "previous_title", "album", "playback", "shuffle")
+    evidence = {key: value for key in fields if
+                isinstance(value := player.get(key), str) and len(value) <= 200 or type(value) is bool}
+    artists = player.get("artists")
+    if isinstance(artists, list):
+        evidence["artists"] = [artist[:120] for artist in artists[:4] if isinstance(artist, str)]
+    return evidence
+
+
+def tool_evidence(turn):
+    """Extract bounded task state from matched native calls and results."""
     calls = {}
     outcomes = []
     for message in turn:
         if message["role"] == "assistant":
-            calls.update({call["id"]: call["function"] for call in message.get("tool_calls", ())})
+            calls.update({call["id"]: call["function"] for call in message.get("tool_calls", ())
+                          if "id" in call and "function" in call})
         if message["role"] != "tool":
             continue
         call = calls.get(message.get("tool_call_id"))
@@ -102,7 +111,6 @@ def workflow_context(turn, allowed, requested):
             continue
         if not isinstance(envelope, dict) or envelope.get("status") not in ("ok", "error", "cancelled"):
             continue
-        relevant.add(call["name"])
         result = envelope.get("data")
         step = {"tool": call["name"], "status": envelope["status"]}
         arguments = call.get("arguments")
@@ -114,6 +122,18 @@ def workflow_context(turn, allowed, requested):
             for field in ("error", "cause", "failed_action", "backend", "retry_mode", "status"):
                 if value := _label(result.get(field)):
                     step["result_status" if field == "status" else field] = value
+            for field in ("path", "destination", "full_output", "final_url", "player", "title", "album", "playback_status"):
+                value = result.get(field)
+                if isinstance(value, str) and 0 < len(value) <= 280:
+                    step[field] = value
+            for field in ("effect_verified", "filesystem_change_verified", "shuffle"):
+                if type(result.get(field)) is bool:
+                    step[field] = result[field]
+            if call["name"] == "desktop_controls":
+                if isinstance(players := result.get("players"), list):
+                    step["players"] = [_player_evidence(player) for player in players[:3] if isinstance(player, dict)]
+                elif result.get("player"):
+                    step["player_state"] = _player_evidence(result)
             if type(result.get("matching_count")) is int:
                 step["matching_count"] = result["matching_count"]
             if envelope["status"] == "ok" and result.get("skill_effect_verified") is True:
@@ -131,5 +151,13 @@ def workflow_context(turn, allowed, requested):
                     if actual_action := _label(receipt.get("action")):
                         step["observed_action"] = actual_action
         outcomes.append(step)
+    return outcomes
+
+
+def workflow_context(turn, allowed, requested):
+    """Return guidance and compact native evidence for this committed turn."""
+    available = {definition["function"]["name"] for definition in allowed}
+    outcomes = tool_evidence(turn)
+    relevant = (available - set(CORE_TOOLS)) | requested | {step["tool"] for step in outcomes}
     workflows = tuple(workflow for workflow in WORKFLOWS if workflow.tools & relevant & available)
-    return workflows, outcomes[-8:] if workflows else []
+    return workflows, outcomes[-8:]

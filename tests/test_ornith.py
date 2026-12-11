@@ -27,6 +27,94 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
+    def test_initial_live_reply_uses_a_speech_budget_without_enabling_reasoning_audio(self):
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content="The sunset was beautiful.")
+
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model._structured_generation([{"role": "user", "content": "Tell me a little story."}],
+                                                [{"type": "function", "function": {
+                                                    "name": "get_current_time", "parameters": {"type": "object"}
+                                                }}], 160, Event(), live_voice=True)
+        self.assertEqual(turn.text, "The sunset was beautiful.")
+        self.assertFalse(requests[0]["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(requests[0]["max_tokens"], 384)
+        self.assertTrue(requests[0]["cache_prompt"])
+
+    def test_completion_audit_can_request_remaining_native_work(self):
+        from sophon_harness.desktop_controls import DESKTOP_CONTROL_TOOL
+        from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+
+        calls = [NativeToolCall("skip", "desktop_controls", {"action": "media_next"}),
+                 NativeToolCall("pause", "desktop_controls", {"action": "media_pause"})]
+        messages = [{"role": "user", "content": "Advance a track, pause, and report the final state."}]
+        for call in calls:
+            messages.extend([NativeAssistantTurn("", (call,)).as_message(),
+                             NativeToolResult(call, "ok", {"effect_verified": True}).as_message()])
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            if len(requests) == 1:
+                return completion(content="Done.")
+            return completion(finish="tool_calls", calls=[{"id": "state", "type": "function", "function": {
+                "name": "desktop_controls", "arguments": '{"action":"media_status"}',
+            }}])
+
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model.complete_turn(messages, tools=[DESKTOP_CONTROL_TOOL], max_new_tokens=160, cancelled=Event())
+        self.assertIn("audit every requested outcome", requests[1]["messages"][0]["content"])
+        self.assertEqual(turn.calls[0].arguments, {"action": "media_status"})
+
+    def test_repeated_desktop_action_resumes_from_observed_effects(self):
+        from sophon_harness.desktop_controls import DESKTOP_CONTROL_TOOL
+        from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+
+        change = NativeToolCall("changed", "desktop_controls", {"action": "media_next"})
+        messages = [
+            {"role": "user", "content": "Advance one track and pause it."},
+            NativeAssistantTurn("", (change,)).as_message(),
+            NativeToolResult(change, "ok", {"player": "Music", "title": "Next track", "effect_verified": True}).as_message(),
+        ]
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            action = "media_next" if len(requests) < 3 else "media_pause"
+            return completion(finish="tool_calls", calls=[{"id": "resumed", "type": "function", "function": {
+                "name": "desktop_controls", "arguments": json.dumps({"action": action}),
+            }}])
+
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model.complete_turn(messages, tools=[DESKTOP_CONTROL_TOOL], max_new_tokens=160, cancelled=Event())
+        self.assertEqual(turn.calls[0].arguments, {"action": "media_pause"})
+        self.assertIn('"title": "Next track"', requests[-1]["messages"][-1]["content"])
+        self.assertIn('"blocked_repeats"', requests[-1]["messages"][-1]["content"])
+        self.assertFalse(any("tool_calls" in message for message in requests[-1]["messages"]))
+
+    def test_compacting_prior_turn_keeps_verified_artifact_reference(self):
+        from sophon_harness.ornith import _compact_completed_turns
+        from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+
+        call = NativeToolCall("write", "workspace_file", {"action": "write", "path": "draft.md"})
+        messages = [
+            {"role": "system", "content": "Keep evidence."},
+            {"role": "user", "content": "Make the draft."},
+            NativeAssistantTurn("", (call,)).as_message(),
+            NativeToolResult(call, "ok", {"path": "/tmp/draft.md", "filesystem_change_verified": True,
+                                         "content": "bulk" * 500}).as_message(),
+            {"role": "assistant", "content": "The draft is ready."},
+            {"role": "user", "content": "Now open it."},
+        ]
+        reduced = _compact_completed_turns(messages)
+        self.assertIn('"/tmp/draft.md"', reduced[0]["content"])
+        self.assertIn('"filesystem_change_verified": true', reduced[0]["content"])
+        self.assertNotIn("bulk", reduced[0]["content"])
+        self.assertEqual(reduced[-1], messages[-1])
+
     def test_desktop_retry_is_available_after_another_input(self):
         from sophon_harness.ornith import _desktop_input_since
         from training_suite.models.native_turn import NativeToolCall

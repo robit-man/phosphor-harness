@@ -19,6 +19,43 @@ def definition(name):
 
 
 class ToolTests(unittest.TestCase):
+    def test_wayland_backend_failure_prefers_available_desktop_capabilities(self):
+        names = ("tool_search", "native_ui", "gui_interact", "computer", "desktop_controls")
+        tools = object.__new__(PortalTools)
+        tools._definitions = {name: definition(name) for name in names}
+        failure = tools.failure_receipt("native_ui", {"ok": False, "error": "native_foreground_wayland_unsupported"})
+        self.assertEqual(failure["retry_mode"], "change_capability")
+        self.assertEqual(failure["alternative_tools"], ["desktop_controls", "computer"])
+        definitions = active_tools(list(tools._definitions.values()), [
+            {"role": "user", "content": "Continue with the open app."},
+            {"role": "tool", "name": "tool_search", "content": json.dumps({"status": "ok", "data": {
+                "allowlisted_only": True, "available_tools": ["native_ui", "gui_interact"],
+            }})},
+            {"role": "tool", "name": "native_ui", "content": json.dumps({"status": "error", "data": failure})},
+        ], None)
+        self.assertEqual([row["function"]["name"] for row in definitions], ["tool_search", "computer", "desktop_controls"])
+
+    def test_opening_an_unavailable_file_exposes_local_file_inspection(self):
+        tools = object.__new__(PortalTools)
+        tools._definitions = {name: definition(name) for name in ("workspace_file", "desktop_controls")}
+        failure = tools.failure_receipt("computer", {
+            "ok": False, "error": "computer_action_failed", "cause": "file_unavailable", "failed_action": "open_file",
+        })
+        self.assertEqual(failure["retry_mode"], "change_capability")
+        self.assertEqual(failure["alternative_tools"], ["workspace_file", "desktop_controls"])
+
+    def test_large_directory_observation_keeps_identity_and_full_receipt(self):
+        from sophon_harness.tools import OBSERVATION_LIMIT, _bound_observation
+
+        with TemporaryDirectory() as directory, mock.patch.dict("os.environ", {"PHOSPHOR_TOOL_OUTPUT_DIR": directory}):
+            original = {"ok": True, "path": "/shared", "action": "list",
+                        "entries": [{"path": f"/shared/entry-{i}", "kind": "directory"} for i in range(100)]}
+            preview = _bound_observation("workspace_file", {"action": "list"}, original)
+            self.assertEqual(preview["path"], original["path"])
+            self.assertEqual(preview["observed_entries"], 100)
+            self.assertLess(len(json.dumps(preview)), OBSERVATION_LIMIT)
+            self.assertEqual(json.loads(Path(preview["full_output"]).read_text()), original)
+
     def test_browser_navigation_runs_as_the_model_asks(self):
         from training_suite.models.native_turn import NativeToolCall
 

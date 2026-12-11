@@ -429,7 +429,11 @@ timer_install=$("$python" "$code/sophon_harness/control.py" install-desktop \
 systemctl --user daemon-reload
 if [[ "$timer_install" == new ]]; then systemctl --user enable --now phosphor-update.timer
 else systemctl --user try-restart phosphor-update.timer; fi
-if [[ "$changed" == yes ]]; then systemctl --user try-restart phosphor.service; fi
+if [[ "$changed" == yes ]]; then
+    # The previous service's ready file cannot qualify a newly started worker.
+    unlink "$state/voice.ready" 2>/dev/null || :
+    systemctl --user try-restart phosphor.service
+fi
 if [[ "$upgrade" == no ]]; then
     systemctl --user enable --now phosphor.service
     if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then

@@ -28,7 +28,7 @@ CORE_TOOLS = (
     "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
     "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
     "browser_interact", "scan_bluetooth_devices", FOLLOW_LINK,
-    THINKING_TOOL, "computer", "desktop_controls",
+    THINKING_TOOL, "computer", "desktop_controls", "workspace_file",
 )
 # None leaves native tool use unbounded: a turn ends when the model answers or is cancelled.
 VOICE_TOOL_ROUNDS = None
@@ -41,6 +41,10 @@ REPEATABLE_READS = frozenset({
 })
 MAX_RESPONSE = 24 * 1024 * 1024
 MAX_RECEIPT = 12_000
+OBSERVATION_LIMIT = 3_000
+_DESKTOP_FALLBACK = ("desktop_controls", "computer")
+_FOREGROUND_TOOLS = frozenset({"native_ui", "gui_interact"})
+_FOREGROUND_UNAVAILABLE = "native_foreground_wayland_unsupported"
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 _DEVICE_TOOLS = {"serial": "serial_io", "bluetooth_controllers": "bluetooth_io", "network": "network_io"}
 _TOOL_DIRECTIVE = re.compile(
@@ -116,6 +120,7 @@ def active_tools(definitions, messages, audio_index, *, explicitly_requested=())
     """Retain exact typed schemas revealed during the current committed turn."""
     chosen = set(CORE_TOOLS)
     chosen.update(explicitly_requested)
+    unavailable = set()
     for message in current_turn(messages, audio_index):
         if message.get("role") != "tool":
             continue
@@ -131,6 +136,8 @@ def active_tools(definitions, messages, audio_index, *, explicitly_requested=())
                 chosen.update(name for name in data.get("available_tools", []) if isinstance(name, str))
             if envelope.get("status") == "error" and data.get("retry_mode") == "change_capability":
                 chosen.update(name for name in data.get("alternative_tools", []) if isinstance(name, str))
+                if message.get("name") in _FOREGROUND_TOOLS and data.get("error") == _FOREGROUND_UNAVAILABLE:
+                    unavailable.update(_FOREGROUND_TOOLS)
             if message.get("name") == "peripheral_inventory" and envelope.get("status") == "ok":
                 observed = data.get("observed_device_categories", [])
                 chosen.update(tool for key, tool in _DEVICE_TOOLS.items() if key in data or key in observed)
@@ -140,7 +147,7 @@ def active_tools(definitions, messages, audio_index, *, explicitly_requested=())
             if (message.get("name") == "subagent_delegate" and envelope.get("status") == "ok"
                     and data.get("status") == "completed" and isinstance(data.get("task_id"), str)):
                 chosen.update(("subagent_result", "subagent_forget"))
-    return [item for item in definitions if item["function"]["name"] in chosen]
+    return [item for item in definitions if item["function"]["name"] in chosen - unavailable]
 
 
 def _json(value) -> str:
@@ -209,6 +216,33 @@ def _save_full_receipt(name: str, serialized: str) -> str | None:
         return path
     except OSError:
         return None
+
+
+def _bound_observation(name, arguments, receipt):
+    directory = name == "workspace_file" and arguments.get("action") == "list"
+    if name not in {"web_fetch", "web_search"} and not directory:
+        return receipt
+    serialized = _json(receipt)
+    if len(serialized) <= OBSERVATION_LIMIT:
+        return receipt
+    path = _save_full_receipt(name, serialized)
+    if path is None:
+        return receipt
+    if directory and isinstance(entries := receipt.get("entries"), list):
+        preview = []
+        for entry in entries:
+            if len(_json([*preview, entry])) > OBSERVATION_LIMIT - 600:
+                break
+            preview.append(entry)
+        return {**receipt, "entries": preview, "observed_entries": len(entries), "truncated": True, "full_output": path}
+    if isinstance(content := receipt.get("content"), str):
+        return {**receipt, "content": _middle_cut(content, OBSERVATION_LIMIT - 600, path),
+                "truncated": True, "full_output": path}
+    if isinstance(results := receipt.get("results"), list):
+        preview = [{key: item[key] for key in ("title", "url", "link_status") if key in item}
+                   for item in results[:8] if isinstance(item, dict)]
+        return {**receipt, "results": preview, "truncated": True, "full_output": path}
+    return receipt
 
 
 def _text_receipt(value, token: str):
@@ -503,6 +537,25 @@ class PortalTools:
             receipt = _text_receipt(value, self.token)
             if name == "episodic_search":
                 receipt = _compact_episodic_receipt(receipt)
+            if name == "web_fetch" and receipt.get("truncated") is True:
+                receipt["source_content_truncated"] = True
+                receipt["more_content"] = (
+                    "This source response is an excerpt. Use a grounded section URL or another source "
+                    "for material beyond it. The full receipt contains this response."
+                )
+            if (name == "tool_search" and arguments.get("family") == "desktop"
+                    and receipt.get("allowlisted_only") is True):
+                local = [tool for tool in _DESKTOP_FALLBACK if tool in self._definitions]
+                available = receipt.get("available_tools") or []
+                receipt["available_tools"] = list(dict.fromkeys(
+                    [*local, *(tool for tool in available if isinstance(tool, str))]
+                ))
+                if local:
+                    receipt["desktop_guidance"] = (
+                        "Use desktop_controls for application, player, window and device state. "
+                        "Use computer for screen observations and input in the operator's desktop."
+                    )
+            receipt = _bound_observation(name, arguments, receipt)
             serialized = _json(receipt)
             if len(serialized) > MAX_RECEIPT:
                 # Keep executor status and routing information even when output is large.
@@ -546,8 +599,26 @@ class PortalTools:
         alternatives = result.get("alternative_tools")
         if not isinstance(alternatives, list):
             alternatives = []
-        result["alternative_tools"] = [tool for tool in alternatives
-                                       if isinstance(tool, str) and tool in self._definitions]
+        if name in _FOREGROUND_TOOLS and error == _FOREGROUND_UNAVAILABLE:
+            alternatives = [*_DESKTOP_FALLBACK, *alternatives]
+            result["disposition"] = "change_capability"
+            result["message"] = (
+                "The generic foreground backend cannot operate this Wayland desktop. "
+                "Continue from the current state with the offered tools. Use desktop_controls for player, "
+                "application, window or device operations, and computer for screen observation and input."
+            )
+        if (name == "computer" and result.get("failed_action") == "open_file"
+                and result.get("cause") == "file_unavailable"):
+            alternatives = ["workspace_file", "desktop_controls", *alternatives]
+            result["disposition"] = "change_capability"
+            result["message"] = (
+                "The selected path is not an absolute path to a readable existing file. "
+                "Inspect the requested location with workspace_file. If the request includes creating the file, "
+                "create it using the appropriate local capability and open the resulting absolute path."
+            )
+        result["alternative_tools"] = list(dict.fromkeys(
+            tool for tool in alternatives if isinstance(tool, str) and tool in self._definitions
+        ))
         if error == "location_unavailable":
             mode = "needs_location"
         elif result["alternative_tools"] and result.get("disposition") == "change_capability":

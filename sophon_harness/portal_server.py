@@ -20,6 +20,7 @@ import httpx
 
 from .speak_thinking import read_setting, write_setting
 from .terminal_input import terminal_with_spoken_input
+from .web_sections import section_web_tools
 
 
 def read_token(path: Path, *, create: bool = False) -> str:
@@ -89,7 +90,7 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
     from portal.documents import DocumentError, MAX_DOCUMENT_BYTES, SessionDocumentStore
     from portal.episodic_memory import MemoryCapture
     from portal.terminals import TerminalError, TerminalStore
-    from portal.tools import SessionLocationStore, SessionWorkspaceStore, ToolInputError
+    from portal.tools import SessionLocationStore, SessionWorkspaceStore, ToolInputError, WebToolSuite
 
     token = read_token(state / "portal.token", create=True)
     owner = hashlib.sha256(b"omni-voice-session\0" + token.encode()).hexdigest()
@@ -169,6 +170,7 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         patch("portal.tools.SessionLocationStore", return_value=locations),
         patch("portal.tools.SessionWorkspaceStore", return_value=session_workspace),
         patch("portal.tools.TerminalStore", return_value=terminals),
+        patch("portal.tools.WebToolSuite", section_web_tools(WebToolSuite)),
     ):
         app = create_app(profile, client=adapter_client, host_cameras=host_cameras)
     memory = app.extensions.get("episodic_memory")
