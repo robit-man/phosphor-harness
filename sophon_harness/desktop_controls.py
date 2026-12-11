@@ -58,6 +58,7 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
                    "Use window_status for window IDs, geometry and known tiling shortcuts. "
                    "Use window_focus for the intended app, window_place to position it, or window_close to request a graceful close. "
                    "Use application_status to discover installed apps by name or MIME type, and application_open to launch a listed app by ID. "
+                   "Give application_open an absolute file path to open that file in the selected app. "
                    "Brightness and volume can be read, stepped up or down, or set to a percentage. "
                    "Check effect_verified before reporting a change.",
     "parameters": {"type": "object", "additionalProperties": False, "required": ["action"], "properties": {
@@ -65,7 +66,8 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
         "player": {"type": "string", "maxLength": 128, "description": "Optional media player name from media_status."},
         "enabled": {"type": "boolean", "description": "Requested shuffle state for media_shuffle."},
         "url": {"type": "string", "maxLength": 4096, "description": "Observed HTTPS catalog link for media_open_link."},
-        "path": {"type": "string", "maxLength": 4096, "description": "Optional absolute WAV destination for audio_generate. Required for audio_info and audio_play."},
+        "path": {"type": "string", "maxLength": 4096,
+                 "description": "Absolute file to open with application_open, or a WAV path for audio_generate, audio_info or audio_play."},
         "frequency_hz": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 24000,
                          "description": "Frequency of the generated tone in hertz."},
         "duration_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 60},
@@ -408,16 +410,21 @@ def desktop_control(arguments, *, tool_timeout=35):
     url = arguments.get("url")
     application = arguments.get("application")
     mime_type = arguments.get("mime_type")
+    if action == "application_open" and (
+        not isinstance(application, str) or not application.endswith(".desktop")
+        or application.startswith(".") or "/" in application
+    ):
+        return {"ok": False, "error": "ToolInputError",
+                "message": "Use the installed .desktop ID returned by application_status as application."}
     if (action not in ACTIONS or action.endswith("_set") and (type(level) is not int or not 0 <= level <= 100)
             or action == "media_shuffle" and type(enabled) is not bool
             or action == "media_open_link" and (not isinstance(url, str) or not url)
             or action in {"audio_info", "audio_play"} and (not isinstance(filename, str) or not filename)
-            or action == "audio_generate" and filename is not None and (not isinstance(filename, str) or not filename)
+            or action in {"audio_generate", "application_open"} and filename is not None
+            and (not isinstance(filename, str) or not filename)
             or action in {"window_focus", "window_place", "window_close"} and not window
             or action == "window_place" and quadrant not in QUADRANTS
             or application is not None and (not isinstance(application, str) or not application.strip())
-            or action == "application_open" and (not application or not application.endswith(".desktop")
-                                                   or application.startswith(".") or "/" in application)
             or mime_type is not None and (not isinstance(mime_type, str) or not mime_type.strip())
             or window is not None and (not isinstance(window, str) or not window.strip())
             or device is not None and (not isinstance(device, str) or not device.strip())
@@ -434,7 +441,8 @@ def desktop_control(arguments, *, tool_timeout=35):
             return manage_window(action, window.strip() if window else None, quadrant, run_input)
         if action.startswith("application_"):
             helper = Path(__file__).with_name("desktop_applications.py")
-            return json.loads(_run("/usr/bin/python3", str(helper), action, application or "", mime_type or ""))
+            return json.loads(_run("/usr/bin/python3", str(helper), action, application or "", mime_type or "",
+                                   filename if action == "application_open" and filename else ""))
         if action.startswith("media_"):
             return _media(action, player.strip() if player else None, enabled, url)
         if action == "audio_generate":

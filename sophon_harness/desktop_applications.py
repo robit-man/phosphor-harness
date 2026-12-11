@@ -1,19 +1,32 @@
 """Discover and launch applications registered with the Linux desktop."""
 
 import json
+import os
+from pathlib import Path
 import sys
 
 
-def applications(gio, spawn_flags, action, selector, content_type):
+def applications(gio, spawn_flags, action, selector, content_type, filename=""):
     if action == "application_open":
         app = gio.DesktopAppInfo.new(selector)
         if app is None or app.get_is_hidden():
             return {"ok": False, "error": "application_unknown",
                     "message": "Use application_status to find an installed application ID."}
-        if not app.launch_uris_as_manager([], None, spawn_flags):
+        uris = []
+        if filename:
+            path = Path(filename)
+            if not path.is_absolute() or not path.is_file() or not os.access(path, os.R_OK):
+                return {"ok": False, "error": "ToolInputError",
+                        "message": "Supply the absolute path of a readable, existing file."}
+            if not (app.supports_files() or app.supports_uris()):
+                return {"ok": False, "error": "application_does_not_open_files",
+                        "message": "This application cannot accept a file at launch. Choose another installed app."}
+            uris.append(path.as_uri())
+        if not app.launch_uris_as_manager(uris, None, spawn_flags):
             return {"ok": False, "error": "application_launch_failed",
                     "message": "The desktop did not accept the launch."}
         return {"ok": True, "action": action, "application": app.get_id(), "name": app.get_display_name(),
+                **({"path": filename} if filename else {}),
                 "launch_requested": True, "next": "Check window_status or the screen for the opened application."}
 
     apps = gio.AppInfo.get_all_for_type(content_type) if content_type else gio.AppInfo.get_all()

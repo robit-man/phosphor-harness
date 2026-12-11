@@ -27,6 +27,33 @@ def test_application_discovery_reports_default_before_a_separate_launch():
     app.launch_uris_as_manager.assert_called_once_with([], None, flags)
 
 
+def test_application_launch_passes_existing_file_to_selected_app(tmp_path, monkeypatch):
+    source = tmp_path / "review notes #30.md"
+    source.write_text("Notes")
+    app = Mock()
+    app.get_is_hidden.return_value = False
+    app.get_id.return_value = "org.example.Notes.desktop"
+    app.get_display_name.return_value = "Notes"
+    app.supports_files.return_value = True
+    registry = Mock()
+    registry.DesktopAppInfo.new.return_value = app
+    flags = object()
+
+    def run(_python, _helper, *args):
+        return json.dumps(desktop_applications.applications(registry, flags, *args))
+
+    monkeypatch.setattr(controls, "_run", run)
+    arguments = {"action": "application_open", "application": app.get_id(), "path": str(source)}
+    receipt = controls.desktop_control(arguments)
+    assert receipt["launch_requested"] and receipt["path"] == str(source)
+    app.launch_uris_as_manager.assert_called_once_with([source.as_uri()], None, flags)
+
+    app.launch_uris_as_manager.reset_mock()
+    missing = controls.desktop_control({**arguments, "path": str(tmp_path / "missing.md")})
+    assert missing["error"] == "ToolInputError"
+    app.launch_uris_as_manager.assert_not_called()
+
+
 def test_focused_modal_bounds_work_without_a_window_list_entry(monkeypatch):
     run = Mock()
     monkeypatch.setattr(desktop_windows, "focused_window", lambda _run: ("0x00000019", (120, 40, 760, 300)))
