@@ -77,6 +77,35 @@ def test_updater_skips_equal_or_older_versions(tmp_path, monkeypatch):
     assert queries == ["https://registry.npmjs.org/phosphor-harness/latest"]
 
 
+@pytest.mark.parametrize("active", [True, False])
+def test_equal_version_still_refreshes_hub_weights(tmp_path, monkeypatch, active):
+    helper = tmp_path / "current/scripts/fetch_phosphor.py"
+    helper.parent.mkdir(parents=True)
+    helper.touch()
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    pending = weights / ".restart-pending"
+    ready = tmp_path / "state/voice.ready"
+    ready.parent.mkdir()
+    ready.touch()
+    (tmp_path / "installed.json").write_text('{"version":"0.4.38","args":[]}')
+    fake_release(monkeypatch, "0.4.38")
+    commands = []
+
+    def run(command, *, check=False):
+        commands.append(command)
+        if command[-1] == "--refresh":
+            pending.touch()
+        return subprocess.CompletedProcess(command, 0 if active or command[:3] != ["systemctl", "--user", "is-active"] else 3)
+
+    monkeypatch.setattr(update.subprocess, "run", run)
+    update.update(tmp_path)
+    assert commands[0] == [str(tmp_path / "tools/bin/python"), str(helper), str(weights), "--refresh"]
+    assert (["systemctl", "--user", "try-restart", update.SERVICE] in commands) is active
+    assert ready.exists() is not active
+    assert not pending.exists()
+
+
 def test_voice_icon_events_follow_local_and_prism_playback(tmp_path):
     from sophon_harness.voice_activity import publish_activity
 

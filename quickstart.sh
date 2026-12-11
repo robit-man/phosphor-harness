@@ -240,7 +240,8 @@ runtime_version=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1
 code=$root/releases/$runtime_version
 mkdir -p "$code/sophon_harness" "$code/scripts" "$state"
 cp "$here"/sophon_harness/*.py "$code/sophon_harness/"
-cp "$here/scripts/run_service.sh" "$here/scripts/context_size.py" "$code/scripts/"
+cp "$here/scripts/run_service.sh" "$here/scripts/context_size.py" \
+    "$here/scripts/fetch_phosphor.py" "$here/scripts/phosphor-weights.sha256" "$code/scripts/"
 cp "$here/ornith-profile.example.json" "$code/"
 profile=$(realpath "${profile:-$code/ornith-profile.example.json}")
 [[ -f "$profile" ]] || fail "profile file is missing"

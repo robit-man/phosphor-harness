@@ -101,15 +101,36 @@ def service_active():
     return subprocess.run(["systemctl", "--user", "is-active", "--quiet", SERVICE], check=False).returncode == 0
 
 
-def update(root):
-    current = read_json(root / "installed.json")
+def refresh_weights(root, current):
+    helper = root / "current/scripts/fetch_phosphor.py"
+    args = current["args"]
+    if "--weights" in args or not helper.is_file():
+        return
+    tools_python = args[args.index("--tools-python") + 1] if "--tools-python" in args else root / "tools/bin/python"
+    directory = root / "weights"
+    with (root / "setup.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another Phosphor setup is running. Weights will be checked at the next update.", flush=True)
+            return
+        subprocess.run([str(tools_python), str(helper), str(directory), "--refresh"], check=True)
+        pending = directory / ".restart-pending"
+        if pending.exists():
+            if service_active():
+                (root / "state/voice.ready").unlink(missing_ok=True)
+                subprocess.run(["systemctl", "--user", "try-restart", SERVICE], check=True)
+            pending.unlink()
+
+
+def update_harness(root, current):
     metadata = json.loads(fetch(f"https://{REGISTRY}/{PACKAGE}/latest", 256 * 1024))
     version = metadata["version"]
     if metadata["name"] != PACKAGE:
         raise ValueError("Unexpected package name in the npm release.")
     if version_key(version) <= version_key(current["version"]):
         print(f"Phosphor {current['version']} is current.", flush=True)
-        return
+        return False
     dist = metadata["dist"]
     expected_url = f"https://{REGISTRY}/{PACKAGE}/-/{PACKAGE}-{version}.tgz"
     if dist["tarball"] != expected_url:
@@ -117,7 +138,7 @@ def update(root):
     data = fetch_tarball(expected_url)
     if data is None:
         print(f"Phosphor {version} is still unavailable from npm. Retrying at the next update check.", flush=True)
-        return
+        return False
     integrity = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode("ascii")
     if integrity != dist["integrity"]:
         raise ValueError("The downloaded npm package failed its integrity check.")
@@ -128,7 +149,7 @@ def update(root):
             raise ValueError("The downloaded package does not match the npm release.")
         if setup_running(root):
             print(f"Another Phosphor setup is running; {version} will install at the next check.", flush=True)
-            return
+            return False
         was_active = service_active()
         print(f"Updating Phosphor from {current['version']} to {version}.", flush=True)
         subprocess.run(
@@ -139,6 +160,18 @@ def update(root):
         if was_active and not service_active():
             print("Restarting the Phosphor voice service, which was running before the update.", flush=True)
             subprocess.run(["systemctl", "--user", "start", "--no-block", SERVICE], check=True)
+    return True
+
+
+def update(root):
+    current = read_json(root / "installed.json")
+    try:
+        updated = update_harness(root, current)
+    except OSError:
+        refresh_weights(root, current)
+        raise
+    if not updated:
+        refresh_weights(root, current)
 
 
 if __name__ == "__main__":

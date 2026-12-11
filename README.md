@@ -36,6 +36,8 @@ phosphor --manual --microphone alsa_input.example --speaker alsa_output.example 
 
 `--prepare-only` downloads and checks the runtime without starting its service. `--manual --help` lists supported overrides, including existing weights, CUDA Python, the native server, individual camera devices, and context size. The service uses loopback ports 18213–18215. On a GPU-broker host it requests a lease for just the selected GPU.
 
+The updater checks the npm release and the managed Hugging Face weights independently. It resolves the published revisions and verifies changed components before replacing the local files. Previous files are kept under `weights/.previous`. Phosphor restarts an active service after a weight change. An explicit `--weights` directory is managed by the operator.
+
 ## Capabilities
 
 The pinned adapter exposes 47 tools in 20 families. The harness adds headlines, live Wi-Fi and Bluetooth scans, and regex compilation. The model starts with clock, approximate current location, system information, arithmetic, web access, and typed tool discovery. Discovery makes the adapter's catalog available by family and retains each selected family's exact schemas throughout the turn. The catalog includes session memory, shell execution, dedicated terminal sessions, workspace files, web, documents, notes and tasks, MCP, file delivery, browser, desktop, camera, and peripheral tools.
