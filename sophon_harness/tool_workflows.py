@@ -134,6 +134,10 @@ def tool_evidence(turn):
                     step["players"] = [_player_evidence(player) for player in players[:3] if isinstance(player, dict)]
                 elif result.get("player"):
                     step["player_state"] = _player_evidence(result)
+            if call["name"] == "web_fetch" and result.get("section_found") is True:
+                for key in ("url", "section_fragment", "content"):
+                    if isinstance(value := result.get(key), str):
+                        step[key] = value[:520]
             if type(result.get("matching_count")) is int:
                 step["matching_count"] = result["matching_count"]
             if envelope["status"] == "ok" and result.get("skill_effect_verified") is True:

@@ -151,6 +151,7 @@ _FILE_TOOL_INSTRUCTIONS = (
     "Interpret dictated slash, dot, and letter names as filename punctuation and spelling when clear. "
     "When a check fails, use the specification and the reported failing case to make a correction, "
     "then rerun the exact check. Once you have the relevant evidence, make the requested edit without further reads. "
+    "Emit one complete next operation at a time and use its result to advance the remaining work. "
     "For a regex, construct it in the order of the input fields. Use the requested capture names only on the "
     "corresponding fields and check a valid and invalid example before reporting success. "
     "When available, use regex_build for typed components and quoted-text escaping, then save the returned pattern. "
@@ -324,7 +325,7 @@ def _resume_from_task_evidence(rendered, request, steps, repeated):
         {"role": "user", "content": request},
         {"role": "user", _SCREEN_OBSERVATION: True, "content": (
             "Retained tool evidence for this request. Reconcile the original requirements with observed effects. "
-            "The blocked repeats did not run again. Continue with a different permitted action that advances an "
+            "The blocked repeats did not run again. Continue with one permitted action that advances an "
             "unfinished requirement, or report the specific verified outcome and remaining blocker. "
             + json.dumps(evidence, ensure_ascii=False)
         )},
@@ -991,7 +992,7 @@ class OrnithBackplane:
 
     def _structured_generation(self, rendered, tools, max_new_tokens, cancelled, *, require_tool=False,
                                replacement=None, dictated_content=None, require_stdin=False, workflow=(), task_progress=None,
-                               following_receipt=False, live_voice=False, file_context=False):
+                               following_receipt=False, live_voice=False, file_context=False, plain_retry=False):
         options = {"tools": tools, "tool_choice": "required" if require_tool else "auto"} if tools else {}
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
         if THINKING_TOOL in schemas:
@@ -1017,8 +1018,11 @@ class OrnithBackplane:
                 options["chat_template_kwargs"] = {"enable_thinking": True}
                 max_new_tokens = max(max_new_tokens, 640)
             else:
-                options["reasoning_budget_tokens"] = 96
-                max_new_tokens = max(max_new_tokens, 640)
+                if following_receipt and self._progress.get() is None:
+                    options["chat_template_kwargs"] = {"enable_thinking": False}
+                else:
+                    options["reasoning_budget_tokens"] = 96
+                max_new_tokens = max(max_new_tokens, 768)
         elif following_receipt:
             options["chat_template_kwargs"] = {"enable_thinking": True}
             options["reasoning_budget_tokens"] = 128
@@ -1028,6 +1032,10 @@ class OrnithBackplane:
                 options["chat_template_kwargs"] = {"enable_thinking": True}
                 options["reasoning_budget_tokens"] = 64
             max_new_tokens = max(max_new_tokens, 384 if live_voice or "workspace_file" in schemas else 256)
+        if plain_retry:
+            options["chat_template_kwargs"] = {"enable_thinking": False}
+            options.pop("reasoning_budget_tokens", None)
+            max_new_tokens = max(max_new_tokens, 768)
         for attempt in range(2):
             if cancelled.is_set():
                 return None
@@ -1091,7 +1099,8 @@ class OrnithBackplane:
                         wide = file_work or following_receipt or "workspace_file" in schemas
                         limit = 1024 if wide else 512
                         max_new_tokens = max(max_new_tokens, min(limit, max_new_tokens * 2))
-                        if not file_work and (following_receipt or self._progress.get() is None):
+                        if (task_progress is None and self._progress.get() is None
+                                and not schemas.keys() in ({"regex_build"}, {"regex_infer_fields"})):
                             # Leave room to emit a complete native call on the retry.
                             options["chat_template_kwargs"] = {"enable_thinking": False}
                             options.pop("reasoning_budget_tokens", None)
@@ -1478,9 +1487,19 @@ class OrnithBackplane:
             )
             turn = NativeAssistantTurn(turn.text, calls)
         if turn.text == "I couldn't form a valid tool request for that turn." and result_names:
-            return self._final_answer(rendered, max(max_new_tokens, 256), cancelled,
-                                      failure_text="I couldn't verify the requested outcome from the tool results.",
-                                      verified_browser=verified_browser)
+            if request and steps:
+                recovered = self._structured_generation(
+                    _resume_from_task_evidence(rendered, request, steps, ()),
+                    allowed, max_new_tokens, cancelled, following_receipt=True, plain_retry=True,
+                )
+                if cancelled.is_set():
+                    return None
+                if recovered is not None and recovered.calls:
+                    turn = recovered
+            if not turn.calls:
+                return self._final_answer(rendered, max(max_new_tokens, 256), cancelled,
+                                          failure_text="I couldn't verify the requested outcome from the tool results.",
+                                          verified_browser=verified_browser)
         if not turn.calls and turn.text and _has_multiple_task_effects(steps):
             revised = self._structured_generation(_system_instruction(rendered, (
                 "Before closing this task, audit every requested outcome against the actual tool evidence. "
