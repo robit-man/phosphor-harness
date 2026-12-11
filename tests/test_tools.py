@@ -214,10 +214,10 @@ class ToolTests(unittest.TestCase):
             "peripheral_inventory", "serial_io", "network_io", "bluetooth_io", "shell",
         )]
         messages = [{"role": "user", "content": "Find the serial ports."}]
-        self.assertEqual(active_tools(catalog, messages, None), catalog[:1])
+        self.assertEqual(active_tools(catalog, messages, None), [catalog[0], catalog[4]])
         messages.append({"role": "tool", "name": "peripheral_inventory",
                          "content": '{"status":"ok","data":{"serial":[]}}'})
-        self.assertEqual(active_tools(catalog, messages, None), catalog[:2])
+        self.assertEqual(active_tools(catalog, messages, None), [catalog[0], catalog[1], catalog[4]])
 
     def test_wifi_scans_directly_through_the_adapter(self):
         with TemporaryDirectory() as directory:

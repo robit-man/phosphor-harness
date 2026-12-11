@@ -27,7 +27,7 @@ from .computer import COMPUTER_TOOL, display_available, run_computer
 from .workspace_zip import MAX_MEMBERS
 
 CORE_TOOLS = (
-    "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
+    "shell", "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
     "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
     "browser_interact", "scan_bluetooth_devices", FOLLOW_LINK,
     THINKING_TOOL, "computer", "desktop_controls", "workspace_file", "file_locations",

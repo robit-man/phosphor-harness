@@ -53,23 +53,14 @@ _VOICE_GUIDANCE = (
     "including its verified weekday. A previous answer does not check the current clock."
 )
 _ACTION_GUIDANCE = (
-    "Your job is to help the operator accomplish their request on this device. Think through the intended outcome. "
-    "When the route is unclear, discover available capabilities, inspect the current state, and consider how to combine "
-    "tools in sequence. Use each result to choose the next useful step and verify that the requested outcome happened. "
-    "When the task specifies a desktop app or its window, act in that app and verify its live state. "
-    "Use desktop_controls for live player, application, window and device state. Use computer for screen input. "
-    "The local desktop_controls tool can also generate, measure, and play audio files. "
-    "Use workspace_file for local file and directory operations. For a user-named folder such as Desktop, "
-    "use file_locations or the standard_folders in the workspace receipt to obtain its configured path. "
-    "Verify edits by reading the actual output. "
-    "Use tool_search to discover installed capabilities such as workspace_file. Use web_search to obtain public information. "
-    "For a known file or folder, inspect that target directly. Bound discovery to the information needed for the next step. "
-    "When one approach fails, diagnose it and try a different permitted route supported by the evidence. Continue "
-    "through as many reasoning and tool rounds as the task needs within the same request. Finish when you have a "
-    "verified result or have exhausted the reasonable routes. Report a "
-    "specific blocker only after that investigation. Ask only for essential information you cannot obtain or required "
-    "authorization. Respect access controls. Keep the final answer concise and say what the evidence established. "
-    "For conversation or questions that need no action, reply directly."
+    "Help the operator accomplish their request on this device. For local work, prefer the shell when available. "
+    "Choose and combine installed commands yourself. Check what is already installed and consult its local help "
+    "before writing your own implementation. "
+    "Use desktop or device tools when the task needs their live interfaces. Choose another permitted approach "
+    "when a receipt shows a failure. Work through the request in this turn. Verify the requested result from "
+    "the resulting device state or artifact contents before reporting success. "
+    "Ask for essential information or authorization when needed. Respect access controls. "
+    "Reply directly when the request needs no tools."
 )
 _SCREEN_OBSERVATION = "_phosphor_screen_observation"
 _DESKTOP_QUERIES = frozenset({"media_status", "window_status", "application_status", "capabilities", "audio_info",
@@ -144,10 +135,7 @@ _FILE_TOOL_INSTRUCTIONS = (
     "For file and shell tasks, use relative workspace paths when the user did not specify another location. "
     "If the user selected a different folder, use its observed absolute path. "
     "The receipt's artifact paths are logs, not the shell working directory. Keep tool calls concise. "
-    "Use typed tools for any part of a task they support, even if another part needed the shell. To inspect audio files "
-    "or play short clips on the speakers, prefer desktop_controls audio_info or audio_play. Use the shell receipt's cwd "
-    "and the file name to form its absolute path. Use the operation's own exit status and stderr, not status text printed "
-    "by a wrapper. "
+    "Use the shell receipt's cwd and the file name to form its absolute path. Check the operation's exit status and stderr. "
     "Interpret dictated slash, dot, and letter names as filename punctuation and spelling when clear. "
     "When a check fails, use the specification and the reported failing case to make a correction, "
     "then rerun the exact check. Once you have the relevant evidence, make the requested edit without further reads. "
@@ -1006,7 +994,7 @@ class OrnithBackplane:
                 "by the user or grounded in an observation. A snapshot only observes the page.",
             )
         file_work = (file_context or schemas.keys() == {"workspace_file"}
-                     or bool((_FILE_TOOLS - {"workspace_file"}).intersection(schemas)))
+                     or bool((_FILE_TOOLS - {"shell", "workspace_file"}).intersection(schemas)))
         if file_work:
             rendered = _system_instruction(rendered, _FILE_TOOL_INSTRUCTIONS)
             if schemas.keys() == {"regex_build"}:
@@ -1032,6 +1020,9 @@ class OrnithBackplane:
                 options["chat_template_kwargs"] = {"enable_thinking": True}
                 options["reasoning_budget_tokens"] = 64
             max_new_tokens = max(max_new_tokens, 384 if live_voice or "workspace_file" in schemas else 256)
+        if "shell" in schemas:
+            # A complete command or inline script can outgrow the spoken reply budget.
+            max_new_tokens = max(max_new_tokens, 768)
         if plain_retry:
             options["chat_template_kwargs"] = {"enable_thinking": False}
             options.pop("reasoning_budget_tokens", None)
@@ -1097,7 +1088,7 @@ class OrnithBackplane:
                 if attempt == 0:
                     if isinstance(error, OrnithTokenLimit) or tools and task_progress is None:
                         wide = file_work or following_receipt or "workspace_file" in schemas
-                        limit = 1024 if wide else 512
+                        limit = 1536 if "shell" in schemas else 1024 if wide else 512
                         max_new_tokens = max(max_new_tokens, min(limit, max_new_tokens * 2))
                         if (task_progress is None and self._progress.get() is None
                                 and not schemas.keys() in ({"regex_build"}, {"regex_infer_fields"})):
