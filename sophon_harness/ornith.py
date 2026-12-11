@@ -434,16 +434,19 @@ def _shell_context(content):
     if not isinstance(data, dict):
         return content
     stdout, stderr = data.get("stdout"), data.get("stderr")
+    # The matching native call already carries the full command.
+    data.pop("command", None)
     if (envelope.get("status") == "error" and data.get("output_artifacts") and isinstance(stderr, str) and stderr.strip()
             and isinstance(stdout, str) and len(stdout) > 1_200):
         data["stdout"] = stdout[:1_000] + "\n[Remaining stdout omitted from conversation. Full output is in the receipt artifacts.]"
-        return json.dumps(envelope)
-    if "output_artifacts" in data and not any(
+    elif "output_artifacts" in data and not any(
         data.get(key) for key in ("stdout_truncated", "stderr_truncated", "truncated")
     ):
         data.pop("output_artifacts")
-        return json.dumps(envelope)
-    return content
+    ordered = {key: data[key] for key in ("cwd", "exit_code", "timed_out", "error", "message", "stderr", "stdout")
+               if key in data}
+    envelope["data"] = ordered | data
+    return json.dumps(envelope)
 
 
 def _shell_stdin_arguments(arguments):

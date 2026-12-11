@@ -27,6 +27,18 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
+    def test_shell_result_leads_with_actual_error_and_keeps_full_output_reference(self):
+        from sophon_harness.ornith import _shell_context
+
+        receipt = {"status": "error", "data": {"command": "long command", "stdout": "A" * 1_500,
+                    "cwd": "/tmp", "exit_code": 2, "stderr": "unknown option", "output_artifacts": {"stdout": "file"}}}
+        data = json.loads(_shell_context(json.dumps(receipt)))["data"]
+        self.assertEqual(list(data)[:4], ["cwd", "exit_code", "stderr", "stdout"])
+        self.assertNotIn("command", data)
+        self.assertEqual(data["stderr"], "unknown option")
+        self.assertEqual(data["output_artifacts"], {"stdout": "file"})
+        self.assertLess(len(data["stdout"]), 1_500)
+
     def test_initial_live_reply_uses_a_speech_budget_without_enabling_reasoning_audio(self):
         requests = []
 
