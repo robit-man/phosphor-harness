@@ -442,7 +442,8 @@ def desktop_control(arguments, *, tool_timeout=35):
         if action.startswith("application_"):
             helper = Path(__file__).with_name("desktop_applications.py")
             return json.loads(_run("/usr/bin/python3", str(helper), action, application or "", mime_type or "",
-                                   filename if action == "application_open" and filename else ""))
+                                   filename if action == "application_open" and filename else "",
+                                   timeout=12 if action == "application_open" else 4))
         if action.startswith("media_"):
             return _media(action, player.strip() if player else None, enabled, url)
         if action == "audio_generate":

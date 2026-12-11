@@ -1,8 +1,26 @@
 import json
+from types import SimpleNamespace
 from unittest.mock import Mock
 import wave
 
 from sophon_harness import computer, desktop_applications, desktop_controls as controls, desktop_windows
+
+
+def test_dbus_application_reports_activation_error():
+    app = Mock()
+    app.get_is_hidden.return_value = False
+    app.get_id.return_value = "org.example.Notes.desktop"
+    app.get_boolean.return_value = True
+    app.launch_uris_finish.side_effect = RuntimeError("The application disconnected during activation.")
+    app.launch_uris_async.side_effect = lambda uris, context, cancel, callback, data: callback(app, object(), data)
+    registry = Mock()
+    registry.DesktopAppInfo.new.return_value = app
+    glib = SimpleNamespace(MainLoop=Mock(), Error=RuntimeError)
+
+    result = desktop_applications.applications(registry, glib, "application_open", app.get_id(), "")
+    assert result["error"] == "application_activation_failed"
+    assert "disconnected" in result["message"]
+    app.launch_uris_as_manager.assert_not_called()
 
 
 def test_application_discovery_reports_default_before_a_separate_launch():
@@ -11,20 +29,21 @@ def test_application_discovery_reports_default_before_a_separate_launch():
     app.get_display_name.return_value = "Notes"
     app.should_show.return_value = True
     app.get_is_hidden.return_value = False
+    app.get_boolean.return_value = False
     app.launch_uris_as_manager.return_value = True
     registry = Mock()
     registry.AppInfo.get_all_for_type.return_value = [app]
     registry.AppInfo.get_default_for_type.return_value = app
     registry.DesktopAppInfo.new.return_value = app
 
-    flags = object()
-    result = desktop_applications.applications(registry, flags, "application_status", "", "text/plain")
+    glib = SimpleNamespace(SpawnFlags=SimpleNamespace(SEARCH_PATH=1, STDOUT_TO_DEV_NULL=2, STDERR_TO_DEV_NULL=4))
+    result = desktop_applications.applications(registry, glib, "application_status", "", "text/plain")
     assert result["applications"] == [{"id": app.get_id(), "name": "Notes", "default": True}]
     app.launch_uris_as_manager.assert_not_called()
 
-    result = desktop_applications.applications(registry, flags, "application_open", app.get_id(), "")
+    result = desktop_applications.applications(registry, glib, "application_open", app.get_id(), "")
     assert result["launch_requested"]
-    app.launch_uris_as_manager.assert_called_once_with([], None, flags)
+    app.launch_uris_as_manager.assert_called_once_with([], None, 7)
 
 
 def test_application_launch_passes_existing_file_to_selected_app(tmp_path, monkeypatch):
@@ -35,18 +54,20 @@ def test_application_launch_passes_existing_file_to_selected_app(tmp_path, monke
     app.get_id.return_value = "org.example.Notes.desktop"
     app.get_display_name.return_value = "Notes"
     app.supports_files.return_value = True
+    app.get_boolean.return_value = False
     registry = Mock()
     registry.DesktopAppInfo.new.return_value = app
-    flags = object()
+    glib = SimpleNamespace(SpawnFlags=SimpleNamespace(SEARCH_PATH=1, STDOUT_TO_DEV_NULL=2, STDERR_TO_DEV_NULL=4))
 
-    def run(_python, _helper, *args):
-        return json.dumps(desktop_applications.applications(registry, flags, *args))
+    def run(_python, _helper, *args, timeout):
+        assert timeout == 12
+        return json.dumps(desktop_applications.applications(registry, glib, *args))
 
     monkeypatch.setattr(controls, "_run", run)
     arguments = {"action": "application_open", "application": app.get_id(), "path": str(source)}
     receipt = controls.desktop_control(arguments)
     assert receipt["launch_requested"] and receipt["path"] == str(source)
-    app.launch_uris_as_manager.assert_called_once_with([source.as_uri()], None, flags)
+    app.launch_uris_as_manager.assert_called_once_with([source.as_uri()], None, 7)
 
     app.launch_uris_as_manager.reset_mock()
     missing = controls.desktop_control({**arguments, "path": str(tmp_path / "missing.md")})

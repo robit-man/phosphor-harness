@@ -6,7 +6,30 @@ from pathlib import Path
 import sys
 
 
-def applications(gio, spawn_flags, action, selector, content_type, filename=""):
+def _launch(app, glib, uris):
+    if not app.get_boolean("DBusActivatable") or not hasattr(app, "launch_uris_async"):
+        flags = glib.SpawnFlags.SEARCH_PATH | glib.SpawnFlags.STDOUT_TO_DEV_NULL | glib.SpawnFlags.STDERR_TO_DEV_NULL
+        return app.launch_uris_as_manager(uris, None, flags)
+
+    loop = glib.MainLoop()
+    outcomes = []
+
+    def completed(source, result, _):
+        try:
+            outcomes.append(source.launch_uris_finish(result))
+        except glib.Error as error:
+            outcomes.append(error)
+        loop.quit()
+
+    app.launch_uris_async(uris, None, None, completed, None)
+    if not outcomes:
+        loop.run()
+    if isinstance(outcomes[0], glib.Error):
+        raise outcomes[0]
+    return outcomes[0]
+
+
+def applications(gio, glib, action, selector, content_type, filename=""):
     if action == "application_open":
         app = gio.DesktopAppInfo.new(selector)
         if app is None or app.get_is_hidden():
@@ -22,7 +45,12 @@ def applications(gio, spawn_flags, action, selector, content_type, filename=""):
                 return {"ok": False, "error": "application_does_not_open_files",
                         "message": "This application cannot accept a file at launch. Choose another installed app."}
             uris.append(path.as_uri())
-        if not app.launch_uris_as_manager(uris, None, spawn_flags):
+        try:
+            accepted = _launch(app, glib, uris)
+        except glib.Error as error:
+            return {"ok": False, "error": "application_activation_failed", "application": app.get_id(),
+                    "message": str(error)[:260]}
+        if not accepted:
             return {"ok": False, "error": "application_launch_failed",
                     "message": "The desktop did not accept the launch."}
         return {"ok": True, "action": action, "application": app.get_id(), "name": app.get_display_name(),
@@ -50,8 +78,7 @@ def main():
                           "message": "The system Gio application registry is unavailable. Use the desktop app launcher."}))
         return
     try:
-        flags = GLib.SpawnFlags.SEARCH_PATH | GLib.SpawnFlags.STDOUT_TO_DEV_NULL | GLib.SpawnFlags.STDERR_TO_DEV_NULL
-        result = applications(Gio, flags, *sys.argv[1:])
+        result = applications(Gio, GLib, *sys.argv[1:])
     except (GLib.Error, TypeError, ValueError):
         result = {"ok": False, "error": "application_registry_failed",
                   "message": "The desktop application request failed. Check the installed application list."}
