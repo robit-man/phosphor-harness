@@ -1010,7 +1010,7 @@ class OrnithBackplane:
                 max_new_tokens = max(max_new_tokens, 768)
         elif following_receipt:
             options["chat_template_kwargs"] = {"enable_thinking": True}
-            options["reasoning_budget_tokens"] = 128
+            options["reasoning_budget_tokens"] = 384 if rendered[-1].get("name") == "shell" else 128
             max_new_tokens = max(max_new_tokens, 384)
         elif tools and task_progress is None:
             if not live_voice or self._progress.get() is not None or require_tool:
