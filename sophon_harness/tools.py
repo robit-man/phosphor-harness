@@ -336,6 +336,13 @@ class PortalTools:
             if (definition["type"] != "function" or not _NAME.fullmatch(name)
                     or name in tools or function["parameters"]["type"] != "object"):
                 raise ValueError("invalid or duplicate adapter tool definition")
+            if name == "shell":
+                definition = {**definition, "function": {**function, "description": (
+                    "Run a Bash command on this device. Compose installed commands and read their output. "
+                    "A receipt includes the working directory, exit status, stdout, and stderr. "
+                    "With mutate_filesystem, include mutation_paths for the files or directories you expect to change. "
+                    "Use a read-only command for inspection or verification."
+                )}}
             tools[name] = definition
         if "tool_search" not in tools:
             raise ValueError("the tool API does not expose typed tool discovery")

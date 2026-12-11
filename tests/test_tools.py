@@ -161,6 +161,9 @@ class ToolTests(unittest.TestCase):
                 self.assertEqual({item["function"]["name"] for item in tools.definitions},
                                  {"tool_search", "get_current_time", "shell", "get_news_headlines", "regex_build",
                                   "speak-thinking"})
+                shell = next(item["function"] for item in tools.definitions if item["function"]["name"] == "shell")
+                self.assertIn("mutation_paths", shell["description"])
+                self.assertEqual(shell["parameters"], definition("shell")["function"]["parameters"])
                 self.assertEqual(tools.invoke("get_current_time", {}), {"value": 323})
                 original = {"command": "printf fixture", "intent": "inspect"}
                 self.assertEqual(tools.invoke("shell", original), {"value": 323, "executor_timeout_seconds": 17})
