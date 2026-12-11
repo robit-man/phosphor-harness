@@ -29,15 +29,12 @@ def _backends(env: dict, path: Path):
     desktops = (env.get("XDG_CURRENT_DESKTOP", "") + ":" + env.get("XDG_SESSION_DESKTOP", "")).lower().split(":")
     backends = []
     if any(name.startswith("gnome") for name in desktops):
-        backends.append(("GNOME Screenshot", ("gnome-screenshot", "-f", str(path)), 8))
+        helper = Path(__file__).with_name("mutter_capture.py")
+        backends.append(("GNOME compositor", ("/usr/bin/python3", str(helper), str(path)), 18))
     if {"kde", "plasma"}.intersection(desktops):
         backends.append(("Spectacle", ("spectacle", "-b", "-n", "-f", "-o", str(path)), 8))
-    portal_helper = Path(__file__).with_name("screenshot_portal.py")
-    return [
-        *backends,
-        ("grim", ("grim", str(path)), 8),
-        ("desktop portal", ("/usr/bin/python3", str(portal_helper), str(path)), 25),
-    ]
+    backends.append(("grim", ("grim", str(path)), 8))
+    return backends
 
 
 def capture(env: dict, state: Path):
@@ -72,7 +69,7 @@ def capture(env: dict, state: Path):
             except (OSError, ValueError) as error:
                 failures.append(f"{name}: {str(error)[:160]}")
     session = "Wayland" if wayland else "X11"
-    help_text = ("Check the desktop portal or install the screenshot helper for this desktop."
+    help_text = ("Check the current compositor and install its native screen capture helper."
                  if wayland else "Check the selected display and install scrot or ImageMagick.")
     detail = "; ".join(failures) or "no screenshot backend is installed"
     raise ScreenshotError(f"{session} screen capture failed ({detail}). {help_text}")

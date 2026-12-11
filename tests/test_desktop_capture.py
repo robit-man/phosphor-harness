@@ -7,11 +7,12 @@ from PIL import Image
 from sophon_harness import computer, desktop_capture
 
 
-@pytest.mark.parametrize(("desktop", "first"), [("ubuntu:GNOME", "gnome-screenshot"), ("KDE", "spectacle"),
+@pytest.mark.parametrize(("desktop", "first"), [("ubuntu:GNOME", "mutter_capture.py"), ("KDE", "spectacle"),
                                                ("sway", "grim")])
 def test_wayland_prefers_the_desktop_capture_backend(monkeypatch, tmp_path, desktop, first):
     def run(command, *, env, **_):
-        assert command[0] == first
+        backend = Path(command[1]).name if command[0] == "/usr/bin/python3" else command[0]
+        assert backend == first
         assert "DISPLAY" not in env
         assert env["WAYLAND_DISPLAY"] == "wayland-1"
         Image.new("RGB", (20, 12), (5, 6, 7)).save(command[-1])
@@ -30,30 +31,28 @@ def test_wayland_never_uses_the_xwayland_root_when_helpers_fail(monkeypatch, tmp
 
     def run(command, **_):
         calls.append(command[0])
-        if command[0] == "gnome-screenshot":
+        if command[0] == "/usr/bin/python3":
+            assert Path(command[1]).name == "mutter_capture.py"
             Image.new("RGB", (20, 12)).save(command[-1])
             return subprocess.CompletedProcess(command, 0, "", "")
         return subprocess.CompletedProcess(command, 1, "", "unavailable")
 
     monkeypatch.setattr(desktop_capture.shutil, "which", lambda name, **_: name)
     monkeypatch.setattr(desktop_capture.subprocess, "run", run)
-    with pytest.raises(desktop_capture.ScreenshotError, match="Wayland.*blank frame.*desktop portal: unavailable"):
+    with pytest.raises(desktop_capture.ScreenshotError, match="Wayland.*blank frame.*grim: unavailable"):
         desktop_capture.capture({"DISPLAY": ":0", "XDG_SESSION_TYPE": "wayland",
                                  "XDG_CURRENT_DESKTOP": "GNOME"}, tmp_path)
-    assert calls == ["gnome-screenshot", "grim", "/usr/bin/python3"]
+    assert calls == ["/usr/bin/python3", "grim"]
 
 
-def test_missing_wayland_helper_uses_the_portal(monkeypatch, tmp_path):
+def test_missing_wayland_helper_never_requests_interactive_consent(monkeypatch, tmp_path):
     def run(command, **_):
-        assert command[0] == "/usr/bin/python3"
-        assert Path(command[1]).name == "screenshot_portal.py"
-        Image.new("RGB", (20, 12), "red").save(command[-1])
-        return subprocess.CompletedProcess(command, 0, "", "")
+        pytest.fail(f"Unexpected screenshot command {command}")
 
-    monkeypatch.setattr(desktop_capture.shutil, "which",
-                        lambda name, **_: name if name == "/usr/bin/python3" else None)
+    monkeypatch.setattr(desktop_capture.shutil, "which", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(desktop_capture.subprocess, "run", run)
-    assert desktop_capture.capture({"WAYLAND_DISPLAY": "wayland-0"}, tmp_path).getpixel((0, 0)) == (255, 0, 0)
+    with pytest.raises(desktop_capture.ScreenshotError, match="no screenshot backend is installed"):
+        desktop_capture.capture({"WAYLAND_DISPLAY": "wayland-0"}, tmp_path)
 
 
 def test_an_explicit_x_display_uses_x11_even_inside_wayland(monkeypatch, tmp_path):

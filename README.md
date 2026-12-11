@@ -58,7 +58,7 @@ Three actions make navigation fast and precise:
 - `grid` splits the screen into numbered cells, 3 by 3 or quadrants, and returns the chosen cell enlarged. The model can zoom again with a longer cell path and then click that path, so a small target takes a few steps.
 - `steps` chains several actions into one call with one screenshot at the end, such as focusing the address bar, typing a URL, pressing Return and waiting.
 
-On X11, capture uses `scrot` or ImageMagick. On Wayland, it uses GNOME Screenshot on GNOME, Spectacle on Plasma, or `grim` where the compositor supports it. The XDG Screenshot portal is the Wayland fallback and may request your approval. A failed or black capture returns a tool error. Phosphor keeps its newest 40 screenshots under `state/screenshots/`.
+On X11, capture uses `scrot` or ImageMagick. On Wayland, it uses the GNOME compositor's PipeWire stream, Spectacle on Plasma, or `grim` where the compositor supports it. Missing capture support and black frames return a tool error. Phosphor keeps its newest 40 screenshots under `state/screenshots/`.
 
 Input uses `xdotool` on X11 and the compositor input service on GNOME Wayland. GNOME may show a sharing indicator while the local desktop input session is active. The harness closes that session after 30 seconds of inactivity. Other Wayland desktops can use `ydotool` 1.0+ with an authorized `ydotoold` instance. Set `YDOTOOL_SOCKET` to select its socket explicitly. `ydotool` uses relative motion for absolute clicks, so precise pointing requires an appropriate pointer acceleration profile. Set `PHOSPHOR_COMPUTER_DISPLAY` to target a specific X display, such as Xvfb.
 

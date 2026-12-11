@@ -179,7 +179,7 @@ if [[ "$prepare" == no ]] && ! /usr/bin/python3 -c \
     'import gi; gi.require_version("Gtk", "3.0"); gi.require_version("AyatanaAppIndicator3", "0.1")' 2>/dev/null; then
     packages+=(python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1)
 fi
-# Install desktop helpers during initial setup. Upgrades use the available helpers or desktop portal.
+# Install common desktop helpers during initial setup.
 if [[ "$prepare" == no && "$upgrade" != yes ]]; then
     for requirement in xdotool:xdotool wmctrl:wmctrl xwininfo:x11-utils xrandr:x11-xserver-utils scrot:scrot tesseract:tesseract-ocr; do
         need "${requirement%%:*}" || packages+=("${requirement#*:}")
@@ -187,12 +187,12 @@ if [[ "$prepare" == no && "$upgrade" != yes ]]; then
     if ! /usr/bin/python3 -c 'import gi; gi.require_version("Atspi", "2.0")' 2>/dev/null; then
         packages+=(gir1.2-atspi-2.0)
     fi
-    desktop=${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}
-    if [[ -n "${WAYLAND_DISPLAY:-}" || "${XDG_SESSION_TYPE:-}" == wayland ]] &&
-        [[ ":${desktop,,}:" == *:gnome* ]] && ! need gnome-screenshot &&
-        need apt-cache && apt-cache show gnome-screenshot >/dev/null 2>&1; then
-        packages+=(gnome-screenshot)
-    fi
+fi
+desktop=${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}
+if [[ "$prepare" == no && ( -n "${WAYLAND_DISPLAY:-}" || "${XDG_SESSION_TYPE:-}" == wayland ) &&
+      ":${desktop,,}:" == *:gnome* ]] &&
+    ! /usr/bin/python3 -c 'import gi; gi.require_version("Gst", "1.0"); from gi.repository import Gst; Gst.init(None); assert all(Gst.ElementFactory.find(name) for name in ("pipewiresrc", "videoconvert", "pngenc", "appsink"))' 2>/dev/null; then
+    packages+=(gir1.2-gstreamer-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-plugins-good)
 fi
 if (( ${#packages[@]} )); then
     need apt-get && need sudo || fail "install missing system packages: ${packages[*]}"
