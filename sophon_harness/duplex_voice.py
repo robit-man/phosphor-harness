@@ -571,8 +571,7 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                    player, password_reply, log, ready, *, reasoning_player=None, with_aec=True,
                    preferences_root=None, prefer_default=False):
     history = deque(maxlen=6)
-    if with_aec:
-        channels, channel = 1, 0
+    capture_channels, capture_channel = (1, 0) if with_aec else (channels, channel)
     waiting = False
     recording = EpisodeRecorder(tools, log) if profile.get("episodic_memory", False) else nullcontext()
     validation_audio = profile.get("live_validation_audio") is True
@@ -580,7 +579,7 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
         while True:
             try:
                 physical = select_devices(source, sink, prefer_default=prefer_default)
-                with echo_cancel(*physical, with_aec) as (microphone, speaker):
+                with echo_cancel(*physical, with_aec, channel=channel) as (microphone, speaker):
                     vad.reset()
                     silence = profile.get("turn_silence_ms", 512)
                     detector = SophonVoiceBoundaries(vad.stream_probabilities, start_ms=128,
@@ -609,7 +608,8 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                         waiting = False
 
                     try:
-                        _capture_stream(microphone, channels, channel, loop, verify_route, listening, replay)
+                        _capture_stream(microphone, capture_channels, capture_channel, loop,
+                                        verify_route, listening, replay)
                     finally:
                         loop.close()
             except AudioRouteChanged as error:

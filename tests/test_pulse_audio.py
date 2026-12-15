@@ -1,7 +1,7 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
-from sophon_harness.pulse_audio import AudioRouteChanged, restore_capture, select_input
+from sophon_harness.pulse_audio import AudioRouteChanged, echo_cancel, restore_capture, select_input
 
 
 class PulseAudioTests(unittest.TestCase):
@@ -26,3 +26,42 @@ class PulseAudioTests(unittest.TestCase):
             pactl.assert_called_once_with("move-source-output", "11", "phosphor_input")
             with self.assertRaises(AudioRouteChanged):
                 restore_capture(100, "phosphor_input", [])
+
+    def test_echo_cancellation_receives_only_the_selected_hardware_channel(self):
+        sources = [{"name": "physical", "channel_map": "front-left,front-right,rear-left"}]
+        with patch("sophon_harness.pulse_audio._inventory", return_value=sources), \
+                patch("sophon_harness.pulse_audio.os.getpid", return_value=123), \
+                patch("sophon_harness.pulse_audio._pactl", side_effect=["30\n", "31\n", "", ""]) as pactl:
+            with echo_cancel("physical", "speaker", True, channel=2) as route:
+                self.assertEqual(route, ("phosphor_duplex_123_input", "phosphor_duplex_123_output"))
+            self.assertEqual(pactl.call_args_list, [
+                call("load-module", "module-remap-source", "master=physical",
+                     "source_name=phosphor_duplex_123_selected_input", "channels=1",
+                     "master_channel_map=rear-left", "channel_map=mono", "remix=no"),
+                call("load-module", "module-echo-cancel", "source_master=phosphor_duplex_123_selected_input",
+                     "sink_master=speaker", "source_name=phosphor_duplex_123_input",
+                     "sink_name=phosphor_duplex_123_output", "aec_method=webrtc",
+                     "use_master_format=0", "rate=16000", "channels=1"),
+                call("unload-module", "31"),
+                call("unload-module", "30"),
+            ])
+
+    def test_failed_echo_cancellation_cleans_up_the_channel_mapping(self):
+        sources = [{"name": "physical", "channel_map": "front-left,front-right"}]
+        with patch("sophon_harness.pulse_audio._inventory", return_value=sources), \
+                patch("sophon_harness.pulse_audio._pactl", side_effect=["30", AudioRouteChanged("AEC"), ""]) as pactl:
+            with self.assertRaisesRegex(AudioRouteChanged, "AEC"):
+                with echo_cancel("physical", "speaker", True):
+                    self.fail("failed module load yielded a route")
+            self.assertEqual(pactl.call_args_list[-1], call("unload-module", "30"))
+
+    def test_mono_microphone_is_used_directly_and_invalid_channel_is_reported(self):
+        sources = [{"name": "physical", "channel_map": "mono"}]
+        with patch("sophon_harness.pulse_audio._inventory", return_value=sources), \
+                patch("sophon_harness.pulse_audio._pactl", side_effect=["31", ""]) as pactl:
+            with echo_cancel("physical", "speaker", True):
+                self.assertIn("source_master=physical", pactl.call_args.args)
+            with self.assertRaisesRegex(AudioRouteChanged, "has no channel 1"):
+                with echo_cancel("physical", "speaker", True, channel=1):
+                    self.fail("invalid input channel yielded a route")
+            self.assertEqual(pactl.call_count, 2)

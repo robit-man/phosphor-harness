@@ -161,7 +161,7 @@ sophon-harness --token-file runtime/state/portal.token \
 
 Speak into the microphone and pause for a response. Capture rearms after a short quiet interval following playback to reject the speaker's tail. Add `--probe /path/to/input.wav --probe-only` for an offline audio replay. Repeat `--probe` with `--probe-history` to replay a multi-turn conversation.
 
-The 9B profile accepts `"duplex": true` or `--duplex` for spoken interruptions. The microphone remains open through generation and playback. The harness uses a private PulseAudio echo-cancelled source and sink and keeps the configured system defaults. Use `--echo-cancelled-input` when an external echo canceller or isolated audio route already supplies the input.
+The 9B profile accepts `"duplex": true` or `--duplex` for spoken interruptions. The microphone remains open through generation and playback. The harness uses a private PulseAudio echo-cancelled source and sink and keeps the configured system defaults. For multichannel microphones, the harness selects the configured zero-based `--channel` from the physical channel map before echo cancellation, with remixing disabled. Use `--echo-cancelled-input` when an external echo canceller or isolated audio route already supplies the input.
 
 Automatic capture prefers a connected ReSpeaker and checks the actual PulseAudio stream route. The harness reconnects when the device disappears and rebinds a diverted capture stream. Use `--source` to select a specific device. Each normal duplex speech segment accumulates 900 ms of PCM or a complete shorter segment before playback. Playback refills that buffer when synthesis runs behind. Set `playback_prebuffer_ms` to tune it. An interruption clears queued speech.
 

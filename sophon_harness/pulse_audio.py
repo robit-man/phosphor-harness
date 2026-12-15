@@ -1,6 +1,6 @@
 """Find and maintain the harness's own PulseAudio routes."""
 
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 import json
 import os
 import subprocess
@@ -64,17 +64,38 @@ def restore_capture(pid, name, sources=None):
 
 
 @contextmanager
-def echo_cancel(source, sink, enabled):
+def _temporary_module(*arguments):
+    module = _pactl("load-module", *arguments).strip()
+    try:
+        yield
+    finally:
+        with suppress(AudioRouteChanged):
+            _pactl("unload-module", module)
+
+
+@contextmanager
+def echo_cancel(source, sink, enabled, *, channel=0):
     if not enabled:
         yield source, sink
         return
     name = f"phosphor_duplex_{os.getpid()}"
     microphone, speaker = f"{name}_input", f"{name}_output"
-    module = _pactl("load-module", "module-echo-cancel", f"source_master={source}", f"sink_master={sink}",
-                    f"source_name={microphone}", f"sink_name={speaker}", "aec_method=webrtc",
-                    "use_master_format=0", "rate=16000", "channels=1").strip()
-    try:
+    physical = next((device for device in _inventory("sources") if device["name"] == source), {})
+    positions = (physical.get("channel_map") or "").split(",")
+    if not 0 <= channel < len(positions) or not positions[channel]:
+        raise AudioRouteChanged(f"microphone {source} has no channel {channel}; channel map: {positions}")
+
+    with ExitStack() as modules:
+        if len(positions) > 1:
+            selected_source = f"{name}_selected_input"
+            modules.enter_context(_temporary_module(
+                "module-remap-source", f"master={source}", f"source_name={selected_source}",
+                "channels=1", f"master_channel_map={positions[channel]}", "channel_map=mono", "remix=no",
+            ))
+            source = selected_source
+        modules.enter_context(_temporary_module(
+            "module-echo-cancel", f"source_master={source}", f"sink_master={sink}",
+            f"source_name={microphone}", f"sink_name={speaker}", "aec_method=webrtc",
+            "use_master_format=0", "rate=16000", "channels=1",
+        ))
         yield microphone, speaker
-    finally:
-        with suppress(AudioRouteChanged):
-            _pactl("unload-module", module)
