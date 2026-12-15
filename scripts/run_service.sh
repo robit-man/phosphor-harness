@@ -51,15 +51,18 @@ start() {
     pids+=("$!")
 }
 ready() {
-    local url=$1 pid=$2
-    local deadline=$((SECONDS + 360))
+    local url=$1 pid=$2 expected=${3:-200} seconds=${4:-360}
+    local deadline=$((SECONDS + seconds))
     while ((SECONDS < deadline)); do
-        kill -0 "$pid" 2>/dev/null || break
-        if [[ $(curl --max-time 2 -s -o /dev/null -w '%{http_code}' "$url") == "${3:-200}" ]]; then return 0; fi
+        if ! kill -0 "$pid" 2>/dev/null; then
+            printf 'Phosphor worker exited before readiness at %s\n' "$url" >&2
+            return 1
+        fi
+        if [[ $(curl --max-time 2 -s -o /dev/null -w '%{http_code}' "$url") == "$expected" ]]; then return 0; fi
         sleep 1
     done
-    printf 'Phosphor worker failed to become ready at %s\n' "$url" >&2
-    return 1
+    printf 'Phosphor worker exceeded %s seconds waiting for readiness at %s\n' "$seconds" "$url" >&2
+    return 2
 }
 
 "$voice_python" - <<'PY'
@@ -99,9 +102,13 @@ else
     plans=("$context gpu")
 fi
 backplane_ready=no
+accelerated_timeout=no
+backplane_deadline=360
+if (( ${#jetson_args[@]} )); then backplane_deadline=150; fi
 for plan in "${plans[@]}"; do
     kill -0 "$talker_pid" 2>/dev/null || { printf 'Phosphor Talker exited while allocating the backplane\n' >&2; exit 1; }
     read -r context placement <<< "$plan"
+    [[ "$placement" != gpu || "$accelerated_timeout" == no ]] || continue
     device_args=(--device CUDA0 --mmproj-device CUDA0)
     placement_args=(--gpu-layers 99 --fit off --flash-attn on)
     cache_args=(--cache-type-k q8_0 --cache-type-v q8_0)
@@ -120,9 +127,15 @@ for plan in "${plans[@]}"; do
         --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
         "${device_args[@]}" "${placement_args[@]}" --ctx-size "$context" \
         --parallel 1 "${cache_args[@]}"
-    if ready http://127.0.0.1:18215/health "${pids[-1]}" && kill -0 "$talker_pid" 2>/dev/null; then
+    probe_status=0
+    ready http://127.0.0.1:18215/health "${pids[-1]}" 200 "$backplane_deadline" || probe_status=$?
+    if ((probe_status == 0)) && kill -0 "$talker_pid" 2>/dev/null; then
         backplane_ready=yes
         break
+    fi
+    if ((probe_status == 2 && ${#jetson_args[@]} > 0)) && [[ "$placement" == gpu ]]; then
+        accelerated_timeout=yes
+        printf 'Phosphor will try the CPU-mapped backplane after the Jetson GPU load timed out\n' >&2
     fi
     kill "${pids[-1]}" 2>/dev/null || :
     wait "${pids[-1]}" 2>/dev/null || :
