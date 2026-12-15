@@ -9,6 +9,7 @@ import sys
 
 MIB = 1024 * 1024
 CONTEXT_TIERS = (65_536, 32_768, 16_384, 8_192, 4_096)
+JETSON_HOST_RESERVE = 1_536 * MIB
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,15 @@ def available_host_bytes(meminfo, membership=Path("/proc/self/cgroup"), cgroups=
             limit = (directory / "memory.max").read_text().strip()
             if limit != "max":
                 current = int((directory / "memory.current").read_text())
-                available = min(available, max(0, int(limit) - current))
+                inactive = 0
+                try:
+                    for line in (directory / "memory.stat").read_text().splitlines():
+                        if line.startswith("inactive_file "):
+                            inactive = int(line.split()[1])
+                            break
+                except (OSError, ValueError):
+                    pass
+                available = min(available, max(0, int(limit) - max(0, current - inactive)))
         except (OSError, ValueError):
             continue
     return available
@@ -113,6 +122,25 @@ def desktop_plans(host_free, gpu_free, model):
     return plans
 
 
+def jetson_plans(host_free, model, requested=None):
+    """Use the remaining unified budget after the Talker has loaded once."""
+    budget = max(0, host_free - JETSON_HOST_RESERVE)
+    contexts = [tokens for tokens in ((requested,) if requested else CONTEXT_TIERS)
+                if tokens <= model.training_context]
+    # CUDA model buffers remain resident. With CPU mmap, model pages can be reclaimed
+    # under pressure. Keep a useful working set plus the projector and non-mapped KV.
+    cuda_base = model.weights + 768 * MIB
+    cpu_base = model.projector + max(2_048 * MIB, (model.weights - model.projector) // 2) + 768 * MIB
+    return [(tokens, placement) for base, placement, kv_multiplier in ((cuda_base, "gpu", 1), (cpu_base, "cpu-mmap", 2))
+            for tokens in contexts if base + tokens * model.kv_per_token * kv_multiplier <= budget]
+
+
+def talker_startup_bytes(speech):
+    # The pinned Talker retains its model tensors and allocates transient conversion
+    # buffers, CUDA libraries and the streaming audio workspace while loading.
+    return sum(path.stat().st_size for path in speech.rglob("*.safetensors")) + 3_072 * MIB
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--meminfo", type=Path, default=Path("/proc/meminfo"))
@@ -120,20 +148,37 @@ def main():
     parser.add_argument("--projector", type=Path)
     parser.add_argument("--gguf-path", type=Path)
     parser.add_argument("--gpu", default="")
+    parser.add_argument("--unified-memory", action="store_true")
+    parser.add_argument("--context", type=int)
+    parser.add_argument("--talker-preflight", type=Path)
     args = parser.parse_args()
     host_free = available_host_bytes(args.meminfo)
+    if args.talker_preflight:
+        required = talker_startup_bytes(args.talker_preflight) + JETSON_HOST_RESERVE
+        if host_free < required:
+            sys.exit(f"Sophon Talker needs approximately {required // MIB} MiB of available unified memory "
+                     f"including its reserve. The host and cgroup currently allow {host_free // MIB} MiB.")
+        return
     if args.model is None:
         print(select_orin_context(host_free // 1024))
         return
     try:
         model = read_model_memory(args.model, args.projector, args.gguf_path)
-        gpu_free = free_gpu_bytes(args.gpu)
-        plans = desktop_plans(host_free, gpu_free, model)
+        if args.unified_memory:
+            gpu_free = None
+            plans = jetson_plans(host_free, model, args.context)
+        else:
+            gpu_free = free_gpu_bytes(args.gpu)
+            plans = desktop_plans(host_free, gpu_free, model)
     except (ImportError, OSError, KeyError, TypeError, ValueError) as error:
+        if args.unified_memory:
+            sys.exit(f"Could not plan the backplane in Jetson unified memory: {error}")
         print(f"Phosphor memory probe unavailable ({error}). Trying the previous 8192-token GPU profile.", file=sys.stderr)
         plans = [(8192, "gpu")]
     else:
-        print(f"Phosphor memory after voice warmup: {host_free // MIB} MiB host, {gpu_free // MIB} MiB GPU; "
+        available = (f"{host_free // MIB} MiB unified memory" if gpu_free is None
+                     else f"{host_free // MIB} MiB host, {gpu_free // MIB} MiB GPU")
+        print(f"Phosphor memory after voice warmup: {available}; "
               f"model/projector {model.weights // MIB} MiB, estimated KV {model.kv_per_token} bytes/token", file=sys.stderr)
     if not plans:
         sys.exit("Phosphor cannot fit its model and a minimum automatic context into the available memory")

@@ -62,6 +62,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=18213)
     parser.add_argument("--memory-mib", type=int)
     parser.add_argument("--orin", action="store_true")
+    parser.add_argument("--unified-memory", action="store_true")
     args = parser.parse_args()
     speech_weights = args.speech_weights.resolve()
     base_config = speech_weights / "base/config.json"
@@ -87,12 +88,13 @@ def main() -> None:
     os.environ["SOPHON_MODEL_DIR"] = str(speech_weights)
     # A desktop Talker shares VRAM with the backplane. The default 16-slot
     # warmup can exhaust a 16 GiB device before microphone capture starts.
-    if args.orin or memory_budget <= 16 * 1024**3:
+    unified_memory = args.orin or args.unified_memory
+    if unified_memory or memory_budget <= 16 * 1024**3:
         single_session = {
             "S220_SLOTS": "1", "S220_PREP_WARM": "0", "S220_KVC_WARM": "0", "S220_AD_GRAPH": "0",
             "S220_HIFT_GRAPH": "0", "S220_E2B_ALL": "0", "E2V2_KVCG": "0",
         }
-        if args.orin:
+        if unified_memory:
             os.environ.update(single_session)
         else:
             for key, value in single_session.items():

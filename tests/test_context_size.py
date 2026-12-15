@@ -1,6 +1,6 @@
 import unittest
 
-from scripts.context_size import MIB, ModelMemory, available_host_bytes, desktop_plans, select_orin_context
+from scripts.context_size import MIB, ModelMemory, available_host_bytes, desktop_plans, jetson_plans, select_orin_context
 
 
 class ContextSizingTests(unittest.TestCase):
@@ -37,3 +37,14 @@ def test_host_memory_respects_a_parent_cgroup_limit(tmp_path):
     (parent / "memory.max").write_text(str(4096 * MIB))
     (parent / "memory.current").write_text(str(3100 * MIB))
     assert available_host_bytes(meminfo, membership, tmp_path / "groups") == 996 * MIB
+    (parent / "memory.stat").write_text(f"anon {2600 * MIB}\ninactive_file {500 * MIB}\n")
+    assert available_host_bytes(meminfo, membership, tmp_path / "groups") == 1496 * MIB
+
+
+def test_jetson_context_respects_one_shared_memory_budget_and_keeps_vision():
+    model = ModelMemory(6900 * MIB, 1600 * MIB, 69_632, 262_144)
+    assert jetson_plans(8000 * MIB, model)[0] == (8192, "cpu-mmap")
+    assert jetson_plans(10000 * MIB, model)[0] == (8192, "gpu")
+    assert jetson_plans(8000 * MIB, model, requested=4096) == [(4096, "cpu-mmap")]
+    assert jetson_plans(8000 * MIB, model, requested=32_768) == []
+    assert jetson_plans(4000 * MIB, model) == []

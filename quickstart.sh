@@ -89,29 +89,39 @@ done
 case $(uname -m) in x86_64|aarch64) ;; *) fail "unsupported CPU architecture $(uname -m)" ;; esac
 [[ $EUID -ne 0 ]] || [[ "$inspect" == yes ]] || fail "run as the desktop user so Phosphor can use its audio session"
 ram_mib=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
-jetson_args=() l4t='' jetson_torch_source=''
-# Jetson wheel selection depends on the L4T branch and Python ABI.
+jetson_args=() l4t='' jetson_torch_source='' jetson_sm='' jetson_driver=''
 if [[ -r /etc/nv_tegra_release ]] || grep -aqs tegra /proc/device-tree/compatible ||
         grep -aqs Jetson /proc/device-tree/model || [[ $(uname -r) == *tegra* ]]; then
-    [[ $(uname -m) == aarch64 ]] && grep -aqs tegra234 /proc/device-tree/compatible ||
-        fail "the Jetson profile requires an Orin"
-    jetson_args=(--orin)
+    [[ $(uname -m) == aarch64 ]] || fail "the Jetson runtime requires ARM64 Linux"
+    jetson_args=(--unified-memory)
     if [[ -r /etc/nv_tegra_release ]]; then
         l4t=$(sed -nE 's/^# R([0-9]+).*REVISION: ([0-9]+(\.[0-9]+)?).*/\1.\2/p' /etc/nv_tegra_release)
     fi
     if [[ -z "$l4t" ]] && need dpkg-query; then
         l4t=$(dpkg-query -W -f='${Version}' nvidia-l4t-core 2>/dev/null | sed -nE 's/^([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/p')
     fi
-    [[ -n "$l4t" ]] || fail "could not read the Jetson L4T release"
+    l4t=${l4t:-unknown}
+    if jetson_probe=$(timeout --kill-after=3 12 /usr/bin/python3 "$here/scripts/jetson_runtime.py" --l4t "$l4t" 2>&1); then
+        read -r jetson_gpu jetson_sm jetson_driver jetson_torch_source _ <<< "$jetson_probe"
+    elif [[ "$inspect" == yes ]]; then
+        printf '%s\n' "$jetson_probe" >&2
+    else
+        fail "${jetson_probe:-the Jetson CUDA driver probe timed out}"
+    fi
 fi
 gpu_rows=""
 if [[ ${#jetson_args[@]} -eq 0 ]] && need nvidia-smi; then
     gpu_rows=$(nvidia-smi --query-gpu=uuid,memory.total,compute_cap --format=csv,noheader,nounits 2>/dev/null || :)
 fi
 printf 'Linux %s · %s CPU threads · %s MiB RAM\n' "$(uname -m)" "$(nproc)" "$ram_mib"
-if [[ ${#jetson_args[@]} -gt 0 ]]; then printf 'Jetson Orin · L4T %s · unified memory\n' "$l4t"; fi
+if (( ${#jetson_args[@]} )); then
+    printf 'Jetson L4T %s · unified memory' "$l4t"
+    if [[ -n "$jetson_sm" ]]; then printf ' · CUDA driver API %s · compute capability %s' "$jetson_driver" "$jetson_sm"; fi
+    printf '\n'
+fi
 if [[ -n "$gpu_rows" ]]; then printf '%s\n' "$gpu_rows"; fi
 if [[ "$inspect" == yes ]]; then
+    if [[ -n "$jetson_torch_source" ]]; then printf 'Jetson runtime candidate: %s\n' "$jetson_torch_source"; fi
     if need pactl; then
         printf 'Microphone: '; pactl get-default-source || :
         printf 'Speaker: '; pactl get-default-sink || :
@@ -122,21 +132,9 @@ if [[ "$inspect" == yes ]]; then
 fi
 [[ "$context" == auto || "$context" =~ ^[1-9][0-9]{3,5}$ ]] || fail "provide auto or a context size from 1000 to 999999 tokens"
 if [[ ${#jetson_args[@]} -gt 0 ]]; then
-    ((ram_mib >= 22528)) || fail "the Orin profile needs at least 24 GB of unified memory"
-    gpu=${gpu:-0}
-    [[ "$gpu" == 0 ]] || fail "Orin has one integrated GPU"
-    case "$l4t" in
-        36.3|36.3.*)
-            jetson_torch_source=v60
-            torch_wheel='torch-2.4.0a0+07cecf4168.nv24.05.14710581-cp310-cp310-linux_aarch64.whl'
-            ;;
-        36.4|36.4.*)
-            jetson_torch_source=v61
-            torch_wheel='torch-2.5.0a0+872d972e41.nv24.08.17622132-cp310-cp310-linux_aarch64.whl'
-            ;;
-        39.2|39.2.*) jetson_torch_source=cu130 ;;
-        *) [[ -n "$voice_python" ]] || fail "no automatic PyTorch setup for L4T $l4t: use --manual --voice-python with a working Jetson CUDA environment" ;;
-    esac
+    gpu=${gpu:-$jetson_gpu}
+    [[ "$gpu" == "$jetson_gpu" ]] || fail "select integrated Jetson CUDA device $jetson_gpu"
+    export OMNI_CUDA_ARCHITECTURES=${jetson_sm/./}
 else
     selected=$(awk -F ', *' -v wanted="$gpu" '$1 ~ /^GPU-/ && $2 >= 16000 && $3 >= 8 && (wanted == "" || $1 == wanted) {print $1, $3; exit}' <<< "$gpu_rows")
     [[ -n "$selected" ]] || fail "one NVIDIA Ampere or newer GPU with at least 16 GB is required"
@@ -214,12 +212,18 @@ if (( ${#packages[@]} )); then
     sudo "${sudo_options[@]}" apt-get install -y "${packages[@]}"
 fi
 check_python "$python" || fail "Python 3.10–3.12 with venv is required"
-if [[ -z "$voice_python" && -n "$jetson_torch_source" ]]; then
+if (( ${#jetson_args[@]} )); then
+    jetson_probe=$(timeout --kill-after=3 12 "$python" "$here/scripts/jetson_runtime.py" --l4t "$l4t") ||
+        fail "could not probe Jetson CUDA from $python"
+    read -r _ _ _ jetson_torch_source torch_wheel <<< "$jetson_probe"
     python_tag=$("$python" -c 'import sys; print(f"cp{sys.version_info[0]}{sys.version_info[1]}")')
-    if [[ "$jetson_torch_source" == cu130 ]]; then
-        [[ "$python_tag" == cp312 ]] || fail "JetPack 7.2 requires Python 3.12 for automatic setup (found $python_tag)"
-    elif [[ "$torch_wheel" != *"-$python_tag-"* ]]; then
-        fail "JetPack PyTorch for L4T $l4t needs the system Python 3.10, not $python_tag"
+    printf 'Jetson Python ABI %s · PyTorch source %s\n' "$python_tag" "$jetson_torch_source"
+    if [[ "$jetson_torch_source" == system && -z "$voice_python" ]]; then
+        managed_jetson=$root/voice-system-$python_tag-${jetson_driver:0:2}-$jetson_sm/bin/python
+        if ! CUDA_VISIBLE_DEVICES="$gpu" timeout --kill-after=5 120 "$python" "$here/scripts/jetson_runtime.py" --verify-torch "$jetson_sm" 2>/dev/null &&
+                ! CUDA_VISIBLE_DEVICES="$gpu" timeout --kill-after=5 120 "$managed_jetson" "$here/scripts/jetson_runtime.py" --verify-torch "$jetson_sm" 2>/dev/null; then
+            fail "provide CUDA PyTorch for L4T $l4t, driver $jetson_driver and $python_tag, or use --manual --voice-python with a working environment"
+        fi
     fi
 fi
 
@@ -261,7 +265,7 @@ code=$root/releases/$runtime_version
 mkdir -p "$code/sophon_harness" "$code/scripts" "$state"
 cp "$here"/sophon_harness/*.py "$code/sophon_harness/"
 cp "$here/scripts/run_service.sh" "$here/scripts/context_size.py" \
-    "$here/scripts/fetch_phosphor.py" "$here/scripts/phosphor-weights.sha256" "$code/scripts/"
+    "$here/scripts/fetch_phosphor.py" "$here/scripts/jetson_runtime.py" "$here/scripts/phosphor-weights.sha256" "$code/scripts/"
 cp "$here/ornith-profile.example.json" "$code/"
 profile=$(realpath "${profile:-$code/ornith-profile.example.json}")
 [[ -f "$profile" ]] || fail "profile file is missing"
@@ -285,23 +289,18 @@ else
 fi
 
 jetson_torch_ok() {
-    "$1" - "$l4t" <<'PY'
-import sys
-import torch
-
-if sys.argv[1].startswith("36.") and ".nv" not in torch.__version__:
-    raise RuntimeError("JetPack 6 needs NVIDIA's Jetson PyTorch build")
-if not torch.version.cuda or not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (8, 7):
-    raise RuntimeError("PyTorch needs an accessible Orin SM87 CUDA device")
-if (torch.ones(1, device="cuda") + 1).item() != 2:
-    raise RuntimeError("the PyTorch CUDA kernel check failed")
-PY
+    local env_python=$1
+    shift
+    CUDA_VISIBLE_DEVICES="$gpu" timeout --kill-after=5 120 "$env_python" "$here/scripts/jetson_runtime.py" --verify-torch "$jetson_sm" "$@"
 }
 
 voice_ready=
 if [[ -z "$voice_python" ]]; then
     voice_env=$root/voice
-    if [[ "$jetson_torch_source" == cu130 ]]; then voice_env=$root/voice-cu130; fi
+    case "$jetson_torch_source" in
+        cu130) [[ "$python_tag" == cp312 ]] && voice_env=$root/voice-cu130 || voice_env=$root/voice-cu130-$python_tag ;;
+        system) voice_env=$root/voice-system-$python_tag-${jetson_driver:0:2}-$jetson_sm ;;
+    esac
     voice_python=$voice_env/bin/python
     # Repair a voice environment whose JetPack PyTorch was replaced, even if it was marked ready.
     if (( ${#jetson_args[@]} )) && [[ -x "$voice_python" ]] && ! jetson_torch_ok "$voice_python" 2>/dev/null; then
@@ -330,11 +329,12 @@ if [[ -z "$voice_python" ]]; then
         fi
 
         if (( ${#jetson_args[@]} )); then
-            if [[ "$jetson_torch_source" == cu130 ]]; then
-                # JetPack 7.2's CUDA 13.2 driver runs this matched ARM64 Torch/Audio pair.
+            if [[ "$jetson_torch_source" == cu130 ]] && ! jetson_torch_ok "$voice_python" --require-audio 2>/dev/null; then
                 "$voice_python" -m pip install --index-url https://download.pytorch.org/whl/cu130 \
                     'torch==2.11.0+cu130' 'torchaudio==2.11.0+cu130'
             elif ! jetson_torch_ok "$voice_python" 2>/dev/null; then
+                [[ "$jetson_torch_source" != system ]] || fail \
+                    "install working CUDA PyTorch for L4T $l4t, driver $jetson_driver and $python_tag, or give --manual --voice-python"
                 # Remove incompatible PyPI CUDA packages only from a managed JetPack 6 venv.
                 mapfile -t pypi_cuda < <("$voice_python" - <<'PY'
 import sys
@@ -387,22 +387,27 @@ talker_python=$(command -v "${talker_python:-$voice_python}") || fail "Talker Py
 "$talker_python" -c 'import torch, torchaudio, aiohttp, librosa, x_transformers, einops, transformers; assert torch.version.cuda' ||
     fail "the Talker Python needs CUDA PyTorch and matching torchaudio"
 if (( ${#jetson_args[@]} )); then
-    jetson_torch_ok "$talker_python" || fail "the Talker Python needs working Jetson CUDA PyTorch"
+    jetson_torch_ok "$talker_python" --require-audio || fail "the Talker Python needs working Jetson CUDA PyTorch and TorchAudio"
 fi
 if [[ -n "$voice_ready" ]]; then touch "$voice_ready"; fi
 
 if [[ -z "$llama" ]]; then
-    llama=$sources/llama_cpp/build/bin/llama-server
+    vendor_dir=$sources/llama_cpp
+    build_dir=$vendor_dir/build
+    if (( ${#jetson_args[@]} )) && [[ -x "$build_dir/bin/llama-server" ]] &&
+            ! CUDA_VISIBLE_DEVICES="$gpu" "$build_dir/bin/llama-server" --list-devices 2>&1 | grep -q '^  *CUDA0:'; then
+        build_dir=$vendor_dir/build-jetson-${jetson_sm/./}-$jetson_driver
+    fi
+    llama=$build_dir/bin/llama-server
     if [[ ! -x "$llama" ]]; then
         jobs=$(nproc)
         if (( jobs > 4 )); then jobs=4; fi
-        vendor_dir=$sources/llama_cpp
         headless_patch=$here/scripts/llama-headless-ui.patch
         if ! git -C "$vendor_dir" apply --reverse --check "$headless_patch" 2>/dev/null; then
             git -C "$vendor_dir" apply "$headless_patch" ||
                 fail "the Phosphor headless patch cannot be applied to the pinned llama.cpp sources"
         fi
-        PHOSPHOR_LLAMA_HEADLESS=1 OMNI_MODEL='' LLAMA_CPP_BUILD_DIR="$vendor_dir/build" LLAMA_CPP_BUILD_JOBS="$jobs" \
+        PHOSPHOR_LLAMA_HEADLESS=1 OMNI_MODEL='' LLAMA_CPP_BUILD_DIR="$build_dir" LLAMA_CPP_BUILD_JOBS="$jobs" \
             bash "$sources/qwen_omni_adapters/scripts/build_llama_cpp.sh" "$vendor_dir"
     fi
 fi
