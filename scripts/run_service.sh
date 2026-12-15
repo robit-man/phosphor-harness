@@ -50,18 +50,34 @@ start() {
     "$@" &
     pids+=("$!")
 }
+loading_progress_kib() {
+    local progress
+    progress=$(awk '/^rchar:/ {read_kib=$2/1024} /^VmRSS:/ {resident=$2} END {printf "%d\n", read_kib+resident}' \
+        "/proc/$1/io" "/proc/$1/status" 2>/dev/null) || progress=0
+    printf '%s\n' "$progress"
+}
 ready() {
     local url=$1 pid=$2 expected=${3:-200} seconds=${4:-360}
-    local deadline=$((SECONDS + seconds))
+    local maximum=${5:-$seconds} deadline=$((SECONDS + seconds))
+    local limit=$((SECONDS + maximum)) progress=0 sample
+    if ((maximum > seconds)); then progress=$(loading_progress_kib "$pid"); fi
     while ((SECONDS < deadline)); do
         if ! kill -0 "$pid" 2>/dev/null; then
             printf 'Phosphor worker exited before readiness at %s\n' "$url" >&2
             return 1
         fi
         if [[ $(curl --max-time 2 -s -o /dev/null -w '%{http_code}' "$url") == "$expected" ]]; then return 0; fi
+        if ((maximum > seconds)); then
+            sample=$(loading_progress_kib "$pid")
+            if ((sample >= progress + 8192)); then
+                progress=$sample
+                deadline=$((SECONDS + seconds))
+                if ((deadline > limit)); then deadline=$limit; fi
+            fi
+        fi
         sleep 1
     done
-    printf 'Phosphor worker exceeded %s seconds waiting for readiness at %s\n' "$seconds" "$url" >&2
+    printf 'Phosphor worker exceeded its readiness budget at %s\n' "$url" >&2
     return 2
 }
 
@@ -104,7 +120,8 @@ fi
 backplane_ready=no
 accelerated_timeout=no
 backplane_deadline=360
-if (( ${#jetson_args[@]} )); then backplane_deadline=150; fi
+backplane_limit=360
+if (( ${#jetson_args[@]} )); then backplane_deadline=150; backplane_limit=540; fi
 for plan in "${plans[@]}"; do
     kill -0 "$talker_pid" 2>/dev/null || { printf 'Phosphor Talker exited while allocating the backplane\n' >&2; exit 1; }
     read -r context placement <<< "$plan"
@@ -128,7 +145,7 @@ for plan in "${plans[@]}"; do
         "${device_args[@]}" "${placement_args[@]}" --ctx-size "$context" \
         --parallel 1 "${cache_args[@]}"
     probe_status=0
-    ready http://127.0.0.1:18215/health "${pids[-1]}" 200 "$backplane_deadline" || probe_status=$?
+    ready http://127.0.0.1:18215/health "${pids[-1]}" 200 "$backplane_deadline" "$backplane_limit" || probe_status=$?
     if ((probe_status == 0)) && kill -0 "$talker_pid" 2>/dev/null; then
         backplane_ready=yes
         break

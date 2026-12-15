@@ -476,7 +476,9 @@ elif ! systemctl --user is-active --quiet phosphor.service; then
     printf 'Phosphor %s installed.\n' "$runtime_version"
     exit 0
 fi
-for ((attempt=0; attempt<780; attempt++)); do
+ready_attempts=780
+if (( ${#jetson_args[@]} )); then ready_attempts=1050; fi
+for ((attempt=0; attempt<ready_attempts; attempt++)); do
     if [[ -f "$state/voice.ready" ]] && systemctl --user is-active --quiet phosphor.service; then
         printf 'Phosphor is listening. Speak into your microphone. Run phosphor logs to watch the service.\n'
         exit 0
