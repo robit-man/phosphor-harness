@@ -27,6 +27,7 @@
     "scripts/*.sh",
     "scripts/*.py",
     "scripts/llama-headless-ui.patch",
+    "scripts/llama-cpu-projector-mmap.patch",
     "scripts/phosphor-weights.sha256",
     "sophon_harness/*.py",
     "pyproject.toml",

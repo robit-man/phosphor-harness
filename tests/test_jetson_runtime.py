@@ -11,7 +11,10 @@ from scripts.jetson_runtime import GPU, select_runtime
     ("39.2.1", 13020, (8, 7), (3, 12), "cu130"),
     ("39.2.2", 13020, (8, 7), (3, 12), "cu130"),
     ("unknown", 13020, (10, 1), (3, 11), "cu130"),
-    ("36.4.4", 12060, (8, 7), (3, 12), "system"),
+    ("36.4.4", 12060, (8, 7), (3, 12), "cu126"),
+    ("unknown", 12080, (8, 7), (3, 11), "cu126"),
+    ("unknown", 12040, (8, 7), (3, 11), "system"),
+    ("unknown", 12080, (10, 1), (3, 12), "system"),
 ])
 def test_jetson_runtime_selection(release, driver, arch, python_version, source):
     assert select_runtime(release, GPU(driver, *arch, True), python_version, (2, 39)).source == source

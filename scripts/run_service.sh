@@ -129,17 +129,19 @@ for plan in "${plans[@]}"; do
     device_args=(--device CUDA0 --mmproj-device CUDA0)
     placement_args=(--gpu-layers 99 --fit off --flash-attn on)
     cache_args=(--cache-type-k q8_0 --cache-type-v q8_0)
+    launcher=("$llama")
     case "$placement" in
         host-kv) placement_args+=(--no-kv-offload) ;;
         fit) placement_args=(--gpu-layers auto --fit on --fit-target 512 --no-kv-offload --flash-attn on) ;;
         cpu-mmap)
             device_args=(--device none --no-mmproj-offload)
-            placement_args=(--gpu-layers 0 --fit off --no-kv-offload --mmap --flash-attn off)
+            placement_args=(--gpu-layers 0 --fit off --no-kv-offload --load-mode mmap --no-repack --no-warmup --flash-attn off)
             cache_args=(--cache-type-k q8_0 --cache-type-v f16)
+            launcher=(env PHOSPHOR_MMAP_CPU_PROJECTOR=1 "$llama")
             ;;
     esac
     printf 'Phosphor memory plan: %s tokens, placement %s\n' "$context" "$placement"
-    start "$llama" --model "$model" --mmproj "$projector" \
+    start "${launcher[@]}" --model "$model" --mmproj "$projector" \
         --alias phosphor --host 127.0.0.1 --port 18215 --no-webui --jinja \
         --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
         "${device_args[@]}" "${placement_args[@]}" --ctx-size "$context" \

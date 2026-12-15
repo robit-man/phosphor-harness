@@ -294,16 +294,20 @@ jetson_torch_ok() {
     CUDA_VISIBLE_DEVICES="$gpu" timeout --kill-after=5 120 "$env_python" "$here/scripts/jetson_runtime.py" --verify-torch "$jetson_sm" "$@"
 }
 
+voice_probe_args=()
+if [[ -z "$talker_python" ]]; then voice_probe_args=(--require-audio); fi
 voice_ready=
 if [[ -z "$voice_python" ]]; then
     voice_env=$root/voice
     case "$jetson_torch_source" in
         cu130) [[ "$python_tag" == cp312 ]] && voice_env=$root/voice-cu130 || voice_env=$root/voice-cu130-$python_tag ;;
+        cu126) voice_env=$root/voice-cu126-$python_tag ;;
         system) voice_env=$root/voice-system-$python_tag-${jetson_driver:0:2}-$jetson_sm ;;
     esac
     voice_python=$voice_env/bin/python
     # Repair a voice environment whose JetPack PyTorch was replaced, even if it was marked ready.
-    if (( ${#jetson_args[@]} )) && [[ -x "$voice_python" ]] && ! jetson_torch_ok "$voice_python" 2>/dev/null; then
+    if (( ${#jetson_args[@]} )) && [[ -x "$voice_python" ]] &&
+            ! jetson_torch_ok "$voice_python" "${voice_probe_args[@]}" 2>/dev/null; then
         rm -f "$voice_env"/.ready-*
     fi
     if [[ ! -x "$voice_python" ]]; then
@@ -329,9 +333,12 @@ if [[ -z "$voice_python" ]]; then
         fi
 
         if (( ${#jetson_args[@]} )); then
-            if [[ "$jetson_torch_source" == cu130 ]] && ! jetson_torch_ok "$voice_python" --require-audio 2>/dev/null; then
-                "$voice_python" -m pip install --index-url https://download.pytorch.org/whl/cu130 \
-                    'torch==2.11.0+cu130' 'torchaudio==2.11.0+cu130'
+            if [[ "$jetson_torch_source" == cu126 || "$jetson_torch_source" == cu130 ]]; then
+                if ! jetson_torch_ok "$voice_python" "${voice_probe_args[@]}" 2>/dev/null; then
+                    "$voice_python" -m pip install --force-reinstall \
+                        --index-url "https://download.pytorch.org/whl/$jetson_torch_source" \
+                        "torch==2.11.0+$jetson_torch_source" "torchaudio==2.11.0+$jetson_torch_source"
+                fi
             elif ! jetson_torch_ok "$voice_python" 2>/dev/null; then
                 [[ "$jetson_torch_source" != system ]] || fail \
                     "install working CUDA PyTorch for L4T $l4t, driver $jetson_driver and $python_tag, or give --manual --voice-python"
@@ -363,13 +370,15 @@ PY
             # torch-einops-utils declares torch>=2.5 but runs on the JetPack 2.4 build.
             "$voice_python" -m pip install --no-deps 'x-transformers==2.31.7' 'torch-einops-utils==0.2.10'
             "$voice_python" -m pip install einx loguru packaging
-            if [[ -z "$talker_python" ]] && ! "$voice_python" -c 'import torchaudio' 2>/dev/null; then
+            if [[ -z "$talker_python" && "$jetson_torch_source" != cu126 && "$jetson_torch_source" != cu130 ]] &&
+                    ! jetson_torch_ok "$voice_python" --require-audio 2>/dev/null; then
                 torch_version=$("$voice_python" -c 'import re,torch; print(re.match(r"\d+\.\d+\.\d+",torch.__version__)[0])')
                 "$voice_python" -m pip install 'wheel==0.45.1' 'ninja==1.11.1.4'
                 USE_CUDA=0 USE_FFMPEG=0 USE_SOX=0 BUILD_SOX=0 MAX_JOBS=2 \
                     "$voice_python" -m pip install --no-build-isolation --no-deps "git+https://github.com/pytorch/audio.git@v$torch_version"
             fi
-            jetson_torch_ok "$voice_python" || fail "the managed voice environment needs working Jetson CUDA PyTorch"
+            jetson_torch_ok "$voice_python" "${voice_probe_args[@]}" ||
+                fail "the managed voice environment failed the Jetson CUDA and audio runtime checks"
         else
             # Keep these exact wheels while resolving dependencies that also require torch.
             "$voice_python" -m pip install -r "$here/requirements-orin-voice.txt" \
@@ -395,11 +404,17 @@ if [[ -z "$llama" ]]; then
     vendor_dir=$sources/llama_cpp
     build_dir=$vendor_dir/build
     if (( ${#jetson_args[@]} )) && [[ -x "$build_dir/bin/llama-server" ]] &&
-            ! CUDA_VISIBLE_DEVICES="$gpu" "$build_dir/bin/llama-server" --list-devices 2>&1 | grep -q '^  *CUDA0:'; then
+            ! CUDA_VISIBLE_DEVICES="$gpu" timeout --kill-after=3 15 "$build_dir/bin/llama-server" --list-devices 2>&1 | grep '^  *CUDA0:' >/dev/null; then
         build_dir=$vendor_dir/build-jetson-${jetson_sm/./}-$jetson_driver
     fi
     llama=$build_dir/bin/llama-server
-    if [[ ! -x "$llama" ]]; then
+    jetson_build_marker=
+    if (( ${#jetson_args[@]} )); then
+        projector_patch=$here/scripts/llama-cpu-projector-mmap.patch
+        projector_patch_sum=$(sha256sum "$projector_patch")
+        jetson_build_marker=$build_dir/.phosphor-projector-${projector_patch_sum%% *}
+    fi
+    if [[ ! -x "$llama" || ( -n "$jetson_build_marker" && ! -f "$jetson_build_marker" ) ]]; then
         jobs=$(nproc)
         if (( jobs > 4 )); then jobs=4; fi
         headless_patch=$here/scripts/llama-headless-ui.patch
@@ -407,8 +422,14 @@ if [[ -z "$llama" ]]; then
             git -C "$vendor_dir" apply "$headless_patch" ||
                 fail "the Phosphor headless patch cannot be applied to the pinned llama.cpp sources"
         fi
+        if [[ -n "$jetson_build_marker" ]] &&
+                ! git -C "$vendor_dir" apply --reverse --check "$projector_patch" 2>/dev/null; then
+            git -C "$vendor_dir" apply "$projector_patch" ||
+                fail "the Phosphor CPU projector patch cannot be applied to the pinned llama.cpp sources"
+        fi
         PHOSPHOR_LLAMA_HEADLESS=1 OMNI_MODEL='' LLAMA_CPP_BUILD_DIR="$build_dir" LLAMA_CPP_BUILD_JOBS="$jobs" \
             bash "$sources/qwen_omni_adapters/scripts/build_llama_cpp.sh" "$vendor_dir"
+        if [[ -n "$jetson_build_marker" ]]; then touch "$jetson_build_marker"; fi
     fi
 fi
 llama=$(command -v "$llama") || fail "llama-server is missing"

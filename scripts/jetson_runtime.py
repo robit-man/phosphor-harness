@@ -57,12 +57,15 @@ def select_runtime(l4t, gpu, python_version, libc):
         raise ValueError("this model needs a Jetson integrated GPU with compute capability 8.0 or newer")
     version = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", l4t)
     branch, minor = map(int, version.groups()) if version else (0, 0)
-    if gpu.driver >= 13000 and (3, 10) <= python_version <= (3, 12) and libc >= (2, 28):
+    portable_wheel = (3, 10) <= python_version <= (3, 12) and libc >= (2, 28)
+    if gpu.driver >= 13000 and portable_wheel:
         return Runtime("cu130")
     # These NVIDIA builds have a Python 3.10 ABI and target the Orin CUDA 12 stack.
     if branch == 36 and minor >= 3 and gpu.driver >= 12020 and (gpu.major, gpu.minor) == (8, 7) and python_version == (3, 10):
         source = "v60" if minor == 3 else "v61"
         return Runtime(source, VENDOR_WHEELS[source])
+    if gpu.driver >= 12060 and gpu.major < 10 and portable_wheel:
+        return Runtime("cu126")
     # Custom distributions and future releases can provide a working system runtime.
     return Runtime("system")
 
@@ -77,11 +80,17 @@ def verify_torch(architecture, require_audio=False):
         raise RuntimeError(f"PyTorch is using a different CUDA device than the selected compute capability {architecture}")
     if (torch.ones(1, device="cuda", dtype=torch.float16) + 1).item() != 2:
         raise RuntimeError("the CUDA float16 kernel check failed")
+    # Sophon uses BF16 matrix multiplies. A wheel can expose CUDA and run a
+    # pointwise kernel while its math libraries lack support for the device.
+    block = torch.ones((16, 16), device="cuda", dtype=torch.bfloat16)
+    if (block @ block)[0, 0].item() != 16:
+        raise RuntimeError("the CUDA bfloat16 matrix multiplication check failed")
     if require_audio:
         import torchaudio
 
-        if not callable(torchaudio.functional.resample):
-            raise RuntimeError("the selected TorchAudio build lacks resampling support")
+        resampled = torchaudio.functional.resample(torch.zeros(128), 24000, 16000)
+        if resampled.numel() != 86:
+            raise RuntimeError("the selected TorchAudio build failed the resampling check")
 
 
 def main():

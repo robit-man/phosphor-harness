@@ -1,0 +1,119 @@
+--- a/tools/mtmd/clip.cpp
++++ b/tools/mtmd/clip.cpp
+@@ -27,6 +27,13 @@
+ #include <functional>
+ #include <float.h>
+
++#if defined(__linux__)
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
+ struct clip_logger_state g_logger_state = {clip_log_callback_default, NULL};
+
+ //#define CLIP_DEBUG_FUNCTIONS
+@@ -144,6 +151,36 @@
+ #endif
+
+
++#if defined(__linux__)
++struct clip_mapped_file {
++    void * addr = MAP_FAILED;
++    size_t size = 0;
++
++    explicit clip_mapped_file(const std::string & path) {
++        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++        if (fd < 0) {
++            return;
++        }
++        struct stat info = {};
++        if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0 &&
++                static_cast<uintmax_t>(info.st_size) <= SIZE_MAX) {
++            size = static_cast<size_t>(info.st_size);
++            addr = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
++        }
++        close(fd);
++    }
++
++    ~clip_mapped_file() {
++        if (addr != MAP_FAILED) {
++            munmap(addr, size);
++        }
++    }
++
++    clip_mapped_file(const clip_mapped_file &) = delete;
++    clip_mapped_file & operator=(const clip_mapped_file &) = delete;
++};
++#endif
++
+ struct clip_ctx {
+     clip_model model;
+
+@@ -157,6 +194,9 @@
+
+     ggml_backend_t backend = nullptr;
+     ggml_backend_t backend_cpu = nullptr;
++#if defined(__linux__)
++    std::shared_ptr<clip_mapped_file> mapped_weights;
++#endif
+     ggml_backend_buffer_ptr buf;
+
+
+@@ -1165,6 +1205,9 @@
+     gguf_context_ptr ctx_gguf;
+
+     std::string fname;
++#if defined(__linux__)
++    std::shared_ptr<clip_mapped_file> mapped_weights;
++#endif
+
+     size_t model_size = 0; // in bytes
+
+@@ -3550,6 +3593,45 @@
+                 GGML_ASSERT(false && "unknown projector type");
+         }
+
++        // CPU weights can use their verified GGUF pages directly. On unified
++        // memory this avoids allocating and copying a second set of pages.
++#if defined(__linux__)
++        if (!ctx_clip.no_alloc && ctx_clip.backend == ctx_clip.backend_cpu &&
++                std::getenv("PHOSPHOR_MMAP_CPU_PROJECTOR")) {
++            if (!mapped_weights) {
++                mapped_weights = std::make_shared<clip_mapped_file>(fname);
++            }
++            if (mapped_weights->addr != MAP_FAILED) {
++                ggml_backend_buffer_ptr buffer(ggml_backend_cpu_buffer_from_ptr(mapped_weights->addr, mapped_weights->size));
++                const size_t alignment = ggml_backend_buffer_get_alignment(buffer.get());
++                const bool mappable = std::all_of(tensors_to_load.begin(), tensors_to_load.end(), [&](const ggml_tensor * tensor) {
++                    const size_t offset = tensor_offset.at(tensor->name);
++                    if (offset > mapped_weights->size || ggml_nbytes(tensor) > mapped_weights->size - offset) {
++                        throw std::runtime_error(string_format("%s: truncated projector tensor %s\n", __func__, tensor->name));
++                    }
++                    return offset % alignment == 0;
++                });
++                if (mappable) {
++                    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                    for (const auto * tensor : tensors_to_load) {
++                        ggml_tensor * target = ggml_get_tensor(ctx_clip.ctx_data.get(), tensor->name);
++                        void * address = static_cast<uint8_t *>(mapped_weights->addr) + tensor_offset.at(tensor->name);
++                        if (ggml_backend_tensor_alloc(buffer.get(), target, address) != GGML_STATUS_SUCCESS) {
++                            throw std::runtime_error(string_format("%s: failed to map projector tensor %s\n", __func__, tensor->name));
++                        }
++                    }
++                    ctx_clip.mapped_weights = mapped_weights;
++                    ctx_clip.buf = std::move(buffer);
++                    if (progress_callback && !progress_callback(1.0f, progress_callback_user_data)) {
++                        throw std::runtime_error(string_format("%s: model loading cancelled by progress_callback\n", __func__));
++                    }
++                    LOG_INF("%s: mapped %zu projector tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
++                    return;
++                }
++            }
++        }
++#endif
++
+         // load data
+         {
+             std::vector<uint8_t> read_buf;
