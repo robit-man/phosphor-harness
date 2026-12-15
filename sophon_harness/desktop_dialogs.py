@@ -265,11 +265,15 @@ class DesktopDialogs:
             def run(_button):
                 release = self.root / "current"
                 python = self.root / "voice/bin/python"
-                args = read_json(self.root / "installed.json", {}).get("args", [])
-                if "--voice-python" in args:
+                installed = read_json(self.root / "installed.json", {})
+                args = installed.get("args", [])
+                if "voice_python" in installed:
+                    python = Path(installed["voice_python"])
+                elif "--voice-python" in args:
                     python = Path(args[args.index("--voice-python") + 1])
+                sources = Path(installed.get("sources", self.root / "sources"))
                 import os
-                env = os.environ | {"PYTHONPATH": f"{release}:{self.root / 'sources/prism_client'}"}
+                env = os.environ | {"PYTHONPATH": f"{release}:{sources / 'prism_client'}"}
                 self.background(lambda: subprocess.check_output(
                     [str(python), "-m", "sophon_harness.prism", "--root", str(self.root), "--check"],
                     cwd=release, env=env, text=True, stderr=subprocess.STDOUT, timeout=15,

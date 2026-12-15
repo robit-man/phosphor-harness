@@ -28,13 +28,17 @@ Use **Models → Phosphor (local)** for the bundled backplane, or **Configure Pr
 
 Automatic setup targets Ubuntu/Debian with a PulseAudio-compatible user session and a working NVIDIA driver. It requires a supported Ampere-or-newer GPU with at least 16 GB of VRAM, or an Orin with at least 24 GB of unified memory. Fresh devices may ask for the OS password to install missing system packages. Model inference requires CUDA. Tool execution runs with the desktop user's permissions. Keep the runtime in an account suitable for the tools you enable.
 
-Use `phosphor --doctor` to see detected hardware. Supply explicit settings with `--manual`. For example:
+Use `phosphor --doctor` to see detected hardware and the full L4T release. Automatic Orin setup supports JetPack 6.0 and 6.1/6.2 releases on L4T 36.3/36.4, and JetPack 7.2.x on L4T 39.2 with Python 3.12. The JetPack 7 setup installs matching ARM64 CUDA PyTorch and TorchAudio wheels and checks an actual CUDA operation on Orin.
+
+Supply explicit settings with `--manual`. For example:
 
 ```bash
 phosphor --manual --microphone alsa_input.example --speaker alsa_output.example --channels 6
 ```
 
 `--prepare-only` downloads and checks the runtime without starting its service. `--manual --help` lists supported overrides, including existing weights, CUDA Python, the native server, individual camera devices, and context size. The service uses loopback ports 18213–18215. On a GPU-broker host it requests a lease for just the selected GPU.
+
+The local installer verifies 20 assets, including the nine JSON files in `speech/base/` required by the pinned Talker. An older 11-file inventory omits that directory. Run the current installer again to fill in missing managed files. With `--weights`, populate the complete bundle in the supplied directory before starting the worker.
 
 The updater checks the npm release and the managed Hugging Face weights independently. It resolves the published revisions and verifies changed components before replacing the local files. Previous files are kept under `weights/.previous`. Phosphor restarts an active service after a weight change. An explicit `--weights` directory is managed by the operator.
 
@@ -80,7 +84,7 @@ The owner-local skill store keeps fingerprints of the verified pages and records
 
 ## Prepare the shared runtime
 
-The source and weight pins are in [sources.lock.json](sources.lock.json). Install PyTorch for the target CUDA platform and keep the adapter tool environment separate from the model environment. On Orin, use the NVIDIA build matched to JetPack. The installer keeps that build pinned, ignores packages in `~/.local` and installs every requirement of the voice environment's own packages inside it.
+The source and weight pins are in [sources.lock.json](sources.lock.json). Install PyTorch for the target CUDA platform and keep the adapter tool environment separate from the model environment. On Orin, use the build selected for your JetPack release. The installer keeps PyTorch pinned, ignores packages in `~/.local` and installs the requirements of the voice environment's own packages inside it.
 
 ```bash
 python3 scripts/fetch_sources.py runtime/sources

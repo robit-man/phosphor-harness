@@ -89,15 +89,15 @@ done
 case $(uname -m) in x86_64|aarch64) ;; *) fail "unsupported CPU architecture $(uname -m)" ;; esac
 [[ $EUID -ne 0 ]] || [[ "$inspect" == yes ]] || fail "run as the desktop user so Phosphor can use its audio session"
 ram_mib=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
-jetson_args=() l4t=''
-# Jetsons run NVIDIA's JetPack PyTorch, never a PyPI or download.pytorch.org build.
+jetson_args=() l4t='' jetson_torch_source=''
+# Jetson wheel selection depends on the L4T branch and Python ABI.
 if [[ -r /etc/nv_tegra_release ]] || grep -aqs tegra /proc/device-tree/compatible ||
         grep -aqs Jetson /proc/device-tree/model || [[ $(uname -r) == *tegra* ]]; then
     [[ $(uname -m) == aarch64 ]] && grep -aqs tegra234 /proc/device-tree/compatible ||
         fail "the Jetson profile requires an Orin"
     jetson_args=(--orin)
     if [[ -r /etc/nv_tegra_release ]]; then
-        l4t=$(sed -nE 's/^# R([0-9]+).*REVISION: ([0-9]+).*/\1.\2/p' /etc/nv_tegra_release)
+        l4t=$(sed -nE 's/^# R([0-9]+).*REVISION: ([0-9]+(\.[0-9]+)?).*/\1.\2/p' /etc/nv_tegra_release)
     fi
     if [[ -z "$l4t" ]] && need dpkg-query; then
         l4t=$(dpkg-query -W -f='${Version}' nvidia-l4t-core 2>/dev/null | sed -nE 's/^([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/p')
@@ -125,6 +125,18 @@ if [[ ${#jetson_args[@]} -gt 0 ]]; then
     ((ram_mib >= 22528)) || fail "the Orin profile needs at least 24 GB of unified memory"
     gpu=${gpu:-0}
     [[ "$gpu" == 0 ]] || fail "Orin has one integrated GPU"
+    case "$l4t" in
+        36.3|36.3.*)
+            jetson_torch_source=v60
+            torch_wheel='torch-2.4.0a0+07cecf4168.nv24.05.14710581-cp310-cp310-linux_aarch64.whl'
+            ;;
+        36.4|36.4.*)
+            jetson_torch_source=v61
+            torch_wheel='torch-2.5.0a0+872d972e41.nv24.08.17622132-cp310-cp310-linux_aarch64.whl'
+            ;;
+        39.2|39.2.*) jetson_torch_source=cu130 ;;
+        *) [[ -n "$voice_python" ]] || fail "no automatic PyTorch setup for L4T $l4t: use --manual --voice-python with a working Jetson CUDA environment" ;;
+    esac
 else
     selected=$(awk -F ', *' -v wanted="$gpu" '$1 ~ /^GPU-/ && $2 >= 16000 && $3 >= 8 && (wanted == "" || $1 == wanted) {print $1, $3; exit}' <<< "$gpu_rows")
     [[ -n "$selected" ]] || fail "one NVIDIA Ampere or newer GPU with at least 16 GB is required"
@@ -202,6 +214,14 @@ if (( ${#packages[@]} )); then
     sudo "${sudo_options[@]}" apt-get install -y "${packages[@]}"
 fi
 check_python "$python" || fail "Python 3.10–3.12 with venv is required"
+if [[ -z "$voice_python" && -n "$jetson_torch_source" ]]; then
+    python_tag=$("$python" -c 'import sys; print(f"cp{sys.version_info[0]}{sys.version_info[1]}")')
+    if [[ "$jetson_torch_source" == cu130 ]]; then
+        [[ "$python_tag" == cp312 ]] || fail "JetPack 7.2 requires Python 3.12 for automatic setup (found $python_tag)"
+    elif [[ "$torch_wheel" != *"-$python_tag-"* ]]; then
+        fail "JetPack PyTorch for L4T $l4t needs the system Python 3.10, not $python_tag"
+    fi
+fi
 
 if [[ "$prepare" == no ]]; then
     systemctl --user list-units --no-legend >/dev/null || fail "log in to a Linux session with a systemd user manager"
@@ -265,25 +285,36 @@ else
 fi
 
 jetson_torch_ok() {
-    "$1" -c 'import sys, torch; sys.exit(not (".nv" in torch.__version__ and torch.version.cuda and torch.cuda.is_available()))' \
-        2>/dev/null
+    "$1" - "$l4t" <<'PY'
+import sys
+import torch
+
+if sys.argv[1].startswith("36.") and ".nv" not in torch.__version__:
+    raise RuntimeError("JetPack 6 needs NVIDIA's Jetson PyTorch build")
+if not torch.version.cuda or not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (8, 7):
+    raise RuntimeError("PyTorch needs an accessible Orin SM87 CUDA device")
+if (torch.ones(1, device="cuda") + 1).item() != 2:
+    raise RuntimeError("the PyTorch CUDA kernel check failed")
+PY
 }
 
 voice_ready=
 if [[ -z "$voice_python" ]]; then
-    voice_python=$root/voice/bin/python
+    voice_env=$root/voice
+    if [[ "$jetson_torch_source" == cu130 ]]; then voice_env=$root/voice-cu130; fi
+    voice_python=$voice_env/bin/python
     # Repair a voice environment whose JetPack PyTorch was replaced, even if it was marked ready.
-    if (( ${#jetson_args[@]} )) && [[ -x "$voice_python" ]] && ! jetson_torch_ok "$voice_python"; then
-        rm -f "$root"/voice/.ready-*
+    if (( ${#jetson_args[@]} )) && [[ -x "$voice_python" ]] && ! jetson_torch_ok "$voice_python" 2>/dev/null; then
+        rm -f "$voice_env"/.ready-*
     fi
     if [[ ! -x "$voice_python" ]]; then
         if (( ${#jetson_args[@]} )); then
-            "$python" -m venv --system-site-packages "$root/voice"
+            "$python" -m venv --system-site-packages "$voice_env"
         else
-            "$python" -m venv "$root/voice"
+            "$python" -m venv "$voice_env"
         fi
     fi
-    if [[ ! -f "$root/voice/.ready-$runtime_version" ]]; then
+    if [[ ! -f "$voice_env/.ready-$runtime_version" ]]; then
         torch_packages=()
         if (( ${#jetson_args[@]} == 0 )); then
             torch_version=2.7.1
@@ -299,19 +330,12 @@ if [[ -z "$voice_python" ]]; then
         fi
 
         if (( ${#jetson_args[@]} )); then
-            # NVIDIA publishes one PyTorch wheel per JetPack release, built for its system Python.
-            case "$l4t" in
-                36.3*) jetpack=v60; torch_wheel='torch-2.4.0a0+07cecf4168.nv24.05.14710581-cp310-cp310-linux_aarch64.whl' ;;
-                36.4*) jetpack=v61; torch_wheel='torch-2.5.0a0+872d972e41.nv24.08.17622132-cp310-cp310-linux_aarch64.whl' ;;
-                *) fail "no tested JetPack PyTorch for L4T $l4t: install NVIDIA's wheel and use --manual --voice-python" ;;
-            esac
-            python_tag=$("$voice_python" -c 'import sys; print(f"cp{sys.version_info[0]}{sys.version_info[1]}")')
-            [[ "$torch_wheel" == *"-$python_tag-"* ]] ||
-                fail "JetPack PyTorch for L4T $l4t needs the system Python 3.10, not $python_tag"
-            # Keep NVIDIA's JetPack PyTorch. A PyPI torch can satisfy torch.version.cuda while
-            # targeting a CUDA release the Jetson driver cannot run.
-            if ! jetson_torch_ok "$voice_python"; then
-                # A PyPI torch brings Triton and CUDA wheels that the Jetson driver cannot run.
+            if [[ "$jetson_torch_source" == cu130 ]]; then
+                # JetPack 7.2's CUDA 13.2 driver runs this matched ARM64 Torch/Audio pair.
+                "$voice_python" -m pip install --index-url https://download.pytorch.org/whl/cu130 \
+                    'torch==2.11.0+cu130' 'torchaudio==2.11.0+cu130'
+            elif ! jetson_torch_ok "$voice_python" 2>/dev/null; then
+                # Remove incompatible PyPI CUDA packages only from a managed JetPack 6 venv.
                 mapfile -t pypi_cuda < <("$voice_python" - <<'PY'
 import sys
 from importlib import metadata
@@ -328,9 +352,9 @@ PY
 )
                 if (( ${#pypi_cuda[@]} )); then "$voice_python" -m pip uninstall -y "${pypi_cuda[@]}"; fi
                 "$voice_python" -m pip install --force-reinstall --no-deps \
-                    "https://developer.download.nvidia.com/compute/redist/jp/$jetpack/pytorch/$torch_wheel"
+                    "https://developer.download.nvidia.com/compute/redist/jp/$jetson_torch_source/pytorch/$torch_wheel"
             fi
-            jetson_pins=$root/voice/jetson-constraints.txt
+            jetson_pins=$voice_env/jetson-constraints.txt
             "$voice_python" -c 'from importlib.metadata import version; print("torch==" + version("torch")); print("numpy==1.26.1")' > "$jetson_pins"
             export PIP_CONSTRAINT=$jetson_pins
             "$voice_python" -m pip install filelock typing-extensions sympy networkx jinja2 fsspec
@@ -345,7 +369,7 @@ PY
                 USE_CUDA=0 USE_FFMPEG=0 USE_SOX=0 BUILD_SOX=0 MAX_JOBS=2 \
                     "$voice_python" -m pip install --no-build-isolation --no-deps "git+https://github.com/pytorch/audio.git@v$torch_version"
             fi
-            jetson_torch_ok "$voice_python" || fail "a voice dependency replaced NVIDIA's JetPack PyTorch"
+            jetson_torch_ok "$voice_python" || fail "the managed voice environment needs working Jetson CUDA PyTorch"
         else
             # Keep these exact wheels while resolving dependencies that also require torch.
             "$voice_python" -m pip install -r "$here/requirements-orin-voice.txt" \
@@ -353,7 +377,7 @@ PY
         fi
         complete_requirements "$voice_python" "$here"
         unset PIP_CONSTRAINT
-        voice_ready=$root/voice/.ready-$runtime_version
+        voice_ready=$voice_env/.ready-$runtime_version
     fi
 fi
 voice_python=$(command -v "$voice_python") || fail "voice Python is missing"
@@ -363,7 +387,7 @@ talker_python=$(command -v "${talker_python:-$voice_python}") || fail "Talker Py
 "$talker_python" -c 'import torch, torchaudio, aiohttp, librosa, x_transformers, einops, transformers; assert torch.version.cuda' ||
     fail "the Talker Python needs CUDA PyTorch and matching torchaudio"
 if (( ${#jetson_args[@]} )); then
-    jetson_torch_ok "$talker_python" || fail "the Talker Python needs NVIDIA's JetPack PyTorch with working CUDA"
+    jetson_torch_ok "$talker_python" || fail "the Talker Python needs working Jetson CUDA PyTorch"
 fi
 if [[ -n "$voice_ready" ]]; then touch "$voice_ready"; fi
 
@@ -426,6 +450,7 @@ UNIT
 if ! cmp -s "$generated" "$unit"; then mv -T "$generated" "$unit"; changed=yes
 else unlink "$generated"; fi
 timer_install=$("$python" "$code/sophon_harness/control.py" install-desktop \
+    --runtime-python "$voice_python" --sources "$sources" \
     "$root" "$code" "${XDG_CONFIG_HOME:-$HOME/.config}" "$runtime_version" "${install_request[@]}")
 systemctl --user daemon-reload
 if [[ "$timer_install" == new ]]; then systemctl --user enable --now phosphor-update.timer

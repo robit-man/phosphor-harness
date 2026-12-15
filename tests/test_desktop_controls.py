@@ -43,10 +43,14 @@ def test_install_keeps_existing_update_preference_and_arguments(tmp_path, monkey
     config = tmp_path / "config"
     args = ["--manual", "--root", str(tmp_path), "--weights", "weights", "--context", "4096"]
     assert control.install_desktop(tmp_path, code, config, "0.4.14", args)
-    assert not control.install_desktop(tmp_path, code, config, "0.4.15", args + ["--update-install"])
+    runtime_python = tmp_path / "voice-cu130/bin/python"
+    sources = tmp_path / "sources-pinned"
+    assert not control.install_desktop(tmp_path, code, config, "0.4.15", args + ["--update-install"],
+                                       voice_python=runtime_python, sources=sources)
     assert (tmp_path / "current").resolve() == code
     assert json.loads((tmp_path / "installed.json").read_text()) == {
         "version": "0.4.15", "args": ["--weights", str(tmp_path / "weights"), "--context", "4096"],
+        "voice_python": str(runtime_python), "sources": str(sources),
     }
     timer = (config / "systemd/user" / control.TIMER).read_text()
     assert "OnCalendar=*:0/15" in timer and "Persistent=true" in timer

@@ -9,9 +9,6 @@ from pathlib import Path
 import runpy
 import sys
 
-from aiohttp import web
-import torch
-
 
 def provide_triton_when_absent() -> bool:
     """Let the pinned Talker load where Triton is not installed, such as Jetson Orin.
@@ -66,6 +63,18 @@ def main() -> None:
     parser.add_argument("--memory-mib", type=int)
     parser.add_argument("--orin", action="store_true")
     args = parser.parse_args()
+    speech_weights = args.speech_weights.resolve()
+    base_config = speech_weights / "base/config.json"
+    if not base_config.is_file():
+        parser.error(f"missing Sophon base config: {base_config}. Prepare the full Phosphor weights bundle.")
+    source = args.source.resolve()
+    entry = source / "sophon_expressive/talker220_server.py"
+    if not entry.is_file():
+        parser.error(f"missing Sophon Talker entry point: {entry}. Prepare the pinned Sophon source checkout.")
+
+    from aiohttp import web
+    import torch
+
     if torch.cuda.device_count() != 1:
         raise RuntimeError("the Talker needs one scoped CUDA device")
     if args.orin and torch.cuda.get_device_capability(0) != (8, 7):
@@ -75,7 +84,7 @@ def main() -> None:
     if args.memory_mib:
         torch.cuda.set_per_process_memory_fraction(memory_budget / device_bytes)
 
-    os.environ["SOPHON_MODEL_DIR"] = str(args.speech_weights.resolve(strict=True))
+    os.environ["SOPHON_MODEL_DIR"] = str(speech_weights)
     # A desktop Talker shares VRAM with the backplane. The default 16-slot
     # warmup can exhaust a 16 GiB device before microphone capture starts.
     if args.orin or memory_budget <= 16 * 1024**3:
@@ -89,10 +98,7 @@ def main() -> None:
             for key, value in single_session.items():
                 os.environ.setdefault(key, value)
     provide_triton_when_absent()
-    args.source = args.source.resolve(strict=True)
-    entry = args.source / "sophon_expressive/talker220_server.py"
-    entry.resolve(strict=True)
-    sys.path.insert(0, str(args.source))
+    sys.path.insert(0, str(source))
     run_app = web.run_app
 
     def start_on_loopback(*app_args, **app_kwargs):

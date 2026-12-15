@@ -143,7 +143,7 @@ def absolute_install_args(args):
     return saved
 
 
-def install_desktop(root, code, config_home, version, args):
+def install_desktop(root, code, config_home, version, args, *, voice_python=None, sources=None):
     current = root / "current"
     with TemporaryDirectory(dir=root) as temporary:
         link = Path(temporary) / "current"
@@ -181,9 +181,12 @@ Icon=audio-input-microphone
 Exec=/usr/bin/python3 {desktop_arg(tray)} {desktop_arg(root)}
 Terminal=false
 """)
-    write_file(root / "installed.json", json.dumps({
-        "version": version, "args": absolute_install_args(args),
-    }) + "\n")
+    installed = {"version": version, "args": absolute_install_args(args)}
+    if voice_python is not None:
+        installed["voice_python"] = str(voice_python)
+    if sources is not None:
+        installed["sources"] = str(sources)
+    write_file(root / "installed.json", json.dumps(installed) + "\n")
     return new_timer
 
 
@@ -196,6 +199,8 @@ def main():
         if name == "select":
             action.add_argument("model", choices=MODELS)
     install = actions.add_parser("install-desktop")
+    install.add_argument("--runtime-python", type=Path)
+    install.add_argument("--sources", type=Path)
     install.add_argument("root", type=Path)
     install.add_argument("code", type=Path)
     install.add_argument("config_home", type=Path)
@@ -208,7 +213,9 @@ def main():
         elif args.command == "select":
             change_selection(args.root, model=args.model)
         else:
-            print("new" if install_desktop(args.root, args.code, args.config_home, args.version, args.args) else "existing")
+            new = install_desktop(args.root, args.code, args.config_home, args.version, args.args,
+                                  voice_python=args.runtime_python, sources=args.sources)
+            print("new" if new else "existing")
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"Phosphor: {error}\n")
 
