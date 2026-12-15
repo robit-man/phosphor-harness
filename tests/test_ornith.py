@@ -511,6 +511,29 @@ class OrnithTests(unittest.TestCase):
                 model.complete_turn([{"role": "user", "content": ""}], media=AudioTurn(b""),
                                     audio_index=0, max_new_tokens=64, cancelled=Event())
 
+    def test_passive_audio_does_not_become_part_of_the_spoken_request(self):
+        payloads = []
+        replies = iter([
+            completion(content="<speech_transcript>How are you?</speech_transcript>"
+                               "<audio_observation>A fan and a door shutting.</audio_observation>"),
+            completion(content="I'm ready to help."),
+        ])
+
+        def handler(request):
+            payloads.append(json.loads(request.content))
+            return next(replies)
+
+        audio = AudioTurn(b"\x01\x00" * 128)
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            result = model.complete_turn([{"role": "user", "content": ""}], media=audio,
+                                         audio_index=0, max_new_tokens=64, cancelled=Event())
+        self.assertEqual(result.text, "I'm ready to help.")
+        self.assertEqual(audio.audio_observation, "A fan and a door shutting.")
+        chat = payloads[-1]["messages"]
+        self.assertEqual(chat[-1]["content"], "How are you?")
+        self.assertNotIn(audio.audio_observation, json.dumps(chat))
+        self.assertNotIn("media perception encoder", json.dumps(chat))
+
     def test_malformed_transcription_is_retried_without_exposing_a_tool_catalog(self):
         requests = []
         responses = iter([

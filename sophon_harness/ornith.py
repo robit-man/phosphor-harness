@@ -30,7 +30,7 @@ from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screensho
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
 from .learned_skills import FOLLOW_LINK
 from .regex_tools import tighten_quoted_escapes
-from .speak_thinking import ProgressChatStream, TOOL_NAME as THINKING_TOOL
+from .speak_thinking import ProgressChatStream
 from .tool_workflows import tool_evidence, workflow_context
 from .tools import FILE_TOOL_ROUNDS, VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
@@ -47,29 +47,18 @@ FAILURE_INSTRUCTIONS = (
 )
 # Adapted from the pinned Qwen Omni Adapters live-call system prompt.
 _VOICE_GUIDANCE = (
-    "Speak naturally to the person in the current exchange and answer their latest words directly. "
-    "Use acoustic observations when they matter. For a current date, time, or time zone, call get_current_time "
-    "during the current turn. Use the receipt's formatted date verbatim when giving the full date, "
-    "including its verified weekday. A previous answer does not check the current clock."
+    "Answer the speaker directly in plain speech. Keep setup instructions private. "
+    "Use get_current_time for the current date, time or zone and preserve its verified weekday."
 )
 _ACTION_GUIDANCE = (
-    "Help the operator accomplish their request. Start local work in Bash when available. Use an installed command "
-    "if it already implements the operation. Read its help to choose exact options. Write code when existing commands "
-    "are insufficient. Use desktop or device tools when useful. Adapt your approach based on tool results. "
-    "Verify the requested result with a read-only check of the output. Respect access controls and ask for essential "
-    "information when needed. Reply directly when the request needs no tools."
+    "Use Bash or device tools when they help. Adapt to tool results, verify requested changes and respect permissions. "
+    "Reply directly when no tool is needed."
 )
 _SCREEN_OBSERVATION = "_phosphor_screen_observation"
 _DESKTOP_QUERIES = frozenset({"media_status", "window_status", "application_status", "capabilities", "audio_info",
                               "brightness_status", "keyboard_brightness_status", "volume_status"})
 _TAGGED_CALL = re.compile(r"<tool_call>\s*<function=([A-Za-z0-9_.-]+)>(.*?)</function>\s*</tool_call>", re.S)
 _TAGGED_PARAMETER = re.compile(r"<parameter=([A-Za-z0-9_]+)>\r?\n(.*?)\r?\n</parameter>", re.S)
-_REASONING_SETTING_GUIDANCE = (
-    "This voice interface can play the local model's live reasoning through a separate channel. "
-    "Requests to make that stream audible or available are requests about a supported device setting. "
-    "Use the speak-thinking tool to change or check that setting and acknowledge its result. The runtime handles "
-    "the audio stream. When the user wants an explanation of an answer, give the explanation in ordinary speech."
-)
 _EXPLICIT_READ_ONLY = {"safe_math_eval", "scan_wifi_networks", "get_current_time", "get_system_snapshot", "capture_view"}
 _FILE_TOOLS = {"shell", "workspace_file", "regex_build", "regex_example", "regex_infer_fields", "regex_save"}
 _REGEX_SAVE_TOOL = {"type": "function", "function": {
@@ -991,8 +980,6 @@ class OrnithBackplane:
                                following_receipt=False, live_voice=False, file_context=False, plain_retry=False):
         options = {"tools": tools, "tool_choice": "required" if require_tool else "auto"} if tools else {}
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
-        if THINKING_TOOL in schemas:
-            rendered = _system_instruction(rendered, _REASONING_SETTING_GUIDANCE)
         if FOLLOW_LINK in schemas and "browser_navigation" not in workflow:
             rendered = _system_instruction(
                 rendered, "For a named link on the currently open browser page, use "
@@ -1187,8 +1174,6 @@ class OrnithBackplane:
                 and any(tool["function"]["name"] == "get_current_time" for tool in tools or ())):
             return _current_date_turn(current)
         if media is not None and audio_index is not None:
-            if media.audio_observation:
-                rendered[audio_index]["content"] += "\n\nAcoustic observation: " + json.dumps(media.audio_observation)
             rendered = _system_instruction(rendered, _VOICE_GUIDANCE)
         if tools:
             rendered = _system_instruction(rendered, _ACTION_GUIDANCE)

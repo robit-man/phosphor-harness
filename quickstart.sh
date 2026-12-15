@@ -280,13 +280,6 @@ if [[ -z "$tools_python" ]]; then
     fi
 fi
 tools_python=$(command -v "$tools_python") || fail "tool Python is missing"
-if [[ -n "$weights" ]]; then
-    weights=$(realpath "$weights")
-    "$tools_python" "$here/scripts/fetch_phosphor.py" "$weights" --verify-only
-else
-    weights=$root/weights
-    "$tools_python" "$here/scripts/fetch_phosphor.py" "$weights"
-fi
 
 jetson_torch_ok() {
     local env_python=$1
@@ -300,6 +293,7 @@ voice_ready=
 if [[ -z "$voice_python" ]]; then
     voice_env=$root/voice
     case "$jetson_torch_source" in
+        cu132) voice_env=$root/voice-cu132-$python_tag-$jetson_sm ;;
         cu130) [[ "$python_tag" == cp312 ]] && voice_env=$root/voice-cu130 || voice_env=$root/voice-cu130-$python_tag ;;
         cu126) voice_env=$root/voice-cu126-$python_tag ;;
         system) voice_env=$root/voice-system-$python_tag-${jetson_driver:0:2}-$jetson_sm ;;
@@ -333,7 +327,18 @@ if [[ -z "$voice_python" ]]; then
         fi
 
         if (( ${#jetson_args[@]} )); then
-            if [[ "$jetson_torch_source" == cu126 || "$jetson_torch_source" == cu130 ]]; then
+            if [[ "$jetson_torch_source" == cu132 ]]; then
+                if ! jetson_torch_ok "$voice_python" 2>/dev/null ||
+                        ! "$voice_python" -c 'import torch, sys; assert str(torch.__version__) == sys.argv[1]' "$torch_wheel" 2>/dev/null; then
+                    "$voice_python" -m pip install --index-url https://download.pytorch.org/whl/cu132 "torch==$torch_wheel"
+                fi
+                jetson_torch_ok "$voice_python" ||
+                    fail "the CUDA 13.2 PyTorch build cannot execute on this Orin GPU"
+                if [[ -z "$talker_python" ]] && ! jetson_torch_ok "$voice_python" --require-audio 2>/dev/null; then
+                    "$voice_python" -m pip install --index-url https://download.pytorch.org/whl/cu132 \
+                        "torch==$torch_wheel" "torchaudio==2.11.1+cu132"
+                fi
+            elif [[ "$jetson_torch_source" == cu126 || "$jetson_torch_source" == cu130 ]]; then
                 if ! jetson_torch_ok "$voice_python" "${voice_probe_args[@]}" 2>/dev/null; then
                     "$voice_python" -m pip install --force-reinstall \
                         --index-url "https://download.pytorch.org/whl/$jetson_torch_source" \
@@ -371,6 +376,7 @@ PY
             "$voice_python" -m pip install --no-deps 'x-transformers==2.31.7' 'torch-einops-utils==0.2.10'
             "$voice_python" -m pip install einx loguru packaging
             if [[ -z "$talker_python" && "$jetson_torch_source" != cu126 && "$jetson_torch_source" != cu130 ]] &&
+                    [[ "$jetson_torch_source" != cu132 ]] &&
                     ! jetson_torch_ok "$voice_python" --require-audio 2>/dev/null; then
                 torch_version=$("$voice_python" -c 'import re,torch; print(re.match(r"\d+\.\d+\.\d+",torch.__version__)[0])')
                 "$voice_python" -m pip install 'wheel==0.45.1' 'ninja==1.11.1.4'
@@ -396,9 +402,18 @@ talker_python=$(command -v "${talker_python:-$voice_python}") || fail "Talker Py
 "$talker_python" -c 'import torch, torchaudio, aiohttp, librosa, x_transformers, einops, transformers; assert torch.version.cuda' ||
     fail "the Talker Python needs CUDA PyTorch and matching torchaudio"
 if (( ${#jetson_args[@]} )); then
+    jetson_torch_ok "$voice_python" || fail "the voice Python needs working Jetson CUDA PyTorch"
     jetson_torch_ok "$talker_python" --require-audio || fail "the Talker Python needs working Jetson CUDA PyTorch and TorchAudio"
 fi
 if [[ -n "$voice_ready" ]]; then touch "$voice_ready"; fi
+
+if [[ -n "$weights" ]]; then
+    weights=$(realpath "$weights")
+    "$tools_python" "$here/scripts/fetch_phosphor.py" "$weights" --verify-only
+else
+    weights=$root/weights
+    "$tools_python" "$here/scripts/fetch_phosphor.py" "$weights"
+fi
 
 if [[ -z "$llama" ]]; then
     vendor_dir=$sources/llama_cpp

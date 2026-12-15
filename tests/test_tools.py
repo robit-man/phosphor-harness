@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 import httpx
 
-from sophon_harness.tools import PortalTools, active_tools
+from sophon_harness.tools import PortalTools, TURN_AUDIO_OBSERVATION, active_tools
 
 
 def definition(name):
@@ -22,6 +22,32 @@ def definition(name):
 
 
 class ToolTests(unittest.TestCase):
+    def test_voice_turn_can_observe_current_non_speech_without_another_microphone_read(self):
+        from training_suite.models.native_turn import NativeToolCall
+
+        def handler(request):
+            self.assertEqual(request.method, "GET")
+            return httpx.Response(200, json={"tools": [definition("tool_search")]})
+
+        def turn(_messages, *, dispatch, tools, media=None, **_):
+            exposed = {tool["function"]["name"] for tool in tools}
+            self.assertEqual(TURN_AUDIO_OBSERVATION in exposed, media is not None)
+            if media is not None:
+                yield dispatch(NativeToolCall("audio", TURN_AUDIO_OBSERVATION, {}), Event())
+
+        runtime = SimpleNamespace(backplane=object(), run_committed_turn=turn)
+        messages = [{"role": "user", "content": "What was that sound?"}]
+        with TemporaryDirectory() as directory:
+            token = Path(directory) / "token"
+            token.write_text("a" * 32)
+            token.chmod(0o600)
+            with PortalTools("http://127.0.0.1:18214", token, transport=httpx.MockTransport(handler)) as tools:
+                self.assertEqual(list(tools.run_committed_turn(runtime, messages)), [])
+                result, = tools.run_committed_turn(runtime, messages,
+                    media=SimpleNamespace(audio_observation="A door closing.", user_text=messages[0]["content"]))
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.data, {"non_speech_sounds": "A door closing.", "scope": "current voice turn"})
+
     def test_zip_workspace_operation_uses_the_adapter_and_preserves_existing_archives(self):
         commands = []
 

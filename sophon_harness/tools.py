@@ -26,11 +26,18 @@ from .wifi import WIFI_SCAN_TOOL, wifi_observation
 from .computer import COMPUTER_TOOL, display_available, run_computer
 from .workspace_zip import MAX_MEMBERS
 
+TURN_AUDIO_OBSERVATION = "observe_turn_audio"
+TURN_AUDIO_TOOL = {"type": "function", "function": {
+    "name": TURN_AUDIO_OBSERVATION,
+    "description": "Read non-speech sound evidence from the current voice turn when the speaker asks about a sound.",
+    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+}}
+
 CORE_TOOLS = (
     "shell", "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
     "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
     "browser_interact", "scan_bluetooth_devices", FOLLOW_LINK,
-    THINKING_TOOL, "computer", "desktop_controls", "workspace_file", "file_locations",
+    THINKING_TOOL, "computer", "desktop_controls", "workspace_file", "file_locations", TURN_AUDIO_OBSERVATION,
 )
 # None leaves native tool use unbounded: a turn ends when the model answers or is cancelled.
 VOICE_TOOL_ROUNDS = None
@@ -710,6 +717,9 @@ class PortalTools:
         observe = getattr(runtime.backplane, "observe_camera", None)
         media = options.get("media")
         cancelled = options.get("cancelled")
+        definitions = self.definitions
+        if hasattr(media, "audio_observation"):
+            definitions = [*definitions, TURN_AUDIO_TOOL]
         browser_learning = BrowserLearningTurn(self._browser, self.skills)
         if options.get("language", "en") == "en" and hasattr(media, "grounded_task"):
             from .grounded_tasks import GroundedTask
@@ -718,6 +728,13 @@ class PortalTools:
 
         def dispatch(call, cancelled):
             request = getattr(media, "user_text", None) or messages[-1].get("content", "")
+            if call.name == TURN_AUDIO_OBSERVATION:
+                if cancelled.is_set():
+                    return NativeToolResult(call, "cancelled", None)
+                return NativeToolResult(call, "ok", {
+                    "non_speech_sounds": getattr(media, "audio_observation", "")[:OBSERVATION_LIMIT],
+                    "scope": "current voice turn",
+                })
             if call.name == "computer" and call.arguments.get("action") == "locate_control":
                 if cancelled.is_set():
                     return NativeToolResult(call, "cancelled", None)
@@ -759,7 +776,7 @@ class PortalTools:
 
         settled = False
         for event in runtime.run_committed_turn(
-            messages, tools=self.definitions, dispatch=dispatch, **options,
+            messages, tools=definitions, dispatch=dispatch, **options,
         ):
             if isinstance(event, NativeAssistantTurn) and event.text and not event.calls:
                 settled = True

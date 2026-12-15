@@ -26,6 +26,7 @@ VENDOR_WHEELS = {
     "v60": "torch-2.4.0a0+07cecf4168.nv24.05.14710581-cp310-cp310-linux_aarch64.whl",
     "v61": "torch-2.5.0a0+872d972e41.nv24.08.17622132-cp310-cp310-linux_aarch64.whl",
 }
+ORIN_CUDA_132_TORCH = "2.13.0+cu132"
 
 
 def cuda_gpu():
@@ -58,12 +59,17 @@ def select_runtime(l4t, gpu, python_version, libc):
     version = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", l4t)
     branch, minor = map(int, version.groups()) if version else (0, 0)
     portable_wheel = (3, 10) <= python_version <= (3, 12) and libc >= (2, 28)
-    if gpu.driver >= 13000 and portable_wheel:
-        return Runtime("cu130")
     # These NVIDIA builds have a Python 3.10 ABI and target the Orin CUDA 12 stack.
     if branch == 36 and minor >= 3 and gpu.driver >= 12020 and (gpu.major, gpu.minor) == (8, 7) and python_version == (3, 10):
         source = "v60" if minor == 3 else "v61"
         return Runtime(source, VENDOR_WHEELS[source])
+    if (gpu.major, gpu.minor) == (8, 7) and gpu.driver >= 13000:
+        # The portable cu130 torch build excludes Orin even though CUDA discovery succeeds.
+        if gpu.driver >= 13020 and portable_wheel:
+            return Runtime("cu132", ORIN_CUDA_132_TORCH)
+        return Runtime("system")
+    if gpu.driver >= 13000 and portable_wheel:
+        return Runtime("cu130")
     if gpu.driver >= 12060 and gpu.major < 10 and portable_wheel:
         return Runtime("cu126")
     # Custom distributions and future releases can provide a working system runtime.
@@ -78,19 +84,28 @@ def verify_torch(architecture, require_audio=False):
     expected = tuple(map(int, architecture.split(".")))
     if torch.cuda.get_device_capability(0) != expected:
         raise RuntimeError(f"PyTorch is using a different CUDA device than the selected compute capability {architecture}")
-    if (torch.ones(1, device="cuda", dtype=torch.float16) + 1).item() != 2:
-        raise RuntimeError("the CUDA float16 kernel check failed")
-    # Sophon uses BF16 matrix multiplies. A wheel can expose CUDA and run a
-    # pointwise kernel while its math libraries lack support for the device.
-    block = torch.ones((16, 16), device="cuda", dtype=torch.bfloat16)
-    if (block @ block)[0, 0].item() != 16:
-        raise RuntimeError("the CUDA bfloat16 matrix multiplication check failed")
+    try:
+        if (torch.ones(1, device="cuda", dtype=torch.float16) + 1).item() != 2:
+            raise RuntimeError("the CUDA float16 kernel check failed")
+        # Sophon uses BF16 matrix multiplication. Device discovery and a simple
+        # kernel can still succeed with incompatible math libraries.
+        block = torch.ones((16, 16), device="cuda", dtype=torch.bfloat16)
+        if (block @ block)[0, 0].item() != 16:
+            raise RuntimeError("the CUDA bfloat16 matrix multiplication check failed")
+    except RuntimeError as error:
+        builds = ", ".join(torch.cuda.get_arch_list()) or "none reported"
+        raise RuntimeError(f"PyTorch {torch.__version__} cannot execute on SM {architecture} "
+                           f"(compiled targets: {builds}): {error}") from error
     if require_audio:
         import torchaudio
 
         resampled = torchaudio.functional.resample(torch.zeros(128), 24000, 16000)
         if resampled.numel() != 86:
             raise RuntimeError("the selected TorchAudio build failed the resampling check")
+        mel = torchaudio.transforms.MelSpectrogram(sample_rate=24000, n_fft=128, n_mels=16).to("cuda")
+        spectrum = mel(torch.zeros(512, device="cuda"))
+        if spectrum.shape[-2] != 16 or not torch.isfinite(spectrum).all().item():
+            raise RuntimeError("the selected TorchAudio build failed the CUDA mel-spectrogram check")
 
 
 def main():
