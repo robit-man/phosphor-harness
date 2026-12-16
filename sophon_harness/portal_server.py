@@ -222,7 +222,7 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         if path not in {"/api/tools", "/api/status", "/api/voice/camera-qr",
                         "/api/harness/attachments", "/api/harness/location", "/api/harness/camera",
                         "/api/harness/terminal-password", "/api/harness/memory", "/api/harness/memory/recall",
-                        "/api/harness/speak-thinking"} and not path.startswith(
+                        "/api/harness/speak-thinking", "/api/harness/voices"} and not path.startswith(
             ("/api/tools/", "/api/mcp/servers", "/api/files/")
         ):
             abort(404)
