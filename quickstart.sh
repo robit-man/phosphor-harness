@@ -264,6 +264,8 @@ runtime_version=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1
 code=$root/releases/$runtime_version
 mkdir -p "$code/sophon_harness" "$code/scripts" "$state"
 cp "$here"/sophon_harness/*.py "$code/sophon_harness/"
+mkdir -p "$code/sophon_harness/voice_presets"
+cp "$here"/sophon_harness/voice_presets/*.safetensors "$code/sophon_harness/voice_presets/"
 cp "$here/scripts/supervise_service.sh" "$here/scripts/run_service.sh" "$here/scripts/context_size.py" \
     "$here/scripts/fetch_phosphor.py" "$here/scripts/jetson_runtime.py" "$here/scripts/phosphor-weights.sha256" "$code/scripts/"
 cp "$here/ornith-profile.example.json" "$code/"

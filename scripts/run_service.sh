@@ -107,8 +107,8 @@ elif [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} == 1 && "$use_broker" != yes ]]; then
     "$voice_python" "$memory_tool" --host-preflight
 fi
 start "$voice_python" "$memory_tool" --watch-supervisor "$$"
-start "$talker_python" -m sophon_harness.talker --source "$sources/sophon_realtime" \
-    --speech-weights "$weights/speech" "${jetson_args[@]}"
+PYTHONPATH="$sources/fine_tuning_suite:$PYTHONPATH" start "$talker_python" -m sophon_harness.talker \
+    --source "$sources/sophon_realtime" --speech-weights "$weights/speech" --voice-state "$state" "${jetson_args[@]}"
 talker_pid=${pids[-1]}
 ready http://127.0.0.1:18213/health "$talker_pid"
 model=$weights/backplane/model-q4_k_m.gguf
@@ -176,7 +176,9 @@ context=$(curl -fsS --max-time 5 http://127.0.0.1:18215/props | "$voice_python" 
 printf 'Phosphor context size: %s tokens, placement %s\n' "$context" "$placement"
 start "$tools_python" -m sophon_harness.portal_server \
     --adapters "$sources/qwen_omni_adapters" --state "$state" --workspace "$state/workspace" \
-    --backplane-url http://127.0.0.1:18215 --backplane-context "$context" "${camera[@]}" "${memory_args[@]}"
+    --backplane-url http://127.0.0.1:18215 --backplane-context "$context" \
+    --voice-python "$voice_python" --voice-suite "$sources/fine_tuning_suite" \
+    --voice-upstream "$sources/sophon_realtime" --voice-model "$weights/speech" "${camera[@]}" "${memory_args[@]}"
 ready http://127.0.0.1:18214/api/status "${pids[-1]}" 401
 audio_devices=()
 if [[ -n "$microphone" ]]; then audio_devices+=(--source "$microphone"); fi

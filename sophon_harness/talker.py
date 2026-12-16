@@ -63,6 +63,7 @@ def main() -> None:
     parser.add_argument("--memory-mib", type=int)
     parser.add_argument("--orin", action="store_true")
     parser.add_argument("--unified-memory", action="store_true")
+    parser.add_argument("--voice-state", type=Path, help="Use managed local voice presets")
     args = parser.parse_args()
     speech_weights = args.speech_weights.resolve()
     base_config = speech_weights / "base/config.json"
@@ -111,8 +112,14 @@ def main() -> None:
         return run_app(*app_args, **app_kwargs)
 
     web.run_app = start_on_loopback
-    sys.argv = [str(entry), "--port", str(args.port)]
-    runpy.run_path(str(entry), run_name="__main__")
+    if args.voice_state is not None:
+        from training_suite.sophon_voice_profiles import _launch
+        from .voice_sources import VoiceSources
+
+        _launch(entry.parent, speech_weights, VoiceSources(args.voice_state), args.port)
+    else:
+        sys.argv = [str(entry), "--port", str(args.port)]
+        runpy.run_path(str(entry), run_name="__main__")
 
 
 if __name__ == "__main__":

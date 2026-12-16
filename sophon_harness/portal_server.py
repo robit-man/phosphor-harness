@@ -81,7 +81,7 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
              camera_devices: tuple[str, ...] = (), helper_url: str | None = None,
              episodic_memory: bool = False, episodic_root: Path | None = None,
              episodic_embeddings_cpu: bool = False, host_cameras=None, backplane_url: str | None = None,
-             dreaming_root: Path | None = None, backplane_context: int = 8192):
+             dreaming_root: Path | None = None, backplane_context: int = 8192, voice_enrollment=None):
     sys.path.insert(0, str(checkout))
     sys.path.insert(0, str(checkout / "src"))
     from flask import abort, jsonify, request
@@ -226,6 +226,11 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
             ("/api/tools/", "/api/mcp/servers", "/api/files/")
         ):
             abort(404)
+
+    if voice_enrollment is not None:
+        from .voice_source_api import register_voice_sources
+
+        register_voice_sources(app, state, token, **voice_enrollment)
 
     @app.post("/api/harness/attachments")
     def attach_document():
@@ -407,7 +412,13 @@ def main() -> None:
     parser.add_argument("--dreaming-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--backplane-context", type=int, default=8192, help=argparse.SUPPRESS)
     parser.add_argument("--backplane-url", help="Reuse the resident llama-server for adapter helper requests")
+    for field in ("voice-python", "voice-suite", "voice-upstream", "voice-model"):
+        parser.add_argument(f"--{field}", type=Path)
     args = parser.parse_args()
+    enrollment = {"python": args.voice_python, "suite": args.voice_suite,
+                  "upstream": args.voice_upstream, "model": args.voice_model}
+    if any(enrollment.values()) and not all(enrollment.values()):
+        parser.error("Voice enrollment requires Python, Fine-Tuning Suite, Sophon and the speech weights.")
     if args.camera_device and not args.camera:
         parser.error("--camera-device requires --camera")
     if (args.episodic_memory_root or args.episodic_embeddings_cpu) and not args.episodic_memory:
@@ -421,7 +432,8 @@ def main() -> None:
                    helper_url=args.helper_url, episodic_memory=args.episodic_memory,
                    episodic_root=args.episodic_memory_root, episodic_embeddings_cpu=args.episodic_embeddings_cpu,
                    backplane_url=args.backplane_url, dreaming_root=args.dreaming_root,
-                   backplane_context=args.backplane_context)
+                   backplane_context=args.backplane_context,
+                   voice_enrollment=enrollment if all(enrollment.values()) else None)
     print(f"Qwen Omni tool API listening at 127.0.0.1:{args.port}", flush=True)
     serve(app, host="127.0.0.1", port=args.port, threads=4)
 

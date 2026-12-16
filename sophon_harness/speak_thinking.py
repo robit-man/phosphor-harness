@@ -158,6 +158,8 @@ class LiveReasoningSpeech:
         from training_suite.sophon_speech import SophonSpeechError
 
         language = language.lower().split("-")[0]
+        if hasattr(speech, "for_language"):
+            speech = speech.for_language(language)
         try:
             with speech.connect() as socket:
                 voice = speech.voice or f"brand_{language}"

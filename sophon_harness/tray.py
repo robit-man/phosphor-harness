@@ -1,6 +1,10 @@
 """Desktop controls for the Phosphor user service."""
 
+import json
 from pathlib import Path
+from uuid import uuid4
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
 import subprocess
 import sys
 from threading import Thread
@@ -20,6 +24,7 @@ from desktop_dialogs import DesktopDialogs
 from tray_icon import BlockIcon, STATES
 
 from reasoning import LEVELS, read_reasoning, write_reasoning
+from voice_sources import MAX_UPLOAD, SUFFIXES, VoiceSources
 from control import MODELS, SERVICE, TIMER, UPDATE, change_selection, read_json, read_status, settings, systemctl
 
 
@@ -61,6 +66,13 @@ class Tray(DesktopDialogs):
         self.menu.append(Gtk.SeparatorMenuItem())
         self.item(self.menu, "Audio settings…", self.audio_settings)
         self.item(self.menu, "Test voice…", self.test_voice)
+        self.voice_sources = VoiceSources(self.root / "state")
+        self.voice_item = self.item(self.menu, "Voice source")
+        self.voice_menu = Gtk.Menu()
+        self.voice_item.set_submenu(self.voice_menu)
+        self.voice_signature = None
+        self.menu_model = "phosphor"
+        self.show_voice_sources()
         self.item(self.menu, "Conversation settings…", self.conversation_settings)
         self.item(self.menu, "Memory and dreaming…", self.memory_settings)
         self.item(self.menu, "Personality…", self.personality_settings)
@@ -109,7 +121,7 @@ class Tray(DesktopDialogs):
             return (
                 self.read_units(), settings(self.root),
                 read_json(self.root / "installed.json", {}).get("version", ""),
-                (self.root / "state/voice.ready").is_file(),
+                (self.root / "state/voice.ready").is_file(), self.voice_sources.views(),
             )
 
         def done(snapshot, error):
@@ -135,7 +147,7 @@ class Tray(DesktopDialogs):
                 self.restart.set_sensitive(False)
                 self.login.set_sensitive(False)
                 return
-            units, configuration, version, ready = snapshot
+            units, configuration, version, ready, voice_sources = snapshot
             service, timer, update = (units.get(unit, {}) for unit in (SERVICE, TIMER, UPDATE))
             active = service.get("ActiveState", "inactive")
             self.running = active in {"active", "activating", "reloading"}
@@ -158,6 +170,8 @@ class Tray(DesktopDialogs):
             self.set_label(self.update, "Updating Phosphor…" if updating else "Check for updates now")
             self.update.set_sensitive(not updating)
             model = configuration.get("model", "phosphor")
+            self.menu_model = model
+            self.show_voice_sources(voice_sources, ready=ready)
             for candidate, item in self.models.items():
                 self.set_label(item, f"{'●' if model == candidate else '○'} {MODELS[candidate]}")
             self.models["prism"].set_sensitive(bool(configuration.get("prism")))
@@ -219,6 +233,73 @@ class Tray(DesktopDialogs):
         except OSError as error:
             self.show_text("Phosphor could not save the reasoning level", str(error))
         self.show_reasoning()
+
+    def show_voice_sources(self, sources=None, *, ready=False):
+        if sources is None:
+            sources = self.voice_sources.views()
+        available = self.menu_model == "phosphor"
+        self.voice_item.set_sensitive(available)
+        signature = (sources, ready)
+        if self.voice_signature == signature:
+            return
+        self.voice_signature = signature
+        for item in self.voice_menu.get_children():
+            self.voice_menu.remove(item)
+        for voice in sources["presets"]:
+            selected = voice["id"] == sources["active"]
+            if selected:
+                self.set_label(self.voice_item, f'Voice source · {voice["label"]}')
+            self.item(self.voice_menu, f'{"●" if selected else "○"} {voice["label"]}',
+                      lambda selected_id=voice["id"]: self.apply(self.voice_sources.select, selected_id))
+        self.voice_menu.append(Gtk.SeparatorMenuItem())
+        self.item(self.voice_menu, "Import voice clip…", self.choose_voice_clip).set_sensitive(ready)
+        self.voice_menu.show_all()
+
+    def choose_voice_clip(self):
+        dialog = Gtk.FileChooserDialog(title="Import voice clip", action=Gtk.FileChooserAction.OPEN)
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Import", Gtk.ResponseType.ACCEPT)
+        filter_audio = Gtk.FileFilter()
+        filter_audio.set_name("Audio clips")
+        for suffix in SUFFIXES:
+            filter_audio.add_pattern(f"*{suffix}")
+            filter_audio.add_pattern(f"*{suffix.upper()}")
+        dialog.add_filter(filter_audio)
+        dialog.set_extra_widget(Gtk.Label(label="Choose at least five seconds of speech you have permission to clone."))
+        dialog.show_all()
+
+        def finish(widget, response):
+            filename = widget.get_filename() if response == Gtk.ResponseType.ACCEPT else None
+            widget.destroy()
+            if filename:
+                self.apply(self.upload_voice_clip, Path(filename))
+                self.set_label(self.voice_item, "Preparing voice clip…")
+
+        dialog.connect("response", finish)
+
+    def upload_voice_clip(self, path):
+        with path.open("rb") as stream:
+            clip = stream.read(MAX_UPLOAD + 1)
+        if not clip or len(clip) > MAX_UPLOAD:
+            raise ValueError("Choose an audio file up to 50 MiB.")
+        token = (self.root / "state/portal.token").read_text().strip()
+        filename = "".join(char for char in path.name if char.isprintable() and char not in '"\\')
+        boundary = uuid4().hex
+        prefix = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+                  "Content-Type: application/octet-stream\r\n\r\n")
+        request = Request("http://127.0.0.1:18214/api/harness/voices", method="POST",
+                          data=prefix.encode() + clip + f"\r\n--{boundary}--\r\n".encode(),
+                          headers={"Authorization": f"Bearer {token}",
+                                   "Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with build_opener(ProxyHandler({})).open(request, timeout=480) as response:
+                if response.status != 201:
+                    raise ValueError("Phosphor did not confirm the imported voice.")
+        except HTTPError as error:
+            try:
+                detail = json.load(error).get("error")
+            except (ValueError, OSError):
+                detail = None
+            raise ValueError(detail or "Phosphor could not import the voice clip.") from error
 
     def choose_model(self, model):
         self.apply(change_selection, self.root, model=model)

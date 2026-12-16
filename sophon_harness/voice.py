@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from copy import copy
 import hashlib
 import inspect
 import json
@@ -32,6 +33,7 @@ from .speak_thinking import start_reasoning_player
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE, spoken_password
 from .tools import VOICE_TOOL_ROUNDS, PortalTools, active_tools
 from .voice_activity import publish_activity
+from .voice_sources import DEFAULT, VoiceSources
 
 RATE = 16_000
 FRAME = 512
@@ -344,10 +346,31 @@ def start(args):
     run_voice(args, profile, backplane, embed, metadata)
 
 
+class ManagedSpeech(SophonSpeech):
+    """Take a consistent voice selection before opening each speech stream."""
+
+    def __init__(self, url, voice, state):
+        super().__init__(url, voice=voice)
+        self.sources = VoiceSources(state)
+
+    def for_language(self, language):
+        stream = copy(self)
+        selected = self.sources.selected()
+        if selected != DEFAULT and language.lower().split("-")[0] == "en":
+            stream.voice = selected
+        return stream
+
+    def _stream_frames(self, text, language, cancelled, *, final_text=None):
+        stream = self.for_language(language)
+        return super(ManagedSpeech, stream)._stream_frames(text, language, cancelled, final_text=final_text)
+
+
 def run_voice(args, profile, backplane, embed, metadata):
     root = getattr(args, "preferences_root", None)
     profile = voice_profile(root, profile)
-    runtime = NativeTurnRuntime(backplane, SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice")))
+    speech = (ManagedSpeech(profile["speech_worker_url"], profile.get("voice"), root / "state")
+              if root is not None else SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice")))
+    runtime = NativeTurnRuntime(backplane, speech)
     replay_history = deque(maxlen=6)
     with PortalTools(args.tools_url, args.token_file, tool_timeout_s=profile.get("tool_timeout_s", 20)) as tools:
         log(event="voice_ready", catalog_size=len(tools.definitions), **metadata)

@@ -1,6 +1,6 @@
 {
   "name": "phosphor-harness",
-  "version": "0.4.45",
+  "version": "0.4.46",
   "description": "Local multimodal voice, vision and tool harness for Phosphor",
   "license": "Apache-2.0",
   "repository": {
@@ -30,6 +30,8 @@
     "scripts/llama-cpu-projector-mmap.patch",
     "scripts/phosphor-weights.sha256",
     "sophon_harness/*.py",
+    "sophon_harness/voice_presets/*.safetensors",
+    "sophon_harness/voice_presets/README.md",
     "pyproject.toml",
     "sources.lock.json",
     "requirements-orin-voice.txt",
