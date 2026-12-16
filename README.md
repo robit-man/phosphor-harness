@@ -201,7 +201,7 @@ For English audio turns, the 9B backplane can extract an ordered list of visible
 
 On Jetson, the runtime checks host and service memory before warming the Talker. It then sizes the backplane from remaining unified memory, the installed model and projector, and the requested context. When a device-resident backplane exceeds that budget, it can use the same text and vision models with CPU memory mapping. On discrete GPUs it checks host RAM and free VRAM separately and can place the context cache in host memory. Phosphor logs the selected plan and verifies the actual context on the running server. `--manual --context TOKENS` requests a fixed window subject to the same memory checks.
 
-The installer limits CUDA build concurrency to available host and cgroup memory. The local service monitors that headroom and stops its own workers under critical pressure. Systemd limits the service's memory and repeated failed starts. A fresh install enables login startup after a successful microphone readiness check.
+The installer limits CUDA build concurrency to available host and cgroup memory. Under critical pressure, the service releases its workers and retries with a 30- to 120-second delay. Recovery checks current memory again and caps automatic context at 8,192 tokens until the service is restarted. Explicit context settings are honored. Systemd limits the service's memory and repeated non-memory failures. A fresh install enables login startup after a successful microphone readiness check.
 
 The voice profile accepts `tool_timeout_s` for longer calls. A transport timeout may leave the outcome unknown, so verify command effects before requesting another execution.
 

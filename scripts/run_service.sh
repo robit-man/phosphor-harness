@@ -23,6 +23,10 @@ if [[ "$selected" == prism ]]; then
         --vad "$sources/sophon_realtime/e2e/config/silero_vad.onnx" \
         --ready "$state/voice.ready" --source "$microphone" --sink "$speaker"
 fi
+memory_tool="$(dirname "$0")/context_size.py"
+if [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} == 1 && "$use_broker" == yes && ${2:-} != --scoped ]]; then
+    "$voice_python" "$memory_tool" --host-preflight
+fi
 if [[ ${2:-} != --scoped ]]; then
     if [[ "$use_broker" == yes ]]; then
         docker gpu discover
@@ -33,7 +37,6 @@ if [[ ${2:-} != --scoped ]]; then
     export CUDA_VISIBLE_DEVICES="$gpu"
 fi
 
-memory_tool="$(dirname "$0")/context_size.py"
 pids=()
 cleanup() {
     unlink "$state/voice.ready" 2>/dev/null || :
@@ -100,6 +103,8 @@ mkdir -p "$state/workspace"
 if (( ${#jetson_args[@]} )); then
     export GGML_CUDA_DISABLE_GRAPHS=1
     "$voice_python" "$memory_tool" --talker-preflight "$weights/speech"
+elif [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} == 1 && "$use_broker" != yes ]]; then
+    "$voice_python" "$memory_tool" --host-preflight
 fi
 start "$voice_python" "$memory_tool" --watch-supervisor "$$"
 start "$talker_python" -m sophon_harness.talker --source "$sources/sophon_realtime" \
@@ -109,7 +114,11 @@ ready http://127.0.0.1:18213/health "$talker_pid"
 model=$weights/backplane/model-q4_k_m.gguf
 projector=$weights/backplane/mmproj-bf16.gguf
 context_args=()
-[[ "$context" == auto ]] || context_args=(--context "$context")
+if [[ "$context" != auto ]]; then
+    context_args=(--context "$context")
+elif [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} == 1 ]]; then
+    context_args=(--max-context 8192)
+fi
 if (( ${#jetson_args[@]} )); then
     memory_args_plan=(--unified-memory)
 else

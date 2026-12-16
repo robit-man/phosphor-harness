@@ -264,7 +264,7 @@ runtime_version=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1
 code=$root/releases/$runtime_version
 mkdir -p "$code/sophon_harness" "$code/scripts" "$state"
 cp "$here"/sophon_harness/*.py "$code/sophon_harness/"
-cp "$here/scripts/run_service.sh" "$here/scripts/context_size.py" \
+cp "$here/scripts/supervise_service.sh" "$here/scripts/run_service.sh" "$here/scripts/context_size.py" \
     "$here/scripts/fetch_phosphor.py" "$here/scripts/jetson_runtime.py" "$here/scripts/phosphor-weights.sha256" "$code/scripts/"
 cp "$here/ornith-profile.example.json" "$code/"
 profile=$(realpath "${profile:-$code/ornith-profile.example.json}")
@@ -457,6 +457,13 @@ fi
 config=$root/service.env
 unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 unit=$unit_dir/phosphor.service
+recover_pressure=no
+if [[ "$upgrade" == yes ]] &&
+        systemctl --user is-enabled --quiet phosphor.service &&
+        systemctl --user is-failed --quiet phosphor.service &&
+        [[ $(systemctl --user show phosphor.service --property=ExecMainStatus --value) == 75 ]]; then
+    recover_pressure=yes
+fi
 mkdir -p "$unit_dir"
 generated=$(mktemp "$root/service.env.XXXXXX")
 for key in code sources state profile microphone speaker channels channel context gpu use_broker \
@@ -484,10 +491,9 @@ StartLimitBurst=2
 
 [Service]
 Type=exec
-ExecStart=/bin/bash $(systemd_arg "$code/scripts/run_service.sh") $(systemd_arg "$config")
+ExecStart=/bin/bash $(systemd_arg "$code/scripts/supervise_service.sh") $(systemd_arg "$config")
 Restart=on-failure
 RestartSec=5
-RestartPreventExitStatus=75
 TimeoutStopSec=20
 MemoryMax=90%
 
@@ -507,7 +513,7 @@ if [[ "$changed" == yes ]]; then
     unlink "$state/voice.ready" 2>/dev/null || :
     systemctl --user try-restart phosphor.service
 fi
-if [[ "$upgrade" == no ]]; then
+if [[ "$upgrade" == no || "$recover_pressure" == yes ]]; then
     if systemctl --user is-failed --quiet phosphor.service; then
         systemctl --user reset-failed phosphor.service
     fi

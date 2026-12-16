@@ -2,7 +2,7 @@
 """Plan Phosphor's context and KV placement from current host and GPU headroom."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import signal
@@ -182,6 +182,8 @@ def main():
     parser.add_argument("--gpu", default="")
     parser.add_argument("--unified-memory", action="store_true")
     parser.add_argument("--context", type=int)
+    parser.add_argument("--max-context", type=int, choices=CONTEXT_TIERS)
+    parser.add_argument("--host-preflight", action="store_true")
     parser.add_argument("--talker-preflight", type=Path)
     parser.add_argument("--compile-jobs", type=int)
     parser.add_argument("--watch-supervisor", type=int)
@@ -197,25 +199,32 @@ def main():
                                f"Currently available: {host_free // MIB} MiB.")
         print(jobs)
         return
-    if args.talker_preflight:
-        required = talker_startup_bytes(args.talker_preflight) + HOST_MEMORY_RESERVE
+    if args.host_preflight or args.talker_preflight:
+        required = HOST_MEMORY_RESERVE
+        if args.talker_preflight:
+            required += talker_startup_bytes(args.talker_preflight)
         if host_free < required:
-            memory_unavailable(f"Sophon Talker needs approximately {required // MIB} MiB of available unified memory "
-                               f"including its reserve. The host and cgroup currently allow {host_free // MIB} MiB.")
+            memory_unavailable(f"Phosphor needs approximately {required // MIB} MiB of available host or unified "
+                               f"memory including its reserve. The host and cgroup currently allow {host_free // MIB} MiB.")
         return
     if args.model is None:
         print(select_orin_context(host_free // 1024))
         return
     try:
         model = read_model_memory(args.model, args.projector, args.gguf_path)
+    except (ImportError, OSError, KeyError, TypeError, ValueError) as error:
+        raise SystemExit(f"Phosphor could not read the backplane model metadata: {error}") from error
+    if args.max_context is not None:
+        model = replace(model, training_context=min(args.max_context, model.training_context))
+    try:
         if args.unified_memory:
             gpu_free = None
             plans = jetson_plans(host_free, model, args.context)
         else:
             gpu_free = free_gpu_bytes(args.gpu)
             plans = desktop_plans(host_free, gpu_free, model, args.context)
-    except (ImportError, OSError, KeyError, TypeError, ValueError) as error:
-        memory_unavailable(f"Phosphor could not measure memory or plan the backplane: {error}")
+    except ValueError as error:
+        memory_unavailable(f"Phosphor could not measure memory for the backplane: {error}")
     else:
         available = (f"{host_free // MIB} MiB unified memory" if gpu_free is None
                      else f"{host_free // MIB} MiB host, {gpu_free // MIB} MiB GPU")
