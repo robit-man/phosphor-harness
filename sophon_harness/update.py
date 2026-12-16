@@ -104,10 +104,12 @@ def service_active():
 def refresh_weights(root, current):
     helper = root / "current/scripts/fetch_phosphor.py"
     args = current["args"]
-    if "--weights" in args or not helper.is_file():
+    directory = root / "weights"
+    if not helper.is_file():
+        return
+    if "--weights" in args and Path(args[args.index("--weights") + 1]).resolve() != directory.resolve():
         return
     tools_python = args[args.index("--tools-python") + 1] if "--tools-python" in args else root / "tools/bin/python"
-    directory = root / "weights"
     with (root / "setup.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

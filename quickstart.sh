@@ -407,7 +407,7 @@ if (( ${#jetson_args[@]} )); then
 fi
 if [[ -n "$voice_ready" ]]; then touch "$voice_ready"; fi
 
-if [[ -n "$weights" ]]; then
+if [[ -n "$weights" && "$(realpath -m "$weights")" != "$(realpath -m "$root/weights")" ]]; then
     weights=$(realpath "$weights")
     "$tools_python" "$here/scripts/fetch_phosphor.py" "$weights" --verify-only
 else

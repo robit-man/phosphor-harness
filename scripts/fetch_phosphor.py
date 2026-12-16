@@ -164,10 +164,10 @@ def saved_digest(path, item, previous):
 
 @contextmanager
 def staged_weights(directory, size):
-    directory.parent.mkdir(parents=True, exist_ok=True)
-    if size and shutil.disk_usage(directory.parent).free < size + 1024 ** 3:
-        raise ValueError(f"Not enough disk space at {directory.parent} to download Phosphor.")
-    with TemporaryDirectory(dir=directory.parent, prefix=".phosphor-bundle-") as folder:
+    directory.mkdir(parents=True, exist_ok=True)
+    if size and shutil.disk_usage(directory).free < size + 1024 ** 3:
+        raise ValueError(f"Not enough disk space at {directory} to download Phosphor.")
+    with TemporaryDirectory(dir=directory, prefix=".phosphor-bundle-") as folder:
         yield Path(folder)
 
 

@@ -198,6 +198,21 @@ def test_package_upgrade_checks_weights_with_new_install_settings(tmp_path, monk
     assert checked == [(tmp_path, new)]
 
 
+@pytest.mark.parametrize("configured", ["weights", "alias", "custom"])
+def test_updater_recognizes_explicit_managed_weights(tmp_path, monkeypatch, configured):
+    helper = tmp_path / "current/scripts/fetch_phosphor.py"
+    helper.parent.mkdir(parents=True)
+    helper.touch()
+    (tmp_path / "weights").mkdir()
+    (tmp_path / "alias").symlink_to(tmp_path / "weights", target_is_directory=True)
+    commands = record_commands(monkeypatch, [])
+    update.refresh_weights(tmp_path, {"args": ["--weights", str(tmp_path / configured)]})
+    if configured == "custom":
+        assert not commands
+    else:
+        assert commands == [[str(tmp_path / "tools/bin/python"), str(helper), str(tmp_path / "weights"), "--refresh"]]
+
+
 @pytest.mark.parametrize("valid", [True, False])
 def test_tarball_404_retries_at_a_fresh_url_and_checks_integrity(tmp_path, monkeypatch, valid):
     (tmp_path / "installed.json").write_text('{"version":"0.4.21","args":[]}')
