@@ -1,6 +1,11 @@
+import signal
 import unittest
+from unittest.mock import patch
 
-from scripts.context_size import MIB, ModelMemory, available_host_bytes, desktop_plans, jetson_plans, select_orin_context
+from scripts.context_size import (
+    HOST_MEMORY_RESERVE, MIB, ModelMemory, available_host_bytes, compile_jobs, desktop_plans,
+    jetson_plans, select_orin_context, watch_host_memory,
+)
 
 
 class ContextSizingTests(unittest.TestCase):
@@ -48,3 +53,26 @@ def test_jetson_context_respects_one_shared_memory_budget_and_keeps_vision():
     assert jetson_plans(8000 * MIB, model, requested=4096) == [(4096, "cpu-mmap")]
     assert jetson_plans(8000 * MIB, model, requested=32_768) == []
     assert jetson_plans(4000 * MIB, model) == []
+
+
+def test_cuda_build_scales_to_current_host_memory():
+    assert compile_jobs(4_600 * MIB, 4) == 0
+    assert compile_jobs(4_608 * MIB, 4) == 1
+    assert compile_jobs(8_000 * MIB, 4) == 2
+    assert compile_jobs(30_000 * MIB, 2) == 2
+
+
+def test_requested_desktop_context_is_still_checked_against_memory():
+    model = ModelMemory(6900 * MIB, 1600 * MIB, 69_632, 262_144)
+    assert desktop_plans(1300 * MIB, 2000 * MIB, model, requested=8192) == []
+    assert all(tokens == 8192 for tokens, _ in desktop_plans(13_400 * MIB, 8400 * MIB, model, requested=8192))
+
+
+def test_live_memory_guard_notifies_only_its_supervisor_after_headroom_falls():
+    with patch("scripts.context_size.os.getppid", return_value=123), \
+            patch("scripts.context_size.available_host_bytes", side_effect=[HOST_MEMORY_RESERVE, 500 * MIB]), \
+            patch("scripts.context_size.time.sleep") as sleep, \
+            patch("scripts.context_size.os.kill") as notify:
+        watch_host_memory("/proc/meminfo", 123)
+    sleep.assert_called_once_with(0.5)
+    notify.assert_called_once_with(123, signal.SIGUSR1)

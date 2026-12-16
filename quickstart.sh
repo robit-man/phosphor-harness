@@ -432,6 +432,7 @@ if [[ -z "$llama" ]]; then
     if [[ ! -x "$llama" || ( -n "$jetson_build_marker" && ! -f "$jetson_build_marker" ) ]]; then
         jobs=$(nproc)
         if (( jobs > 4 )); then jobs=4; fi
+        jobs=$("$python" "$here/scripts/context_size.py" --compile-jobs "$jobs")
         headless_patch=$here/scripts/llama-headless-ui.patch
         if ! git -C "$vendor_dir" apply --reverse --check "$headless_patch" 2>/dev/null; then
             git -C "$vendor_dir" apply "$headless_patch" ||
@@ -478,12 +479,17 @@ cat > "$generated" <<UNIT
 [Unit]
 Description=Phosphor voice and tool harness
 After=pipewire-pulse.service pulseaudio.service
+StartLimitIntervalSec=30min
+StartLimitBurst=2
 
 [Service]
 Type=exec
 ExecStart=/bin/bash $(systemd_arg "$code/scripts/run_service.sh") $(systemd_arg "$config")
 Restart=on-failure
 RestartSec=5
+RestartPreventExitStatus=75
+TimeoutStopSec=20
+MemoryMax=90%
 
 [Install]
 WantedBy=default.target
@@ -502,12 +508,8 @@ if [[ "$changed" == yes ]]; then
     systemctl --user try-restart phosphor.service
 fi
 if [[ "$upgrade" == no ]]; then
-    systemctl --user enable --now phosphor.service
-    if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
-        # Close the setup lock descriptor in the long-running tray.
-        nohup /usr/bin/python3 "$root/current/sophon_harness/tray.py" "$root" \
-            9>&- </dev/null >>"$state/tray.log" 2>&1 &
-    fi
+    systemctl --user reset-failed phosphor.service
+    systemctl --user start phosphor.service
 elif ! systemctl --user is-active --quiet phosphor.service; then
     printf 'Phosphor %s installed.\n' "$runtime_version"
     exit 0
@@ -516,11 +518,20 @@ ready_attempts=780
 if (( ${#jetson_args[@]} )); then ready_attempts=1050; fi
 for ((attempt=0; attempt<ready_attempts; attempt++)); do
     if [[ -f "$state/voice.ready" ]] && systemctl --user is-active --quiet phosphor.service; then
+        if [[ "$upgrade" == no ]]; then
+            systemctl --user enable phosphor.service
+            if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+                # Close the setup lock descriptor in the long-running tray.
+                nohup /usr/bin/python3 "$root/current/sophon_harness/tray.py" "$root" \
+                    9>&- </dev/null >>"$state/tray.log" 2>&1 &
+            fi
+        fi
         printf 'Phosphor is listening. Speak into your microphone. Run phosphor logs to watch the service.\n'
         exit 0
     fi
     if systemctl --user is-failed --quiet phosphor.service; then break; fi
     sleep 1
 done
-journalctl --user-unit phosphor.service -n 30 --no-pager >&2
+if [[ "$upgrade" == no ]]; then systemctl --user stop phosphor.service; fi
+journalctl --user-unit phosphor.service -n 30 --no-pager >&2 || :
 fail "the voice service did not reach microphone readiness. Run phosphor logs for details."

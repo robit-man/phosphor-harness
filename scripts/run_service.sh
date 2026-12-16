@@ -33,9 +33,7 @@ if [[ ${2:-} != --scoped ]]; then
     export CUDA_VISIBLE_DEVICES="$gpu"
 fi
 
-auto_desktop=no
 memory_tool="$(dirname "$0")/context_size.py"
-if [[ "$context" == auto ]] && (( ${#jetson_args[@]} == 0 )); then auto_desktop=yes; fi
 pids=()
 cleanup() {
     unlink "$state/voice.ready" 2>/dev/null || :
@@ -44,6 +42,11 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT HUP
+stop_for_memory() {
+    for pid in "${pids[@]}"; do kill -KILL "$pid" 2>/dev/null || :; done
+    exit 75
+}
+trap stop_for_memory USR1
 
 unlink "$state/voice.ready" 2>/dev/null || :
 start() {
@@ -98,25 +101,23 @@ if (( ${#jetson_args[@]} )); then
     export GGML_CUDA_DISABLE_GRAPHS=1
     "$voice_python" "$memory_tool" --talker-preflight "$weights/speech"
 fi
+start "$voice_python" "$memory_tool" --watch-supervisor "$$"
 start "$talker_python" -m sophon_harness.talker --source "$sources/sophon_realtime" \
     --speech-weights "$weights/speech" "${jetson_args[@]}"
 talker_pid=${pids[-1]}
 ready http://127.0.0.1:18213/health "$talker_pid"
 model=$weights/backplane/model-q4_k_m.gguf
 projector=$weights/backplane/mmproj-bf16.gguf
+context_args=()
+[[ "$context" == auto ]] || context_args=(--context "$context")
 if (( ${#jetson_args[@]} )); then
-    context_args=()
-    [[ "$context" == auto ]] || context_args=(--context "$context")
-    plan_text=$("$voice_python" "$memory_tool" --unified-memory --model "$model" --projector "$projector" \
-        --gguf-path "$sources/llama_cpp/gguf-py" "${context_args[@]}")
-    mapfile -t plans <<< "$plan_text"
-elif [[ "$auto_desktop" == yes ]]; then
-    plan_text=$("$voice_python" "$memory_tool" --model "$model" --projector "$projector" \
-        --gguf-path "$sources/llama_cpp/gguf-py" --gpu "${CUDA_VISIBLE_DEVICES:-$gpu}")
-    mapfile -t plans <<< "$plan_text"
+    memory_args_plan=(--unified-memory)
 else
-    plans=("$context gpu")
+    memory_args_plan=(--gpu "${CUDA_VISIBLE_DEVICES:-$gpu}")
 fi
+plan_text=$("$voice_python" "$memory_tool" --model "$model" --projector "$projector" \
+    --gguf-path "$sources/llama_cpp/gguf-py" "${memory_args_plan[@]}" "${context_args[@]}")
+mapfile -t plans <<< "$plan_text"
 backplane_ready=no
 accelerated_timeout=no
 backplane_deadline=360

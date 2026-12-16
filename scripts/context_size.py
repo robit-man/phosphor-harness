@@ -3,13 +3,17 @@
 
 import argparse
 from dataclasses import dataclass
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import time
 
 MIB = 1024 * 1024
 CONTEXT_TIERS = (65_536, 32_768, 16_384, 8_192, 4_096)
-JETSON_HOST_RESERVE = 1_536 * MIB
+HOST_MEMORY_RESERVE = 1_536 * MIB
+MEMORY_UNAVAILABLE = 75
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,34 @@ def available_host_bytes(meminfo, membership=Path("/proc/self/cgroup"), cgroups=
     return available
 
 
+def compile_jobs(available, maximum):
+    # CUDA translation units can occupy several GiB during a parallel build.
+    return min(maximum, max(0, available - HOST_MEMORY_RESERVE) // (3_072 * MIB))
+
+
+def watch_host_memory(meminfo, supervisor):
+    while os.getppid() == supervisor:
+        try:
+            available = available_host_bytes(meminfo)
+        except (OSError, ValueError) as error:
+            reason = f"cannot verify host memory: {error}"
+        else:
+            if available >= HOST_MEMORY_RESERVE:
+                time.sleep(0.5)
+                continue
+            reason = (f"only {available // MIB} MiB of host or cgroup memory is available; "
+                      f"Phosphor reserves {HOST_MEMORY_RESERVE // MIB} MiB")
+        print(f"Phosphor stopping its workers: {reason}.", file=sys.stderr, flush=True)
+        if os.getppid() == supervisor:
+            os.kill(supervisor, signal.SIGUSR1)
+        return
+
+
+def memory_unavailable(reason):
+    print(reason, file=sys.stderr)
+    sys.exit(MEMORY_UNAVAILABLE)
+
+
 def free_gpu_bytes(selector):
     command = ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"]
     if selector:
@@ -105,11 +137,11 @@ def read_model_memory(model, projector, gguf_path):
                        kv_per_token, number("context_length"))
 
 
-def desktop_plans(host_free, gpu_free, model):
+def desktop_plans(host_free, gpu_free, model, requested=None):
     gpu_budget = max(0, gpu_free - max(512 * MIB, model.weights // 14))
     host_budget = max(0, host_free - max(2_048 * MIB, host_free // 5))
     plans = []
-    for tokens in CONTEXT_TIERS:
+    for tokens in ((requested,) if requested else CONTEXT_TIERS):
         if tokens > model.training_context:
             continue
         cache = tokens * model.kv_per_token
@@ -124,7 +156,7 @@ def desktop_plans(host_free, gpu_free, model):
 
 def jetson_plans(host_free, model, requested=None):
     """Use the remaining unified budget after the Talker has loaded once."""
-    budget = max(0, host_free - JETSON_HOST_RESERVE)
+    budget = max(0, host_free - HOST_MEMORY_RESERVE)
     contexts = [tokens for tokens in ((requested,) if requested else CONTEXT_TIERS)
                 if tokens <= model.training_context]
     # CUDA model buffers remain resident. With CPU mmap, model pages can be reclaimed
@@ -151,13 +183,25 @@ def main():
     parser.add_argument("--unified-memory", action="store_true")
     parser.add_argument("--context", type=int)
     parser.add_argument("--talker-preflight", type=Path)
+    parser.add_argument("--compile-jobs", type=int)
+    parser.add_argument("--watch-supervisor", type=int)
     args = parser.parse_args()
+    if args.watch_supervisor is not None:
+        watch_host_memory(args.meminfo, args.watch_supervisor)
+        return
     host_free = available_host_bytes(args.meminfo)
+    if args.compile_jobs is not None:
+        jobs = compile_jobs(host_free, args.compile_jobs)
+        if jobs < 1:
+            memory_unavailable(f"Phosphor needs additional host memory to compile CUDA safely. "
+                               f"Currently available: {host_free // MIB} MiB.")
+        print(jobs)
+        return
     if args.talker_preflight:
-        required = talker_startup_bytes(args.talker_preflight) + JETSON_HOST_RESERVE
+        required = talker_startup_bytes(args.talker_preflight) + HOST_MEMORY_RESERVE
         if host_free < required:
-            sys.exit(f"Sophon Talker needs approximately {required // MIB} MiB of available unified memory "
-                     f"including its reserve. The host and cgroup currently allow {host_free // MIB} MiB.")
+            memory_unavailable(f"Sophon Talker needs approximately {required // MIB} MiB of available unified memory "
+                               f"including its reserve. The host and cgroup currently allow {host_free // MIB} MiB.")
         return
     if args.model is None:
         print(select_orin_context(host_free // 1024))
@@ -169,19 +213,16 @@ def main():
             plans = jetson_plans(host_free, model, args.context)
         else:
             gpu_free = free_gpu_bytes(args.gpu)
-            plans = desktop_plans(host_free, gpu_free, model)
+            plans = desktop_plans(host_free, gpu_free, model, args.context)
     except (ImportError, OSError, KeyError, TypeError, ValueError) as error:
-        if args.unified_memory:
-            sys.exit(f"Could not plan the backplane in Jetson unified memory: {error}")
-        print(f"Phosphor memory probe unavailable ({error}). Trying the previous 8192-token GPU profile.", file=sys.stderr)
-        plans = [(8192, "gpu")]
+        memory_unavailable(f"Phosphor could not measure memory or plan the backplane: {error}")
     else:
         available = (f"{host_free // MIB} MiB unified memory" if gpu_free is None
                      else f"{host_free // MIB} MiB host, {gpu_free // MIB} MiB GPU")
         print(f"Phosphor memory after voice warmup: {available}; "
               f"model/projector {model.weights // MIB} MiB, estimated KV {model.kv_per_token} bytes/token", file=sys.stderr)
     if not plans:
-        sys.exit("Phosphor cannot fit its model and a minimum automatic context into the available memory")
+        memory_unavailable("Phosphor cannot fit the model and context into the available memory.")
     for tokens, placement in plans:
         print(tokens, placement)
 
