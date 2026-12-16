@@ -508,7 +508,9 @@ if [[ "$changed" == yes ]]; then
     systemctl --user try-restart phosphor.service
 fi
 if [[ "$upgrade" == no ]]; then
-    systemctl --user reset-failed phosphor.service
+    if systemctl --user is-failed --quiet phosphor.service; then
+        systemctl --user reset-failed phosphor.service
+    fi
     systemctl --user start phosphor.service
 elif ! systemctl --user is-active --quiet phosphor.service; then
     printf 'Phosphor %s installed.\n' "$runtime_version"
