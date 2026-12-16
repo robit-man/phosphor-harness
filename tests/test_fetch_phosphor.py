@@ -1,4 +1,5 @@
 from hashlib import sha1, sha256
+import json
 from types import SimpleNamespace
 
 import huggingface_hub
@@ -164,3 +165,78 @@ def test_legacy_install_downloads_only_the_missing_speech_base(existing_bundle, 
     assert requested == [(fetch_phosphor.SPEECH_BASE_REPO, fetch_phosphor.SPEECH_BASE_REVISION, [ref])]
     fetch_phosphor.verify(weights, expected)
     assert (unchanged.stat().st_ino, voice.stat().st_ino) == (backplane_inode, voice_inode)
+
+
+def test_checkpoint_and_prism_voice_updates_have_separate_verified_paths(existing_bundle, monkeypatch):
+    weights, voice, backplane, expected = existing_bundle
+    voice_name = voice.relative_to(weights).as_posix()
+    checkpoint = "speech/checkpoints/current/checkpoint.json"
+    projection = "speech/checkpoints/current/projection.safetensors"
+    shared = {checkpoint: b'{"checkpoint":1}', projection: b"projection one"}
+    primary = fetch_phosphor.REPO
+    prism = fetch_phosphor.SPEECH_BASE_REPO
+    repos = {
+        primary: {"backplane.gguf": backplane.read_bytes(), voice_name: voice.read_bytes(), **shared},
+        prism: {voice_name: voice.read_bytes(), **shared},
+    }
+    revisions = {primary: "a" * 40, prism: "b" * 40}
+    calls = []
+
+    def manifest(repo):
+        files = {name: {"sha256": content_hash(data), "size": len(data)} for name, data in repos[repo].items()}
+        return json.dumps({"files": files, "voice_components": {
+            "candidate": {"path": checkpoint, "sha256": files[checkpoint]["sha256"]}
+        }}).encode()
+
+    def git_hash(data):
+        return sha1(f"blob {len(data)}\0".encode() + data, usedforsecurity=False).hexdigest()
+
+    def model_info(repo, **_):
+        rows = []
+        for name, data in {**repos[repo], "manifest.json": manifest(repo)}.items():
+            lfs = SimpleNamespace(sha256=content_hash(data)) if not name.endswith(".json") else None
+            rows.append(SimpleNamespace(rfilename=name, size=len(data), lfs=lfs, blob_id=git_hash(data)))
+        return SimpleNamespace(sha=revisions[repo], siblings=rows)
+
+    def get_manifest(repo, name, *, revision, token):
+        assert name == "manifest.json" and revision == revisions[repo] and token is False
+        path = weights.parent / f"manifest-{revision}.json"
+        path.write_bytes(manifest(repo))
+        return str(path)
+
+    def download(repo, *, revision, local_dir, allow_patterns, token):
+        assert revision == revisions[repo] and token is False
+        calls.append((repo, allow_patterns))
+        for name in allow_patterns:
+            target = local_dir / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(repos[repo][name])
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda **_: SimpleNamespace(model_info=model_info))
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", get_manifest)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    primary_cache = weights / fetch_phosphor.VOICE_COMPONENTS / "Phosphor"
+    prism_cache = weights / fetch_phosphor.VOICE_COMPONENTS / "Phosphor-Prism"
+    fetch_phosphor.refresh(weights, expected)
+    assert calls == [(primary, [checkpoint, projection])]
+    assert (primary_cache / projection).samefile(prism_cache / projection)
+    assert (prism_cache / voice_name).samefile(voice)
+    assert not (weights / fetch_phosphor.RESTART_PENDING).exists()
+
+    calls.clear()
+    revisions[prism] = "c" * 40
+    repos[prism][projection] = b"projection two"
+    repos[prism][voice_name] = b"Prism conditioning two"
+    fetch_phosphor.refresh(weights, expected)
+    assert [(repo, set(names)) for repo, names in calls] == [(prism, {projection, voice_name})]
+    assert (prism_cache / projection).read_bytes() == b"projection two"
+    assert (primary_cache / projection).read_bytes() == b"projection one"
+    assert (prism_cache / voice_name).read_bytes() == b"Prism conditioning two"
+    assert voice.read_bytes() == b"previous conditioning"
+    assert not (weights / fetch_phosphor.RESTART_PENDING).exists()
+    assert fetch_phosphor.refresh(weights, expected) == []
+
+
+@pytest.mark.parametrize("path", ["speech/../weights.safetensors", "speech/checkpoints/*/checkpoint.json", "/speech/voice.json"])
+def test_voice_inventory_requires_a_literal_speech_path(path):
+    assert not fetch_phosphor.speech_file(path)

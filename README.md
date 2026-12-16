@@ -44,7 +44,7 @@ phosphor --manual --microphone alsa_input.example --speaker alsa_output.example 
 
 The local installer verifies 20 assets, including the nine JSON files in `speech/base/` required by the pinned Talker. An older 11-file inventory omits that directory. Run the current installer again to fill in missing managed files. With `--weights`, populate the complete bundle in the supplied directory before starting the worker.
 
-The updater checks the npm release and the managed Hugging Face weights independently. It resolves the published revisions and verifies changed components before replacing the local files. Previous files are kept under `weights/.previous`. Phosphor restarts an active service after a weight change. An explicit `--weights` directory is managed by the operator.
+The updater checks npm and both Hugging Face model repositories during each automatic or manual update. It resolves immutable revisions, downloads changed files, and verifies their published checksums before replacing local files. Voice assets and declared evaluation checkpoints from each repo are cached under `weights/voice-components/Phosphor` and `weights/voice-components/Phosphor-Prism`. Identical files share local storage. A change to the active bundle restarts an active service. Cached checkpoint updates are available for explicit selection or evaluation. Previous files are kept under `weights/.previous`. An explicit `--weights` directory is managed by the operator.
 
 ## Capabilities
 

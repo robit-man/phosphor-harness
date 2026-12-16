@@ -17,6 +17,7 @@ SPEECH_BASE_PREFIX = "speech/base/"
 CHECKSUMS = Path(__file__).with_name("phosphor-weights.sha256")
 MANAGED = ".hub-components.json"
 RESTART_PENDING = ".restart-pending"
+VOICE_COMPONENTS = "voice-components"
 
 
 def bundle_files():
@@ -70,34 +71,83 @@ def fingerprint(path):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
+def component(repo, revision, filename, siblings):
+    item = siblings.get(filename)
+    if item is None or type(item.size) is not int or item.size <= 0:
+        raise ValueError(f"Missing Hub metadata for {repo}/{filename}.")
+    algorithm, digest = ("sha256", item.lfs.sha256) if item.lfs else ("git", item.blob_id)
+    length = 64 if algorithm == "sha256" else 40
+    if not isinstance(digest, str) or not re.fullmatch(rf"[0-9a-f]{{{length}}}", digest):
+        raise ValueError(f"Invalid Hub digest for {repo}/{filename}.")
+    return {"repo": repo, "revision": revision, "filename": filename, "size": item.size,
+            "algorithm": algorithm, "digest": digest}
+
+
+def speech_file(name):
+    return (isinstance(name, str) and name.startswith("speech/")
+            and all(part not in {".", ".."} and re.fullmatch(r"[\w.-]+", part, flags=re.ASCII)
+                    for part in name.split("/"))
+            and name.endswith((".json", ".safetensors")))
+
+
+def published_checkpoints(repo, revision, siblings):
+    from huggingface_hub import hf_hub_download
+
+    if "manifest.json" not in siblings:
+        return {}
+    info = component(repo, revision, "manifest.json", siblings)
+    if info["size"] > 1024 * 1024:
+        raise ValueError(f"Phosphor voice manifest is too large: {repo}.")
+    path = Path(hf_hub_download(repo, "manifest.json", revision=revision, token=False))
+    if path.stat().st_size != info["size"] or file_digest(path, info["algorithm"]) != info["digest"]:
+        raise ValueError(f"Phosphor voice manifest checksum mismatch: {repo}.")
+    manifest = json.loads(path.read_bytes())
+    files = manifest.get("weights", manifest.get("files", {}))
+    names = set()
+    for entry in manifest.get("voice_components", {}).values():
+        name = entry["path"]
+        if not speech_file(name):
+            raise ValueError(f"Unexpected Phosphor voice component path: {name}")
+        if files.get(name, {}).get("sha256") != entry["sha256"]:
+            raise ValueError(f"Phosphor voice component inventory disagrees for {repo}/{name}.")
+        names.add(name)
+        if name.startswith("speech/checkpoints/") and name.endswith("/checkpoint.json"):
+            prefix = name.removesuffix("checkpoint.json")
+            names.update(other for other in files if other.startswith(prefix) and speech_file(other))
+    result = {}
+    for name in sorted(names):
+        item = component(repo, revision, name, siblings)
+        digest = files[name]["sha256"]
+        size = files[name].get("size_bytes", files[name].get("size"))
+        if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or size != item["size"] or (item["algorithm"] == "sha256" and digest != item["digest"])):
+            raise ValueError(f"Invalid Phosphor voice inventory for {repo}/{name}.")
+        result[name] = {**item, "manifest_sha256": digest}
+    return result
+
+
 def catalog(expected):
-    """Select only the components this release loads and resolve both Hub heads."""
+    """Resolve the live runtime paths and cache voice updates from both repositories."""
     from huggingface_hub import HfApi
 
     api = HfApi(endpoint="https://huggingface.co")
     result = {}
     for repo, base in ((REPO, False), (SPEECH_BASE_REPO, True)):
-        names = [name for name in expected if name.startswith(SPEECH_BASE_PREFIX) == base]
-        if not names:
-            continue
         info = api.model_info(repo, revision="main", files_metadata=True, token=False, timeout=20)
         revision = info.sha
         if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
             raise ValueError(f"Could not resolve the immutable revision for {repo}.")
         siblings = {item.rfilename: item for item in info.siblings}
-        for name in names:
-            item = siblings.get(name)
-            if item is None or type(item.size) is not int or item.size <= 0:
-                raise ValueError(f"Missing Hub metadata for {repo}/{name}.")
-            if item.lfs:
-                algorithm, digest = "sha256", item.lfs.sha256
-            else:
-                algorithm, digest = "git", item.blob_id
-            length = 64 if algorithm == "sha256" else 40
-            if not isinstance(digest, str) or not re.fullmatch(rf"[0-9a-f]{{{length}}}", digest):
-                raise ValueError(f"Invalid Hub digest for {repo}/{name}.")
-            result[name] = {"repo": repo, "revision": revision, "size": item.size,
-                            "algorithm": algorithm, "digest": digest}
+        for name in expected:
+            if name.startswith(SPEECH_BASE_PREFIX) == base:
+                result[name] = component(repo, revision, name, siblings)
+        if "manifest.json" not in siblings:
+            continue
+        namespace = f"{VOICE_COMPONENTS}/{repo.rsplit('/', 1)[1]}"
+        cached = {name: component(repo, revision, name, siblings)
+                  for name in expected if speech_file(name) and name in siblings}
+        cached.update(published_checkpoints(repo, revision, siblings))
+        result.update({f"{namespace}/{name}": item for name, item in cached.items()})
     return result
 
 
@@ -115,7 +165,7 @@ def saved_digest(path, item, previous):
 @contextmanager
 def staged_weights(directory, size):
     directory.parent.mkdir(parents=True, exist_ok=True)
-    if shutil.disk_usage(directory.parent).free < size + 1024 ** 3:
+    if size and shutil.disk_usage(directory.parent).free < size + 1024 ** 3:
         raise ValueError(f"Not enough disk space at {directory.parent} to download Phosphor.")
     with TemporaryDirectory(dir=directory.parent, prefix=".phosphor-bundle-") as folder:
         yield Path(folder)
@@ -158,27 +208,53 @@ def refresh(directory, expected):
 
     published = catalog(expected)
     previous = read_state(directory)
-    changed = [name for name, item in published.items()
-               if saved_digest(directory / name, item, previous.get(name)) != item["digest"]]
+    changed, sources = [], {}
+    for name, item in published.items():
+        path = directory / name
+        if (saved_digest(path, item, previous.get(name)) != item["digest"]
+                or (item.get("manifest_sha256") and item["algorithm"] != "sha256"
+                    and file_digest(path) != item["manifest_sha256"])):
+            changed.append(name)
+        else:
+            sources.setdefault(content_id(item), path)
     if changed:
         groups = {}
+        needed = {}
         for name in changed:
             item = published[name]
-            groups.setdefault((item["repo"], item["revision"]), []).append(name)
-        with staged_weights(directory, sum(published[name]["size"] for name in changed)) as staging:
-            for (repo, revision), names in groups.items():
-                snapshot_download(repo, revision=revision, local_dir=staging, token=False, allow_patterns=names)
+            identity = content_id(item)
+            if identity not in sources and identity not in needed:
+                needed[identity] = item
+                groups.setdefault((item["repo"], item["revision"]), []).append((name, item))
+        with staged_weights(directory, sum(item["size"] for item in needed.values())) as staging:
+            for index, ((repo, revision), entries) in enumerate(groups.items()):
+                scratch = staging / ".sources" / str(index)
+                names = [item.get("filename", name) for name, item in entries]
+                snapshot_download(repo, revision=revision, local_dir=scratch, token=False, allow_patterns=names)
+                for (name, item), filename in zip(entries, names, strict=True):
+                    path = scratch / filename
+                    if (not path.is_file() or path.stat().st_size != item["size"]
+                            or file_digest(path, item["algorithm"]) != item["digest"]):
+                        raise ValueError(f"Phosphor checksum mismatch: {name}")
+                    sources[content_id(item)] = path
             for name in changed:
                 item = published[name]
                 path = staging / name
-                if (not path.is_file() or path.stat().st_size != item["size"]
-                        or file_digest(path, item["algorithm"]) != item["digest"]):
+                source = sources[content_id(item)]
+                if (item.get("manifest_sha256") and item["algorithm"] != "sha256"
+                        and file_digest(source) != item["manifest_sha256"]):
                     raise ValueError(f"Phosphor checksum mismatch: {name}")
-            replace_components(directory, staging, changed, remember_restart=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                os.link(source.resolve(strict=True), path)
+            replace_components(directory, staging, changed, remember_restart=any(name in expected for name in changed))
     write_state(directory / MANAGED, {
         name: {**item, "fingerprint": fingerprint(directory / name)} for name, item in published.items()
     })
     return changed
+
+
+def content_id(item):
+    return item["algorithm"], item["digest"], item["size"]
 
 
 def ensure(directory, expected):

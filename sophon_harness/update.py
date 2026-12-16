@@ -170,8 +170,7 @@ def update(root):
     except OSError:
         refresh_weights(root, current)
         raise
-    if not updated:
-        refresh_weights(root, current)
+    refresh_weights(root, read_json(root / "installed.json") if updated else current)
 
 
 if __name__ == "__main__":

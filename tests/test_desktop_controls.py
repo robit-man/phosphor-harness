@@ -180,6 +180,24 @@ def test_updater_leaves_a_stopped_voice_service_stopped(tmp_path, monkeypatch):
     assert not any(command[:3] == ["systemctl", "--user", "start"] for command in commands)
 
 
+def test_package_upgrade_checks_weights_with_new_install_settings(tmp_path, monkeypatch):
+    installed = tmp_path / "installed.json"
+    old = {"version": "0.4.43", "args": []}
+    new = {"version": "0.4.44", "args": ["--no-camera"]}
+    installed.write_text(json.dumps(old))
+    checked = []
+
+    def upgrade(root, current):
+        assert root == tmp_path and current == old
+        installed.write_text(json.dumps(new))
+        return True
+
+    monkeypatch.setattr(update, "update_harness", upgrade)
+    monkeypatch.setattr(update, "refresh_weights", lambda root, settings: checked.append((root, settings)))
+    update.update(tmp_path)
+    assert checked == [(tmp_path, new)]
+
+
 @pytest.mark.parametrize("valid", [True, False])
 def test_tarball_404_retries_at_a_fresh_url_and_checks_integrity(tmp_path, monkeypatch, valid):
     (tmp_path / "installed.json").write_text('{"version":"0.4.21","args":[]}')
