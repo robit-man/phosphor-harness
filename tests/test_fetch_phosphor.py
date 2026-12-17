@@ -240,3 +240,31 @@ def test_checkpoint_and_prism_voice_updates_have_separate_verified_paths(existin
 @pytest.mark.parametrize("path", ["speech/../weights.safetensors", "speech/checkpoints/*/checkpoint.json", "/speech/voice.json"])
 def test_voice_inventory_requires_a_literal_speech_path(path):
     assert not fetch_phosphor.speech_file(path)
+
+
+def test_verify_managed_prism_speech_requires_complete_coherent_inventory(tmp_path):
+    expected = {"speech/e2/model.safetensors": "", "speech/affect-controls.json": "",
+                "backplane.gguf": ""}
+    prefix = "voice-components/Phosphor-Prism/"
+    state = {}
+    for name, contents in (("speech/e2/model.safetensors", b"weights"),
+                           ("speech/affect-controls.json", b"controls")):
+        path = tmp_path / (prefix + name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+        state[prefix + name] = {"repo": fetch_phosphor.SPEECH_BASE_REPO,
+                                "revision": "a" * 40, "algorithm": "sha256",
+                                "digest": content_hash(contents), "size": len(contents)}
+    fetch_phosphor.write_state(tmp_path / fetch_phosphor.MANAGED, state)
+    speech = fetch_phosphor.verify_prism_speech(tmp_path, expected)
+    assert speech == tmp_path / prefix / "speech"
+    name = prefix + "speech/affect-controls.json"
+    state[name]["revision"] = "b" * 40
+    fetch_phosphor.write_state(tmp_path / fetch_phosphor.MANAGED, state)
+    with pytest.raises(ValueError, match="one Hub revision"):
+        fetch_phosphor.verify_prism_speech(tmp_path, expected)
+    state[name]["revision"] = "a" * 40
+    fetch_phosphor.write_state(tmp_path / fetch_phosphor.MANAGED, state)
+    (tmp_path / name).write_bytes(b"corrupt!")
+    with pytest.raises(ValueError, match="invalid managed Prism speech component"):
+        fetch_phosphor.verify_prism_speech(tmp_path, expected)

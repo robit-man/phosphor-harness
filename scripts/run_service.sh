@@ -183,6 +183,11 @@ ready http://127.0.0.1:18214/api/status "${pids[-1]}" 401
 audio_devices=()
 if [[ -n "$microphone" ]]; then audio_devices+=(--source "$microphone"); fi
 if [[ -n "$speaker" ]]; then audio_devices+=(--sink "$speaker"); fi
+if [[ -f "$weights/speech/affect-controls.json" ]]; then
+    export PHOSPHOR_AFFECT_AVAILABLE=1
+else
+    export PHOSPHOR_AFFECT_AVAILABLE=0
+fi
 start "$voice_python" -m sophon_harness.cli --token-file "$state/portal.token" \
     voice --suite "$sources/fine_tuning_suite" --profile "$profile" --ornith-url http://127.0.0.1:18215 \
     --ornith-model phosphor --vad "$sources/sophon_realtime/e2e/config/silero_vad.onnx" \

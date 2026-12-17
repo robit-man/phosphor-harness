@@ -12,6 +12,7 @@ from datetime import date
 from io import BytesIO
 import json
 import logging
+import os
 from pathlib import Path
 import re
 from urllib.parse import urlsplit
@@ -24,6 +25,7 @@ from referencing import Registry
 from training_suite.evals.audio_bridge import parse_tagged_audio_evidence
 from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall, validate_visible_turn
 from training_suite.sophon_speech import validate_speech_text
+from training_suite.sophon_affect import AFFECT_GUIDANCE, POINT_CUE_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
@@ -43,11 +45,11 @@ FAILURE_INSTRUCTIONS = (
     "After a verified file change, rerun a failed shell verification to check the correction. "
     "For needs_location, ask for an updated location. For report_failure, state what failed or use an "
     "independent permitted tool when appropriate. Respect access controls. "
-    "Speak plain text and omit URLs, markup, and command syntax."
+    "Use spoken language and omit URLs, command syntax, and markup other than supported voice cues."
 )
 # Adapted from the pinned Qwen Omni Adapters live-call system prompt.
 _VOICE_GUIDANCE = (
-    "Answer the speaker directly in plain speech. Keep setup instructions private. "
+    "Answer the speaker directly in natural speech. Keep setup instructions private. "
     "Use get_current_time for the current date, time or zone and preserve its verified weekday."
 )
 _ACTION_GUIDANCE = (
@@ -1174,7 +1176,10 @@ class OrnithBackplane:
                 and any(tool["function"]["name"] == "get_current_time" for tool in tools or ())):
             return _current_date_turn(current)
         if media is not None and audio_index is not None:
-            rendered = _system_instruction(rendered, _VOICE_GUIDANCE)
+            guidance = _VOICE_GUIDANCE + " " + POINT_CUE_GUIDANCE
+            if os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1":
+                guidance += " " + AFFECT_GUIDANCE
+            rendered = _system_instruction(rendered, guidance)
         if tools:
             rendered = _system_instruction(rendered, _ACTION_GUIDANCE)
         if request and media is not None and media.grounded_task is not None and not media.visual_evidence:

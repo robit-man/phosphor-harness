@@ -7,6 +7,7 @@ from copy import copy
 import hashlib
 import inspect
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -350,7 +351,7 @@ class ManagedSpeech(SophonSpeech):
     """Take a consistent voice selection before opening each speech stream."""
 
     def __init__(self, url, voice, state):
-        super().__init__(url, voice=voice)
+        super().__init__(url, voice=voice, allow_affect=os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1")
         self.sources = VoiceSources(state)
 
     def for_language(self, language):
@@ -369,7 +370,8 @@ def run_voice(args, profile, backplane, embed, metadata):
     root = getattr(args, "preferences_root", None)
     profile = voice_profile(root, profile)
     speech = (ManagedSpeech(profile["speech_worker_url"], profile.get("voice"), root / "state")
-              if root is not None else SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice")))
+              if root is not None else SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice"),
+                                                 allow_affect=os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1"))
     runtime = NativeTurnRuntime(backplane, speech)
     replay_history = deque(maxlen=6)
     with PortalTools(args.tools_url, args.token_file, tool_timeout_s=profile.get("tool_timeout_s", 20)) as tools:

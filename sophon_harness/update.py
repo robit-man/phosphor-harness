@@ -117,6 +117,16 @@ def refresh_weights(root, current):
             print("Another Phosphor setup is running. Weights will be checked at the next update.", flush=True)
             return
         subprocess.run([str(tools_python), str(helper), str(directory), "--refresh"], check=True)
+        prism_pending = directory / ".prism-restart-pending"
+        if prism_pending.exists():
+            managed = root / "state/managed-prism-backend.json"
+            if managed.is_file():
+                config = read_json(managed)
+                unit = config.get("service")
+                if not isinstance(unit, str) or not re.fullmatch(r"phosphor-prism(?:-[a-z0-9-]+)?\.service", unit):
+                    raise ValueError("Invalid locally managed Prism backend service.")
+                subprocess.run(["systemctl", "--user", "try-restart", unit], check=True)
+            prism_pending.unlink()
         pending = directory / ".restart-pending"
         if pending.exists():
             if service_active():

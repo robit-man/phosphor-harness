@@ -112,11 +112,12 @@ def main() -> None:
         return run_app(*app_args, **app_kwargs)
 
     web.run_app = start_on_loopback
-    if args.voice_state is not None:
+    if args.voice_state is not None or (speech_weights / "affect-controls.json").is_file():
         from training_suite.sophon_voice_profiles import _launch
         from .voice_sources import VoiceSources
 
-        _launch(entry.parent, speech_weights, VoiceSources(args.voice_state), args.port)
+        profiles = VoiceSources(args.voice_state) if args.voice_state is not None else {}
+        _launch(entry.parent, speech_weights, profiles, args.port)
     else:
         sys.argv = [str(entry), "--port", str(args.port)]
         runpy.run_path(str(entry), run_name="__main__")

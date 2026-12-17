@@ -289,3 +289,27 @@ def test_tray_process_matches_only_this_installation(tmp_path):
                            (tmp_path / "other/current", False)):
         (process / "cmdline").write_bytes(f"/usr/bin/python3\0{base}/sophon_harness/tray.py\0{root}\0".encode())
         assert tray_process(process, root) is expected
+
+
+def test_managed_prism_backend_restarts_when_its_weight_cache_changes(tmp_path, monkeypatch):
+    helper = tmp_path / "current/scripts/fetch_phosphor.py"
+    helper.parent.mkdir(parents=True)
+    helper.touch()
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "managed-prism-backend.json").write_text('{"service":"phosphor-prism-backend.service"}')
+    pending = weights / ".prism-restart-pending"
+    commands = []
+
+    def run(command, *, check=False):
+        commands.append(command)
+        if command[-1] == "--refresh":
+            pending.touch()
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(update.subprocess, "run", run)
+    update.refresh_weights(tmp_path, {"args": []})
+    assert ["systemctl", "--user", "try-restart", "phosphor-prism-backend.service"] in commands
+    assert not pending.exists()

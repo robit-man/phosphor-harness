@@ -10,13 +10,14 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 REPO = "cudabenchmarktest/Phosphor"
-REVISION = "3b83fc1271aac584988ec4a244e45beafb2eb933"
+REVISION = "0eace063c823b810564d187bd1845f4493904aaa"
 SPEECH_BASE_REPO = "cudabenchmarktest/Phosphor-Prism"
-SPEECH_BASE_REVISION = "6d07a915a5b10dd955482f0af9346ae649b0f1f1"
+SPEECH_BASE_REVISION = "050f11842a5414b3dcc768e9ba831276092b4782"
 SPEECH_BASE_PREFIX = "speech/base/"
 CHECKSUMS = Path(__file__).with_name("phosphor-weights.sha256")
 MANAGED = ".hub-components.json"
 RESTART_PENDING = ".restart-pending"
+PRISM_RESTART_PENDING = ".prism-restart-pending"
 VOICE_COMPONENTS = "voice-components"
 
 
@@ -171,7 +172,7 @@ def staged_weights(directory, size):
         yield Path(folder)
 
 
-def replace_components(directory, staging, names, *, remember_restart=False):
+def replace_components(directory, staging, names, *, remember_restart=False, remember_prism_restart=False):
     backups = {}
     for name in names:
         target = directory / name
@@ -185,6 +186,8 @@ def replace_components(directory, staging, names, *, remember_restart=False):
         target.parent.mkdir(parents=True, exist_ok=True)
     if remember_restart:
         write_state(directory / RESTART_PENDING, True)
+    if remember_prism_restart:
+        write_state(directory / PRISM_RESTART_PENDING, True)
     replaced = []
     try:
         for name in names:
@@ -246,7 +249,12 @@ def refresh(directory, expected):
                     raise ValueError(f"Phosphor checksum mismatch: {name}")
                 path.parent.mkdir(parents=True, exist_ok=True)
                 os.link(source.resolve(strict=True), path)
-            replace_components(directory, staging, changed, remember_restart=any(name in expected for name in changed))
+            prism_prefix = VOICE_COMPONENTS + "/Phosphor-Prism/speech/"
+            prism_changed = any(name.startswith(prism_prefix) and
+                                not name.startswith(prism_prefix + "checkpoints/") for name in changed)
+            replace_components(directory, staging, changed,
+                               remember_restart=any(name in expected for name in changed),
+                               remember_prism_restart=prism_changed)
     write_state(directory / MANAGED, {
         name: {**item, "fingerprint": fingerprint(directory / name)} for name, item in published.items()
     })
@@ -308,14 +316,42 @@ def install(directory, expected):
     (directory / ".verified").write_text(REVISION + "\n")
 
 
+def verify_prism_speech(directory, expected):
+    """Resolve the verified active Prism voice replica for a managed local backend."""
+    state = read_state(directory)
+    prefix = VOICE_COMPONENTS + "/Phosphor-Prism/"
+    names = [prefix + name for name in expected if speech_file(name)]
+    revisions = set()
+    for name in names:
+        item = state.get(name)
+        path = directory / name
+        if (not isinstance(item, dict) or item.get("repo") != SPEECH_BASE_REPO
+                or item.get("algorithm") not in {"git", "sha256"}
+                or not isinstance(item.get("revision"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", item["revision"])
+                or not path.is_file() or path.stat().st_size != item.get("size")
+                or file_digest(path, item["algorithm"]) != item.get("digest")):
+            raise ValueError(f"Missing or invalid managed Prism speech component: {name}")
+        if item.get("manifest_sha256") and file_digest(path) != item["manifest_sha256"]:
+            raise ValueError(f"Managed Prism speech manifest mismatch: {name}")
+        revisions.add(item["revision"])
+    if len(revisions) != 1:
+        raise ValueError("Managed Prism speech components do not share one Hub revision")
+    return directory / VOICE_COMPONENTS / "Phosphor-Prism" / "speech"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--verify-only", action="store_true")
     mode.add_argument("--refresh", action="store_true")
+    mode.add_argument("--verify-prism-speech", action="store_true")
     args = parser.parse_args()
     expected = bundle_files()
+    if args.verify_prism_speech:
+        print(verify_prism_speech(args.directory, expected))
+        return
     if args.verify_only:
         verify(args.directory, expected)
     elif args.refresh:
