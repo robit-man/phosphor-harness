@@ -519,10 +519,17 @@ timer_install=$("$python" "$code/sophon_harness/control.py" install-desktop \
 systemctl --user daemon-reload
 if [[ "$timer_install" == new ]]; then systemctl --user enable --now phosphor-update.timer
 else systemctl --user try-restart phosphor-update.timer; fi
-if [[ "$changed" == yes ]]; then
-    # The previous service's ready file cannot qualify a newly started worker.
+managed_restart=no
+if [[ "$weights" == "$root/weights" && -f "$weights/.restart-pending" ]]; then
+    managed_restart=yes
+fi
+if [[ "$changed" == yes || "$managed_restart" == yes ]]; then
+    # Intentional updates must not consume the crash-loop start allowance.
     unlink "$state/voice.ready" 2>/dev/null || :
-    systemctl --user try-restart phosphor.service
+    if systemctl --user is-active --quiet phosphor.service; then
+        systemctl --user reset-failed phosphor.service
+        systemctl --user try-restart phosphor.service
+    fi
 fi
 if [[ "$upgrade" == no || "$recover_failed" == yes ]]; then
     if systemctl --user is-failed --quiet phosphor.service; then
@@ -537,6 +544,10 @@ ready_attempts=780
 if (( ${#jetson_args[@]} )); then ready_attempts=1050; fi
 for ((attempt=0; attempt<ready_attempts; attempt++)); do
     if [[ -f "$state/voice.ready" ]] && systemctl --user is-active --quiet phosphor.service; then
+        # This worker loaded the refreshed managed bundle. The updater must not restart it again.
+        if [[ "$managed_restart" == yes ]]; then
+            unlink "$weights/.restart-pending" 2>/dev/null || :
+        fi
         if [[ "$upgrade" == no ]]; then
             systemctl --user enable phosphor.service
             if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then

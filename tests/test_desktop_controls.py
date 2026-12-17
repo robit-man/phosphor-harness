@@ -106,6 +106,9 @@ def test_equal_version_still_refreshes_hub_weights(tmp_path, monkeypatch, active
     update.update(tmp_path)
     assert commands[0] == [str(tmp_path / "tools/bin/python"), str(helper), str(weights), "--refresh"]
     assert (["systemctl", "--user", "try-restart", update.SERVICE] in commands) is active
+    if active:
+        restart = commands.index(["systemctl", "--user", "try-restart", update.SERVICE])
+        assert commands[restart - 1] == ["systemctl", "--user", "reset-failed", update.SERVICE]
     assert ready.exists() is not active
     assert not pending.exists()
 
@@ -170,6 +173,7 @@ def test_updater_restarts_voice_that_was_running_before_the_update(tmp_path, mon
     update.update(tmp_path)
     assert commands[1][:2] == ["bash", commands[1][1]] and commands[1][-1] == "--update-install"
     assert commands[-1] == ["systemctl", "--user", "start", "--no-block", update.SERVICE]
+    assert commands[-2] == ["systemctl", "--user", "reset-failed", update.SERVICE]
 
 
 def test_updater_leaves_a_stopped_voice_service_stopped(tmp_path, monkeypatch):
@@ -312,4 +316,29 @@ def test_managed_prism_backend_restarts_when_its_weight_cache_changes(tmp_path, 
     monkeypatch.setattr(update.subprocess, "run", run)
     update.refresh_weights(tmp_path, {"args": []})
     assert ["systemctl", "--user", "try-restart", "phosphor-prism-backend.service"] in commands
+    restart = commands.index(["systemctl", "--user", "try-restart", "phosphor-prism-backend.service"])
+    assert commands[restart - 1] == ["systemctl", "--user", "reset-failed", "phosphor-prism-backend.service"]
     assert not pending.exists()
+
+
+def test_failed_managed_weight_restart_is_retried_on_next_update(tmp_path, monkeypatch):
+    helper = tmp_path / "current/scripts/fetch_phosphor.py"
+    helper.parent.mkdir(parents=True)
+    helper.touch()
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    pending = weights / ".restart-pending"
+    pending.touch()
+    commands = []
+
+    def run(command, *, check=False):
+        commands.append(command)
+        if command == ["systemctl", "--user", "try-restart", update.SERVICE]:
+            raise subprocess.CalledProcessError(1, command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(update.subprocess, "run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        update.refresh_weights(tmp_path, {"args": []})
+    assert pending.exists()
+    assert commands[-2] == ["systemctl", "--user", "reset-failed", update.SERVICE]

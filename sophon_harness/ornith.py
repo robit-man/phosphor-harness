@@ -26,6 +26,7 @@ from training_suite.evals.audio_bridge import parse_tagged_audio_evidence
 from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall, validate_visible_turn
 from training_suite.sophon_speech import validate_speech_text
 from training_suite.sophon_affect import AFFECT_GUIDANCE, POINT_CUE_GUIDANCE
+from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
@@ -1178,7 +1179,7 @@ class OrnithBackplane:
         if media is not None and audio_index is not None:
             guidance = _VOICE_GUIDANCE + " " + POINT_CUE_GUIDANCE
             if os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1":
-                guidance += " " + AFFECT_GUIDANCE
+                guidance += " " + AFFECT_GUIDANCE + " " + DELIVERY_SELECTION_GUIDANCE
             rendered = _system_instruction(rendered, guidance)
         if tools:
             rendered = _system_instruction(rendered, _ACTION_GUIDANCE)

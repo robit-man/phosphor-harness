@@ -125,12 +125,15 @@ def refresh_weights(root, current):
                 unit = config.get("service")
                 if not isinstance(unit, str) or not re.fullmatch(r"phosphor-prism(?:-[a-z0-9-]+)?\.service", unit):
                     raise ValueError("Invalid locally managed Prism backend service.")
-                subprocess.run(["systemctl", "--user", "try-restart", unit], check=True)
+                if subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], check=False).returncode == 0:
+                    subprocess.run(["systemctl", "--user", "reset-failed", unit], check=True)
+                    subprocess.run(["systemctl", "--user", "try-restart", unit], check=True)
             prism_pending.unlink()
         pending = directory / ".restart-pending"
         if pending.exists():
             if service_active():
                 (root / "state/voice.ready").unlink(missing_ok=True)
+                subprocess.run(["systemctl", "--user", "reset-failed", SERVICE], check=True)
                 subprocess.run(["systemctl", "--user", "try-restart", SERVICE], check=True)
             pending.unlink()
 
@@ -171,6 +174,7 @@ def update_harness(root, current):
         )
         if was_active and not service_active():
             print("Restarting the Phosphor voice service, which was running before the update.", flush=True)
+            subprocess.run(["systemctl", "--user", "reset-failed", SERVICE], check=True)
             subprocess.run(["systemctl", "--user", "start", "--no-block", SERVICE], check=True)
     return True
 
