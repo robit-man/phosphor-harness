@@ -263,3 +263,29 @@ def test_persistent_tarball_404_defers_without_installing(tmp_path, monkeypatch,
     assert delays == [2, 6]
     assert attempts[0] == tarball_url and len(set(attempts)) == 3
     assert "next update check" in capsys.readouterr().out
+
+
+def test_updated_release_refreshes_only_the_existing_tray(tmp_path, monkeypatch):
+    from sophon_harness import tray_reload
+
+    calls = []
+    monkeypatch.setattr(tray_reload, "reload_running_trays", calls.append)
+    code = tmp_path / "release"
+    code.mkdir()
+    control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.47", [])
+    control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.47", [])
+    assert calls == []
+    control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.48", [])
+    assert calls == [tmp_path]
+
+
+def test_tray_process_matches_only_this_installation(tmp_path):
+    from sophon_harness.tray_reload import tray_process
+
+    root = tmp_path / "phosphor"
+    process = tmp_path / "1234"
+    process.mkdir()
+    for base, expected in ((root / "current", True), (root / "releases/0.4.47", True),
+                           (tmp_path / "other/current", False)):
+        (process / "cmdline").write_bytes(f"/usr/bin/python3\0{base}/sophon_harness/tray.py\0{root}\0".encode())
+        assert tray_process(process, root) is expected

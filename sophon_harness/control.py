@@ -144,6 +144,7 @@ def absolute_install_args(args):
 
 
 def install_desktop(root, code, config_home, version, args, *, voice_python=None, sources=None):
+    previous_version = read_json(root / "installed.json", {}).get("version")
     current = root / "current"
     with TemporaryDirectory(dir=root) as temporary:
         link = Path(temporary) / "current"
@@ -187,6 +188,12 @@ Terminal=false
     if sources is not None:
         installed["sources"] = str(sources)
     write_file(root / "installed.json", json.dumps(installed) + "\n")
+    if previous_version and previous_version != version:
+        if __package__:
+            from .tray_reload import reload_running_trays
+        else:
+            from tray_reload import reload_running_trays
+        reload_running_trays(root)
     return new_timer
 
 
