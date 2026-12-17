@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import call, patch
 
-from sophon_harness.pulse_audio import AudioRouteChanged, echo_cancel, restore_capture, select_input
+from sophon_harness.pulse_audio import AudioRouteChanged, echo_cancel, restore_capture, select_devices, select_input
 
 
 class PulseAudioTests(unittest.TestCase):
@@ -13,6 +13,19 @@ class PulseAudioTests(unittest.TestCase):
         self.assertEqual(select_input(sources, other, preferred), other)
         self.assertEqual(select_input(sources[:2], None, "nx_remapped_out"), other)
         self.assertIsNone(select_input(sources[:2], preferred, other))
+
+    def test_auto_route_ignores_monitor_or_disappeared_defaults(self):
+        microphone = "alsa_input.platform-default.analog-stereo"
+        speaker = "bluez_output.example.a2dp"
+        sources = [{"name": microphone}, {"name": speaker + ".monitor"}]
+        for default in (speaker + ".monitor", "alsa_input.usb-disconnected"):
+            with self.subTest(default=default), patch(
+                "sophon_harness.pulse_audio._pactl",
+                return_value='{"default_source_name": "%s", "default_sink_name": "%s"}' % (default, speaker),
+            ):
+                self.assertEqual(select_devices(None, None, sources, prefer_default=True), (microphone, speaker))
+                with self.assertRaises(AudioRouteChanged):
+                    select_devices("alsa_input.usb-disconnected", None, sources, prefer_default=True)
 
     def test_only_the_harness_capture_is_moved_back(self):
         sources = [{"index": 9, "name": "phosphor_input"}]

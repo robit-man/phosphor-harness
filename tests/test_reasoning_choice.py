@@ -47,3 +47,21 @@ def test_the_choice_reaches_the_server_on_speech_stop_and_auto_sends_nothing(tmp
     asyncio.run(run())
     assert sent == [{"type": "input.speech_stopped", "through_seq": 1},
                     {"type": "input.speech_stopped", "through_seq": 1, "reasoning": "high"}]
+
+
+def test_prism_reasoning_options_match_the_installed_client(tmp_path):
+    from sophon_harness.prism import reasoning_options
+
+    async def legacy_client(url, frames, boundaries, player, report, log, *, token=None, prebuffer_ms=0):
+        return None
+
+    async def current_client(url, frames, boundaries, player, report, log, *,
+                             token=None, prebuffer_ms=0, reasoning=None):
+        return None
+
+    write_reasoning(tmp_path, "high")
+    assert reasoning_options(tmp_path, legacy_client) == {}
+    callback = reasoning_options(tmp_path, current_client)["reasoning"]
+    assert callback() == "high"
+    write_reasoning(tmp_path, "low")
+    assert callback() == "low"

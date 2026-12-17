@@ -229,8 +229,18 @@ fi
 
 if [[ "$prepare" == no ]]; then
     systemctl --user list-units --no-legend >/dev/null || fail "log in to a Linux session with a systemd user manager"
-    detected_microphone=${microphone:-$(pactl get-default-source)}
-    detected_speaker=${speaker:-$(pactl get-default-sink)}
+    detected_route=$(PYTHONPATH="$here" "$python" -c '
+import sys
+from sophon_harness.pulse_audio import AudioRouteChanged, select_devices
+try:
+    print(*select_devices(sys.argv[1] or None, sys.argv[2] or None, prefer_default=True), sep="\n")
+except AudioRouteChanged as error:
+    sys.exit(str(error))
+' "$microphone" "$speaker") ||
+        fail "choose a microphone and speaker in system audio settings, or specify them with --manual"
+    mapfile -t route <<< "$detected_route"
+    detected_microphone=${route[0]}
+    detected_speaker=${route[1]:-}
     [[ -n "$detected_microphone" && "$detected_microphone" != *.monitor && -n "$detected_speaker" ]] ||
         fail "choose a microphone and speaker in system audio settings, or specify them with --manual"
     if [[ -z "$channels" ]]; then
@@ -459,12 +469,11 @@ fi
 config=$root/service.env
 unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 unit=$unit_dir/phosphor.service
-recover_pressure=no
+recover_failed=no
 if [[ "$upgrade" == yes ]] &&
         systemctl --user is-enabled --quiet phosphor.service &&
-        systemctl --user is-failed --quiet phosphor.service &&
-        [[ $(systemctl --user show phosphor.service --property=ExecMainStatus --value) == 75 ]]; then
-    recover_pressure=yes
+        systemctl --user is-failed --quiet phosphor.service; then
+    recover_failed=yes
 fi
 mkdir -p "$unit_dir"
 generated=$(mktemp "$root/service.env.XXXXXX")
@@ -515,7 +524,7 @@ if [[ "$changed" == yes ]]; then
     unlink "$state/voice.ready" 2>/dev/null || :
     systemctl --user try-restart phosphor.service
 fi
-if [[ "$upgrade" == no || "$recover_pressure" == yes ]]; then
+if [[ "$upgrade" == no || "$recover_failed" == yes ]]; then
     if systemctl --user is-failed --quiet phosphor.service; then
         systemctl --user reset-failed phosphor.service
     fi

@@ -40,7 +40,8 @@ def select_devices(source, sink, sources=None, *, prefer_default=False):
         sources = _inventory("sources")
     defaults = json.loads(_pactl("-f", "json", "info"))
     default_source = defaults["default_source_name"]
-    if prefer_default and source is None and not default_source.endswith(".monitor"):
+    if (prefer_default and source is None and not default_source.endswith(".monitor")
+            and any(item["name"] == default_source for item in sources)):
         source = default_source
     microphone = select_input(sources, source, default_source)
     speaker = sink or defaults["default_sink_name"]

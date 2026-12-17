@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from contextlib import aclosing
+import inspect
 import json
 from pathlib import Path
 import signal
@@ -37,6 +38,13 @@ def log_event(root, event, **fields):
     except OSError as error:
         print(json.dumps({"event": "activity_status_failed", "error_type": type(error).__name__}), flush=True)
     print(json.dumps(fields | {"event": event}), flush=True)
+
+
+def reasoning_options(root, client):
+    """Only forward controls exposed by the installed acoustic client."""
+    if "reasoning" in inspect.signature(client).parameters:
+        return {"reasoning": lambda: read_reasoning(root)}
+    return {}
 
 
 async def listen_route(args, config, token, prefs, route):
@@ -120,11 +128,14 @@ async def listen_route(args, config, token, prefs, route):
                     log_event(args.root, "turn_failed")
             log_event(args.root, kind, **event)
 
+        options = reasoning_options(args.root, run_live)
+        if not options:
+            log_event(args.root, "prism_reasoning_unavailable", reason="The installed Prism client uses the backend reasoning setting.")
         async with aclosing(capture()) as frames:
             await run_live(config["url"], frames, boundaries, player,
                            lambda text: print(text, flush=True), report_event,
                            token=token, prebuffer_ms=prefs.get("buffer_ms", config["prebuffer_ms"]),
-                           reasoning=lambda: read_reasoning(args.root))
+                           **options)
 
 
 async def listen(args, config, token):
