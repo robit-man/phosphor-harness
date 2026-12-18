@@ -116,8 +116,8 @@ projector=$weights/backplane/mmproj-bf16.gguf
 context_args=()
 if [[ "$context" != auto ]]; then
     context_args=(--context "$context")
-elif [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} == 1 ]]; then
-    context_args=(--max-context 8192)
+elif [[ -n ${PHOSPHOR_RECOVERY_MAX_CONTEXT:-} ]]; then
+    context_args=(--max-context "$PHOSPHOR_RECOVERY_MAX_CONTEXT")
 fi
 if (( ${#jetson_args[@]} )); then
     memory_args_plan=(--unified-memory)
@@ -151,6 +151,9 @@ for plan in "${plans[@]}"; do
             ;;
     esac
     printf 'Phosphor memory plan: %s tokens, placement %s\n' "$context" "$placement"
+    if [[ -n ${PHOSPHOR_CONTEXT_ATTEMPT_FILE:-} ]]; then
+        printf '%s\n' "$context" > "$PHOSPHOR_CONTEXT_ATTEMPT_FILE"
+    fi
     start "${launcher[@]}" --model "$model" --mmproj "$projector" \
         --alias phosphor --host 127.0.0.1 --port 18215 --no-webui --jinja \
         --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
@@ -174,6 +177,7 @@ done
 context=$(curl -fsS --max-time 5 http://127.0.0.1:18215/props | "$voice_python" -c \
     'import json, sys; print(int(json.load(sys.stdin)["default_generation_settings"]["n_ctx"]))')
 printf 'Phosphor context size: %s tokens, placement %s\n' "$context" "$placement"
+export PHOSPHOR_CONTEXT_TOKENS="$context"
 start "$tools_python" -m sophon_harness.portal_server \
     --adapters "$sources/qwen_omni_adapters" --state "$state" --workspace "$state/workspace" \
     --backplane-url http://127.0.0.1:18215 --backplane-context "$context" \

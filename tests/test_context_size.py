@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from scripts.context_size import (
     HOST_MEMORY_RESERVE, MIB, ModelMemory, available_host_bytes, compile_jobs, desktop_plans,
-    jetson_plans, select_orin_context, watch_host_memory,
+    jetson_plans, lower_context_tier, select_orin_context, watch_host_memory,
 )
 
 
@@ -76,3 +76,12 @@ def test_live_memory_guard_notifies_only_its_supervisor_after_headroom_falls():
         watch_host_memory("/proc/meminfo", 123)
     sleep.assert_called_once_with(0.5)
     notify.assert_called_once_with(123, signal.SIGUSR1)
+
+
+def test_memory_recovery_reduces_the_previous_actual_context_by_one_tier():
+    assert lower_context_tier(65_536) == 32_768
+    assert lower_context_tier(32_768) == 16_384
+    assert lower_context_tier(16_384) == 8_192
+    assert lower_context_tier(4_096) == 4_096
+    model = ModelMemory(6932 * MIB, 1600 * MIB, 69_632, 262_144)
+    assert jetson_plans(16_499 * MIB, model)[0][0] > 8_192

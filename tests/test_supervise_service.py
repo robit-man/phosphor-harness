@@ -25,3 +25,24 @@ def test_memory_exit_retries_with_backoff_and_stops_on_an_unrelated_failure(tmp_
     assert result.returncode == 2
     assert attempts.read_text().splitlines() == ["0 service settings"] + ["1 service settings"] * 4
     assert delays.read_text().splitlines() == ["30", "60", "120", "120"]
+
+
+def test_pressure_recovery_uses_the_last_attempted_context_tier(tmp_path):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    shutil.copyfile(scripts / "supervise_service.sh", tmp_path / "supervise_service.sh")
+    shutil.copyfile(scripts / "context_size.py", tmp_path / "context_size.py")
+    (tmp_path / "run_service.sh").write_text(
+        'printf "%s\\n" "${PHOSPHOR_RECOVERY_MAX_CONTEXT:-auto}" >> "$ATTEMPTS"\n'
+        'if (( $(wc -l < "$ATTEMPTS") == 1 )); then echo 65536 > "$PHOSPHOR_CONTEXT_ATTEMPT_FILE"; exit 75; fi\n'
+        'if (( $(wc -l < "$ATTEMPTS") == 2 )); then echo 32768 > "$PHOSPHOR_CONTEXT_ATTEMPT_FILE"; exit 75; fi\n'
+        'exit 0\n'
+    )
+    fake_sleep = tmp_path / "sleep"
+    fake_sleep.write_text("#!/bin/sh\nexit 0\n")
+    fake_sleep.chmod(0o755)
+    attempts = tmp_path / "attempts"
+    result = subprocess.run(["bash", str(tmp_path / "supervise_service.sh"), "settings"],
+                            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "ATTEMPTS": str(attempts)},
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0
+    assert attempts.read_text().splitlines() == ["auto", "32768", "16384"]

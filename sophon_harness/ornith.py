@@ -30,6 +30,7 @@ from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
+from .context_compaction import CHECKPOINT, compact_active_turn, estimated_prompt_tokens, operator_request
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
 from .learned_skills import FOLLOW_LINK
 from .regex_tools import tighten_quoted_escapes
@@ -263,7 +264,7 @@ def _spoken_turn(turn):
 
 def _compact_completed_turns(messages):
     user_turns = [i for i, message in enumerate(messages)
-                  if message["role"] == "user" and not message.get(_SCREEN_OBSERVATION)]
+                  if operator_request(message)]
     if len(user_turns) < 2:
         return messages
     last_user = user_turns[-1]
@@ -595,6 +596,8 @@ class OrnithBackplane:
         # Multimodal prefill on a shared GPU can take longer than a short text request.
         self.client = httpx.Client(base_url=url, timeout=httpx.Timeout(240, connect=5), trust_env=False, transport=transport)
         self.transport = transport
+        configured_context = os.environ.get("PHOSPHOR_CONTEXT_TOKENS", "")
+        self.context_window = int(configured_context) if configured_context.isdecimal() else None
         self._cancel = ContextVar("ornith_cancel", default=None)
         self._progress = ContextVar("ornith_progress", default=None)
         self._diagnostics = ContextVar("ornith_diagnostics", default=None)
@@ -681,15 +684,29 @@ class OrnithBackplane:
             options["chat_template_kwargs"] = {**options.get("chat_template_kwargs", {}), "enable_thinking": True}
             options.setdefault("reasoning_budget_tokens", 64)
         newest_user = max((i for i, item in enumerate(messages)
-                           if item["role"] == "user" and not item.get(_SCREEN_OBSERVATION)), default=0)
+                           if operator_request(item)), default=0)
         if sum(len(item["content"]) for item in messages[:newest_user]
                if item["role"] == "tool" and isinstance(item.get("content"), str)) > 9_000:
             messages = _compact_completed_turns(messages)
+        # The launcher exports the actual allocated n_ctx. Compact before a
+        # large request reaches the backplane, with exact rejection recovery
+        # below for multimodal/tokenization cases the estimate cannot predict.
+        if self.context_window:
+            budget = self.context_window - max_tokens - 256
+            while estimated_prompt_tokens(messages, options.get("tools", ())) > budget:
+                compact = _compact_completed_turns(messages)
+                if compact == messages:
+                    compact = compact_active_turn(messages)
+                if compact == messages:
+                    break
+                if estimated_prompt_tokens(compact, options.get("tools", ())) >= estimated_prompt_tokens(messages, options.get("tools", ())):
+                    break
+                messages = compact
         try:
             while True:
                 payload = {
                     "model": self.model, "max_tokens": max_tokens,
-                    "messages": [{key: value for key, value in message.items() if key != _SCREEN_OBSERVATION}
+                    "messages": [{key: value for key, value in message.items() if key not in {_SCREEN_OBSERVATION, CHECKPOINT}}
                                  for message in messages],
                     "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "cache_prompt": True, **options,
                 }
@@ -710,7 +727,10 @@ class OrnithBackplane:
                 if compact == messages:
                     compact = _compact_observation_history(messages)
                 if compact == messages:
+                    compact = compact_active_turn(messages)
+                if compact == messages:
                     raise OrnithContextLimit("the current turn exceeds the model's context window")
+                logging.getLogger(__name__).info("Compacted context from %d to %d messages after a backplane limit", len(messages), len(compact))
                 messages = compact
             choice = response.json()["choices"][0]
             if choice["finish_reason"] == "length":

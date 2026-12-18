@@ -24,6 +24,10 @@ class ModelMemory:
     training_context: int
 
 
+def lower_context_tier(attempted):
+    return next((tokens for tokens in CONTEXT_TIERS if tokens < attempted), CONTEXT_TIERS[-1])
+
+
 def select_orin_context(available_kib):
     if available_kib >= 23_500_000:
         return 32_768
@@ -183,11 +187,15 @@ def main():
     parser.add_argument("--unified-memory", action="store_true")
     parser.add_argument("--context", type=int)
     parser.add_argument("--max-context", type=int, choices=CONTEXT_TIERS)
+    parser.add_argument("--lower-context", type=int)
     parser.add_argument("--host-preflight", action="store_true")
     parser.add_argument("--talker-preflight", type=Path)
     parser.add_argument("--compile-jobs", type=int)
     parser.add_argument("--watch-supervisor", type=int)
     args = parser.parse_args()
+    if args.lower_context is not None:
+        print(lower_context_tier(args.lower_context))
+        return
     if args.watch_supervisor is not None:
         watch_host_memory(args.meminfo, args.watch_supervisor)
         return
