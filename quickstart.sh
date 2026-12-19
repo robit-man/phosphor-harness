@@ -14,6 +14,7 @@ usage() {
     cat <<'USAGE'
 Usage: phosphor [--doctor | --prepare-only] [--manual OPTIONS]
        phosphor {status|logs|stop|skills|tray|update|model [phosphor|prism]}
+       phosphor benchmark [--iterations N] [--max-tokens N]
 
 Without options, install dependencies and the verified model, select the default
 microphone and speaker, and start the Phosphor user service.
@@ -25,12 +26,17 @@ microphone and speaker, and start the Phosphor user service.
   --gpu UUID --python PATH --voice-python PATH --talker-python PATH
   --tools-python PATH --llama-server PATH --weights DIR --profile FILE
   --camera-device /dev/videoN (repeatable) --no-camera --context auto|TOKENS
+  --performance-profile balanced|auto|accelerated
 USAGE
 }
 fail() { printf 'Phosphor: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1; }
 
 case "${1:-}" in
+    benchmark)
+        shift
+        [[ -r "$root/current/scripts/benchmark_backplane.py" ]] || fail "install Phosphor to benchmark its local backplane"
+        exec /usr/bin/python3 "$root/current/scripts/benchmark_backplane.py" "$@" ;;
     model)
         [[ $# -le 2 ]] || fail "use phosphor model [phosphor|prism]"
         control="$root/current/sophon_harness/control.py"
@@ -57,7 +63,7 @@ esac
 
 python=python3
 voice_python='' talker_python='' tools_python='' llama='' weights='' profile=''
-microphone='' speaker='' channels='' channel=0 gpu='' context=auto
+microphone='' speaker='' channels='' channel=0 gpu='' context=auto performance_profile=balanced
 overrides=no
 while (($#)); do
     case "$1" in
@@ -67,7 +73,7 @@ while (($#)); do
         --update-install) upgrade=yes ;;
         --manual) manual=yes ;;
         --no-camera) overrides=yes; camera=() ;;
-        --root|--microphone|--speaker|--channels|--channel|--gpu|--python|--voice-python|--talker-python|--tools-python|--llama-server|--weights|--profile|--camera-device|--context)
+        --root|--microphone|--speaker|--channels|--channel|--gpu|--python|--voice-python|--talker-python|--tools-python|--llama-server|--weights|--profile|--camera-device|--context|--performance-profile)
             (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || fail "$1 requires a value"
             overrides=yes
             case "$1" in
@@ -78,6 +84,7 @@ while (($#)); do
                 --llama-server) llama=$2 ;; --weights) weights=$2 ;; --profile) profile=$2 ;;
                 --camera-device) [[ ${#camera[@]} -gt 0 ]] || camera=(--camera); camera+=(--camera-device "$2") ;;
                 --context) context=$2 ;;
+                --performance-profile) performance_profile=$2 ;;
             esac
             shift ;;
         *) fail "unknown option $1. Run phosphor --help." ;;
@@ -130,7 +137,11 @@ if [[ "$inspect" == yes ]]; then
     fi
     exit 0
 fi
-[[ "$context" == auto || "$context" =~ ^[1-9][0-9]{3,5}$ ]] || fail "provide auto or a context size from 1000 to 999999 tokens"
+if [[ "$context" != auto ]]; then
+    [[ "$context" =~ ^[1-9][0-9]{3,6}$ ]] && ((context <= 1048576)) ||
+        fail "provide auto or a context size from 1000 to 1048576 tokens"
+fi
+case "$performance_profile" in balanced|auto|accelerated) ;; *) fail "invalid performance profile: $performance_profile" ;; esac
 if [[ ${#jetson_args[@]} -gt 0 ]]; then
     gpu=${gpu:-$jetson_gpu}
     [[ "$gpu" == "$jetson_gpu" ]] || fail "select integrated Jetson CUDA device $jetson_gpu"
@@ -276,7 +287,7 @@ mkdir -p "$code/sophon_harness" "$code/scripts" "$state"
 cp "$here"/sophon_harness/*.py "$code/sophon_harness/"
 mkdir -p "$code/sophon_harness/voice_presets"
 cp "$here"/sophon_harness/voice_presets/*.safetensors "$code/sophon_harness/voice_presets/"
-cp "$here/scripts/supervise_service.sh" "$here/scripts/run_service.sh" "$here/scripts/context_size.py" \
+cp "$here/scripts/supervise_service.sh" "$here/scripts/run_service.sh" "$here/scripts/context_size.py" "$here/scripts/performance_profile.py" "$here/scripts/benchmark_backplane.py" \
     "$here/scripts/fetch_phosphor.py" "$here/scripts/jetson_runtime.py" "$here/scripts/phosphor-weights.sha256" "$code/scripts/"
 cp "$here/ornith-profile.example.json" "$code/"
 profile=$(realpath "${profile:-$code/ornith-profile.example.json}")
@@ -477,7 +488,7 @@ if [[ "$upgrade" == yes ]] &&
 fi
 mkdir -p "$unit_dir"
 generated=$(mktemp "$root/service.env.XXXXXX")
-for key in code sources state profile microphone speaker channels channel context gpu use_broker \
+for key in code sources state profile microphone speaker channels channel context gpu use_broker performance_profile \
     llama tools_python voice_python talker_python weights; do
     printf '%s=%q\n' "$key" "${!key}"
 done > "$generated"
