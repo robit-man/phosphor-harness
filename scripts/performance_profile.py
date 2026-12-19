@@ -18,7 +18,7 @@ def supports(help_text, *flags):
                for flag in flags)
 
 
-def launch_args(profile, placement, help_text, *, unified_memory=False):
+def launch_args(profile, placement, help_text, *, unified_memory=False, gpu_memory_mib=0):
     """Return only advertised flags; fallback placements retain their existing args.
 
     The packaged Ornith model is a dense 9B backplane. Shorter draft lengths are
@@ -26,22 +26,26 @@ def launch_args(profile, placement, help_text, *, unified_memory=False):
     """
     if profile not in PROFILES:
         raise ValueError(f"unknown inference profile {profile!r}")
-    if profile == "balanced" or unified_memory or placement not in GPU_PLACEMENTS:
+    if profile == "balanced" or placement not in GPU_PLACEMENTS:
         return []
     args = []
-    if placement == "gpu" and supports(help_text, "--lazy-mode"):
+    if not unified_memory and placement == "gpu" and supports(help_text, "--lazy-mode"):
         args += ["--lazy-mode", "off"]
     if supports(help_text, "--batch-size", "--ubatch-size"):
-        # Keep the shared GPU's Talker and its compute buffers in mind.
-        args += ["--batch-size", "2048", "--ubatch-size", "512"]
+        # Unified memory must also accommodate the Talker and system. Unknown
+        # discrete capacity uses the smaller laptop settings.
+        batch, ubatch = ((512, 128) if unified_memory else
+                         (2048, 512) if gpu_memory_mib >= 36864 else (1024, 256))
+        args += ["--batch-size", str(batch), "--ubatch-size", str(ubatch)]
     if supports(help_text, "--metrics"):
         args += ["--metrics"]
     if profile == "accelerated" and supports(help_text, *NGRAM_FLAGS) and re.search(r"(?<![\w-])ngram-mod(?![\w-])", help_text):
+        n_min, n_max = (4, 12) if unified_memory else (8, 24)
         args += [
             "--spec-type", "ngram-mod",
             "--spec-ngram-mod-n-match", "24",
-            "--spec-ngram-mod-n-min", "8",
-            "--spec-ngram-mod-n-max", "24",
+            "--spec-ngram-mod-n-min", str(n_min),
+            "--spec-ngram-mod-n-max", str(n_max),
         ]
     return args
 
@@ -51,9 +55,10 @@ def main():
     parser.add_argument("--profile", choices=PROFILES, required=True)
     parser.add_argument("--placement", required=True)
     parser.add_argument("--unified-memory", action="store_true")
+    parser.add_argument("--gpu-memory-mib", type=int, default=0)
     args = parser.parse_args()
     for arg in launch_args(args.profile, args.placement, sys.stdin.read(),
-                           unified_memory=args.unified_memory):
+                           unified_memory=args.unified_memory, gpu_memory_mib=args.gpu_memory_mib):
         print(arg)
 
 

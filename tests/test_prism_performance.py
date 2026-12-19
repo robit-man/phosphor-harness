@@ -1,0 +1,115 @@
+import json
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+import tempfile
+import unittest
+
+from scripts.run_prism_backend import candidate_profile, ready_message, run
+
+
+class PrismPerformanceTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = {"schema": "robit.sophon-native-server.v1",
+                        "model": "../checkpoints/qwen", "connector": "./connector",
+                        "donor_config": "./donor", "speech_worker_url": "http://127.0.0.1:18213",
+                        "qwen4": {"attention": "eager", "host_expert_layers": 12,
+                                  "tokenizer_sha256": "a"*64, "encoder_sha256": "b"*64,
+                                  "adapter": {"path": "adapter.safetensors", "sha256": "c"*64}},
+                        "phosphor_harness": {"token_file": "portal.token"}}
+
+    def test_only_native_performance_fields_change(self):
+        changed = candidate_profile(self.profile, "accelerated")
+        self.assertEqual(changed["qwen4"]["attention"], "sdpa")
+        self.assertTrue(changed["qwen4"]["single_token_host_experts"])
+        changed["qwen4"].pop("single_token_host_experts")
+        changed["qwen4"]["attention"] = "eager"
+        self.assertEqual(changed, self.profile)
+        self.assertNotIn("single_token_host_experts", self.profile["qwen4"])
+
+    def test_auto_and_balanced_and_zero_host_layers(self):
+        self.assertEqual(candidate_profile(self.profile, "balanced"), self.profile)
+        self.assertNotIn("single_token_host_experts", candidate_profile(self.profile, "auto")["qwen4"])
+        self.profile["qwen4"]["host_expert_layers"] = 0
+        self.assertNotIn("single_token_host_experts", candidate_profile(self.profile, "accelerated")["qwen4"])
+        self.assertEqual(candidate_profile({"model": "other"}, "accelerated"), {"model": "other"})
+
+    def test_startup_retry_preserves_original_and_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "prism.json"
+            path.write_text(json.dumps(self.profile))
+            flags = ["--cuda-memory-limit-mib", "12000", "--port", "8765"]
+            calls = []
+            def runner(candidate, args):
+                self.assertEqual(candidate.parent, path.parent)
+                self.assertEqual(args, flags)
+                calls.append(candidate)
+                if candidate != path:
+                    self.assertEqual(candidate.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(json.loads(candidate.read_text())["model"], "../checkpoints/qwen")
+                    return 1, False, False
+                return 0, True, False
+            self.assertEqual(run(path, "accelerated", flags, runner), 0)
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(calls[0].exists())
+            self.assertEqual(json.loads(path.read_text()), self.profile)
+
+    def test_never_restarts_after_readiness_or_user_stop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "prism.json"
+            path.write_text(json.dumps(self.profile))
+            for outcome in ((1, True, False), (-15, False, True)):
+                calls = []
+                def runner(candidate, args):
+                    calls.append(candidate)
+                    return outcome
+                self.assertEqual(run(path, "accelerated", [], runner), outcome[0])
+                self.assertEqual(len(calls), 1)
+                self.assertFalse(calls[0].exists())
+
+    def test_real_wrapper_child_retries_pinned_native_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            native = root / "training_suite"
+            native.mkdir()
+            (native / "__init__.py").touch()
+            # A fake native backend follows the actual add_arguments/run_cli
+            # contract; no actual weights, CUDA device, speech or tools.
+            (native / "sophon_native_server.py").write_text(textwrap.dedent("""
+                import json
+                def add_arguments(parser):
+                    parser.add_argument("--profile", required=True)
+                    parser.add_argument("--cuda-memory-limit-mib", type=int, required=True)
+                    parser.add_argument("--port", type=int, required=True)
+                def run_cli(args):
+                    with open(args.profile) as source:
+                        profile = json.load(source)
+                    assert args.cuda_memory_limit_mib == 12000 and args.port == 8765
+                    assert profile["model"] == "../checkpoints/qwen"
+                    if profile["qwen4"]["attention"] == "sdpa":
+                        raise SystemExit(1)
+                    print(json.dumps({"status": "ready", "attention": "eager"}), flush=True)
+            """))
+            path = root / "prism.json"
+            path.write_text(json.dumps(self.profile))
+            wrapper = Path(__file__).resolve().parents[1] / "scripts" / "run_prism_backend.py"
+            result = subprocess.run([sys.executable, str(wrapper), "--profile", str(path),
+                                     "--performance-profile", "accelerated", "--cuda-memory-limit-mib",
+                                     "12000", "--port", "8765"], capture_output=True, text=True,
+                                    env=dict(os.environ, PYTHONPATH=str(root)), timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("retrying the unmodified profile", result.stderr)
+            self.assertTrue(any(ready_message(line) for line in result.stdout.splitlines()))
+            self.assertEqual(list(root.glob(".prism-perf-*")), [])
+            self.assertEqual(json.loads(path.read_text()), self.profile)
+
+    def test_ready_message_is_structured(self):
+        self.assertTrue(ready_message('{"status": "ready"}'))
+        self.assertFalse(ready_message("not ready"))
+        self.assertFalse(ready_message('{"status": "loading"}'))
+
+
+if __name__ == "__main__":
+    unittest.main()

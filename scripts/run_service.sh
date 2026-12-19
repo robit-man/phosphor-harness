@@ -29,7 +29,7 @@ performance_tool="$(dirname "$0")/performance_profile.py"
 # behavior; a pressure recovery also returns to the conservative profile.
 requested_performance=${performance_profile:-balanced}
 effective_performance=$requested_performance
-if [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} == 1 ]] || (( ${#jetson_args[@]} )); then
+if [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} == 1 ]]; then
     effective_performance=balanced
 fi
 if [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} == 1 && "$use_broker" == yes && ${2:-} != --scoped ]]; then
@@ -122,7 +122,16 @@ ready http://127.0.0.1:18213/health "$talker_pid"
 model=$weights/backplane/model-q4_k_m.gguf
 projector=$weights/backplane/mmproj-bf16.gguf
 server_help=
+profile_hardware=()
 if [[ "$effective_performance" != balanced ]]; then
+    if (( ${#jetson_args[@]} )); then
+        profile_hardware=(--unified-memory)
+    else
+        capacity=$(timeout --kill-after=1 4 nvidia-smi --id="$gpu" --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null || :)
+        if [[ "$capacity" =~ ^[[:space:]]*([0-9]+)[[:space:]]*$ ]]; then
+            profile_hardware=(--gpu-memory-mib "${BASH_REMATCH[1]}")
+        fi
+    fi
     if ! server_help=$(timeout --kill-after=2 15 "$llama" --help 2>&1); then
         printf 'Phosphor performance capability probe failed; keeping the balanced flags.\n' >&2
         effective_performance=balanced
@@ -177,7 +186,7 @@ for plan in "${plans[@]}"; do
     profile_args=()
     if [[ "$effective_performance" != balanced ]]; then
         if profile_lines=$(printf '%s\n' "$server_help" | "$voice_python" "$performance_tool" \
-                --profile "$effective_performance" --placement "$placement"); then
+                --profile "$effective_performance" --placement "$placement" "${profile_hardware[@]}"); then
             if [[ -n "$profile_lines" ]]; then mapfile -t profile_args <<< "$profile_lines"; fi
         else
             printf 'Phosphor performance profile selection failed; keeping the balanced flags.\n' >&2
@@ -200,7 +209,7 @@ for plan in "${plans[@]}"; do
             backplane_ready=yes
             break 2
         fi
-        if ((probe_status == 2 && ${#jetson_args[@]} > 0)) && [[ "$placement" == gpu ]]; then
+        if ((probe_status == 2 && ${#jetson_args[@]} > 0 && ${#profile_args[@]} == 0)) && [[ "$placement" == gpu ]]; then
             accelerated_timeout=yes
             printf 'Phosphor will try the CPU-mapped backplane after the Jetson GPU load timed out\n' >&2
         fi

@@ -14,6 +14,12 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "run_service.sh"
 
 class ServiceProfileTests(unittest.TestCase):
     def test_failed_speculative_launch_retries_original_args(self):
+        self.check_service(False)
+
+    def test_orin_speculation_retries_original_args(self):
+        self.check_service(True)
+
+    def check_service(self, unified):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             bindir = root / "bin"
@@ -45,6 +51,8 @@ class ServiceProfileTests(unittest.TestCase):
                     time.sleep(0.1)
                 elif args[0].endswith("context_size.py") and "--model" in args:
                     print("32768 gpu")
+                elif args[0].endswith("context_size.py") and "--talker-preflight" in args:
+                    pass
                 elif args[0].endswith("performance_profile.py"):
                     os.execv(sys.executable, [sys.executable, *args])
                 else:
@@ -100,7 +108,8 @@ class ServiceProfileTests(unittest.TestCase):
                 "performance_profile": "accelerated",
             }
             config.write_text("\n".join(f"{key}={shlex.quote(value)}" for key, value in values.items())
-                              + "\njetson_args=()\ncamera=()\n")
+                              + ("\njetson_args=(--unified-memory)\n" if unified else "\njetson_args=()\n")
+                              + "camera=()\n")
             env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"], TEST_ROOT=str(root))
             # Workers and HTTP calls are mocked, including port preflight. No
             # real GPU, audio device, tools, or localhost service is touched.
@@ -109,6 +118,9 @@ class ServiceProfileTests(unittest.TestCase):
             launches = [json.loads(line) for line in (root / "launches.jsonl").read_text().splitlines()]
             self.assertEqual(len(launches), 2, result.stdout + result.stderr)
             self.assertIn("--spec-type", launches[0])
+            self.assertEqual(launches[0][launches[0].index("--ubatch-size") + 1], "128" if unified else "256")
+            if unified:
+                self.assertNotIn("--lazy-mode", launches[0])
             self.assertNotIn("--spec-type", launches[1])
             self.assertNotIn("--lazy-mode", launches[1])
             for invocation in launches:

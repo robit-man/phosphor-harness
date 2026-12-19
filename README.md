@@ -51,22 +51,33 @@ package). Retain any existing manual install overrides:
 - `auto`: on discrete NVIDIA GPUs, prefer fully resident GPU contexts over
   larger CPU-KV placements; test fitted placement with GPU KV allowed before
   host-KV fitting. Use advertised batching, residency, and metrics flags.
-- `accelerated`: the same placement policy plus experimental, weight-free
-  N-gram speculative decoding (`24/8/24`) when the installed server advertises
-  the required options. The dense Ornith backplane needs its own qualification;
-  Qwen4 MoE's longer speculative drafts are not assumed optimal here.
+  On Jetson, retain unified-memory planning and use smaller batches.
+- `accelerated`: the same policy plus experimental, weight-free N-gram
+  speculative decoding when the installed server advertises the required options.
+
+| Hardware | Local Ornith batch / microbatch | Lookup / min / max draft |
+| --- | --- | --- |
+| RTX 3080 laptop / discrete GPU below 36 GiB reported | 1024 / 256 | 24 / 8 / 24 |
+| A100 40/80 GB / discrete GPU with at least 36 GiB reported | 2048 / 512 | 24 / 8 / 24 |
+| AGX Orin / Jetson unified memory | 512 / 128 | 24 / 4 / 12 |
+
+Unknown discrete capacity uses the laptop settings. The nominal 16 GB laptop
+admission check allows at least 15 GiB of reported VRAM (driver reservations
+can reduce what nvidia-smi reports). The dense Ornith backplane needs its own
+qualification; Qwen4 MoE's longer speculative drafts are not assumed optimal.
 
 No model or projector is replaced, no stock/draft weights are downloaded, and
-the pinned llama.cpp and its existing media, schema, and safety patches are
-preserved. Unsupported optional flags are omitted. If optional flags cause a
-startup failure, the same memory placement is retried without those flags;
-existing host-KV/CPU placement fallback remains. Memory-pressure recovery and
-Jetson use the balanced policy. The effective context is still read from the
-running server. Auto context retains the existing tiered planner; an explicit
-`--context` may request up to 1,048,576 tokens only when supported by the
-installed model metadata and available memory. In performance mode a smaller
-resident window can be preferred over a larger offloaded window. There is no
-promise of a million-token window for Ornith.
+the pinned llama.cpp and its existing media, schema, and CPU-projector patches
+are preserved. Unsupported optional flags are omitted. If optional flags cause
+a startup failure, the same memory placement is retried without those flags;
+existing host-KV/CPU placement fallback remains. Recovery after host memory
+pressure uses the balanced policy. Orin keeps the existing CUDA graph guard,
+unified-memory preflight and CPU-mapped fallback; it does not force eager tensor
+residency. The effective context is still read from the running server. Auto
+context retains the existing tiered planner; an explicit `--context` may
+request up to 1,048,576 tokens only when supported by model metadata and
+available memory. A smaller resident window can be preferred over a larger
+offloaded window. There is no promise of a million-token window for Ornith.
 
 Compare both profiles while the microphone, tools, and dreaming are idle:
 
@@ -75,15 +86,55 @@ phosphor benchmark --iterations 3 --max-tokens 160
 phosphor logs
 ```
 
-The text-only benchmark sends a fixed request without tools, reports the
-elapsed time to the first output delta and backend-provided token rates (or
-null if not supplied), and does not measure voice synthesis. Compare the same
-model, context, runtime revision, and GPU conditions across modes, then measure
-committed speech to first PCM, interruptions, native tool calls, audio and
-camera comprehension, and Talker playback separately. Do not enable the
-experimental profile fleet-wide before those hardware checks pass. Prism is a
-separate authenticated acoustic service; this local profile does not alter its
-backend or audio protocol.
+The text-only benchmark sends a fixed request without tools, reports elapsed
+time to the first output delta and backend-provided token rates (or null if
+not supplied), and does not measure voice synthesis.
+
+#### Native Phosphor Prism backend
+
+Prism uses the pinned native PyTorch Qwen4 acoustic server, not llama.cpp. The
+client's model selector does not start or reconfigure a remote backend. For an
+operator-managed **local Prism backend**, replace the existing native server
+invocation with the following command **inside its existing single-CUDA-UUID
+broker scope**, using its original native Python environment:
+
+```bash
+phosphor prism-backend --python /path/to/prism/venv/bin/python \
+  --profile /path/to/existing-native-profile.json \
+  --cuda-memory-limit-mib YOUR_EXISTING_LIMIT --performance-profile accelerated
+```
+
+Retain all other original native server arguments (port, origin, expression,
+timing, progressive speech, etc.). Supply `--python` first if overriding the
+installed voice Python. The wrapper uses the installed pinned Prism source;
+its native model dependencies and CUDA support must already be installed.
+Leave the authenticated client connection and Sophon speech worker unchanged.
+The command inherits the installed performance selection unless overridden.
+
+`auto` opts into native SDPA attention. `accelerated` additionally enables the
+native single-token expert-dispatch optimization when the original profile
+already places expert layers on the host. Neither mode changes expert
+placement, model pins, vision/audio towers, connectors, voice, tool routing,
+reasoning, token path, allocator limit, or broker scope. The wrapper writes a
+private temporary profile beside the original (so relative paths still work),
+removes it on exit and retries the original profile if the accelerated server
+exits before its structured readiness message. It never retries after a
+serving session has started or after an operator stop. Remote Prism servers
+must run the wrapper on the backend host, not the microphone client.
+
+The native BF16 checkpoint has a much larger footprint than the quantized
+Ornith GGUF. A laptop or AGX Orin may run the client without fitting the native
+Prism backend; there is no new native quantized checkpoint or claim that the
+full model fits 16 GB VRAM + 32 GB RAM or 32 GB unified memory. The wrapper
+does not bypass native CUDA UUID/allocator checks or invent a memory-fit
+configuration. These optimizations are candidates for testing on A100 and on
+a smaller host only if the original native backend can already load there.
+
+Compare the same model, context, hardware, and runtime revision across modes;
+record actual backend token rates where available, first committed speech to
+first PCM, interruptions, native tools, audio/camera comprehension, and Talker
+playback. Test both original and accelerated paths on the exact devices.
+Do not enable these experimental profiles fleet-wide before those checks pass.
 
 On Jetson, the service sizes its context using the available unified memory after the Talker loads. When the accelerated backplane cannot start, the CPU backplane can map the verified language, image and audio weights directly from disk. The mapped path keeps all input modalities and may take longer to answer. The Sophon Talker still requires a working CUDA runtime.
 

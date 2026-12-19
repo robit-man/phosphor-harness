@@ -15,6 +15,7 @@ usage() {
 Usage: phosphor [--doctor | --prepare-only] [--manual OPTIONS]
        phosphor {status|logs|stop|skills|tray|update|model [phosphor|prism]}
        phosphor benchmark [--iterations N] [--max-tokens N]
+       phosphor prism-backend [--python PATH] --profile FILE --cuda-memory-limit-mib N [--performance-profile PROFILE] [native server options]
 
 Without options, install dependencies and the verified model, select the default
 microphone and speaker, and start the Phosphor user service.
@@ -33,6 +34,20 @@ fail() { printf 'Phosphor: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1; }
 
 case "${1:-}" in
+    prism-backend)
+        shift
+        [[ -r "$root/service.env" ]] || fail "install Phosphor before starting a managed Prism backend"
+        source "$root/service.env"
+        [[ -r "$code/scripts/run_prism_backend.py" ]] || fail "upgrade Phosphor before starting a managed Prism backend"
+        native_python=$voice_python
+        if [[ "${1:-}" == --python ]]; then
+            (( $# >= 2 )) || fail "--python requires a path"
+            native_python=$2; shift 2
+        fi
+        # The server requires its own native model environment and the original
+        # authenticated acoustic profile. Do not select a device or bypass the broker.
+        export PYTHONPATH="$sources/prism_client:$code${PYTHONPATH:+:$PYTHONPATH}"
+        exec "$native_python" "$code/scripts/run_prism_backend.py" --performance-profile "${performance_profile:-balanced}" "$@" ;;
     benchmark)
         shift
         [[ -r "$root/current/scripts/benchmark_backplane.py" ]] || fail "install Phosphor to benchmark its local backplane"
@@ -147,7 +162,7 @@ if [[ ${#jetson_args[@]} -gt 0 ]]; then
     [[ "$gpu" == "$jetson_gpu" ]] || fail "select integrated Jetson CUDA device $jetson_gpu"
     export OMNI_CUDA_ARCHITECTURES=${jetson_sm/./}
 else
-    selected=$(awk -F ', *' -v wanted="$gpu" '$1 ~ /^GPU-/ && $2 >= 16000 && $3 >= 8 && (wanted == "" || $1 == wanted) {print $1, $3; exit}' <<< "$gpu_rows")
+    selected=$(awk -F ', *' -v wanted="$gpu" '$1 ~ /^GPU-/ && $2 >= 15360 && $3 >= 8 && (wanted == "" || $1 == wanted) {print $1, $3; exit}' <<< "$gpu_rows")
     [[ -n "$selected" ]] || fail "one NVIDIA Ampere or newer GPU with at least 16 GB is required"
     read -r gpu capability <<< "$selected"
     export OMNI_CUDA_ARCHITECTURES=${capability/./}
@@ -287,7 +302,7 @@ mkdir -p "$code/sophon_harness" "$code/scripts" "$state"
 cp "$here"/sophon_harness/*.py "$code/sophon_harness/"
 mkdir -p "$code/sophon_harness/voice_presets"
 cp "$here"/sophon_harness/voice_presets/*.safetensors "$code/sophon_harness/voice_presets/"
-cp "$here/scripts/supervise_service.sh" "$here/scripts/run_service.sh" "$here/scripts/context_size.py" "$here/scripts/performance_profile.py" "$here/scripts/benchmark_backplane.py" \
+cp "$here/scripts/supervise_service.sh" "$here/scripts/run_service.sh" "$here/scripts/context_size.py" "$here/scripts/performance_profile.py" "$here/scripts/benchmark_backplane.py" "$here/scripts/run_prism_backend.py" \
     "$here/scripts/fetch_phosphor.py" "$here/scripts/jetson_runtime.py" "$here/scripts/phosphor-weights.sha256" "$code/scripts/"
 cp "$here/ornith-profile.example.json" "$code/"
 profile=$(realpath "${profile:-$code/ornith-profile.example.json}")

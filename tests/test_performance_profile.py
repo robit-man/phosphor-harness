@@ -24,7 +24,8 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(launch_args("balanced", "gpu", HELP), [])
         for placement in ("host-kv", "fit", "cpu-mmap"):
             self.assertEqual(launch_args("accelerated", placement, HELP), [])
-        self.assertEqual(launch_args("accelerated", "gpu", HELP, unified_memory=True), [])
+        self.assertEqual(launch_args("balanced", "gpu", HELP, unified_memory=True), [])
+        self.assertEqual(launch_args("accelerated", "cpu-mmap", HELP, unified_memory=True), [])
 
     def test_auto_uses_residency_batch_without_unqualified_speculation(self):
         args = launch_args("auto", "gpu", HELP)
@@ -43,6 +44,20 @@ class ProfileTests(unittest.TestCase):
         self.assertLessEqual(int(opts["--spec-ngram-mod-n-min"]), int(opts["--spec-ngram-mod-n-max"]))
         for flag in ("--spec-synth-len", "--spec-synth-rates", "--spec-draft-model"):
             self.assertNotIn(flag, args)
+
+    def test_hardware_profiles_bound_batch_and_draft(self):
+        for memory, unified, batch, ubatch, n_min, n_max in (
+            (15982, False, 1024, 256, 8, 24),
+            (81920, False, 2048, 512, 8, 24),
+            (0, True, 512, 128, 4, 12),
+        ):
+            with self.subTest(memory=memory, unified=unified):
+                args = launch_args("accelerated", "gpu", HELP, unified_memory=unified, gpu_memory_mib=memory)
+                for flag, value in (("--batch-size", batch), ("--ubatch-size", ubatch),
+                                    ("--spec-ngram-mod-n-min", n_min), ("--spec-ngram-mod-n-max", n_max)):
+                    self.assertEqual(args[args.index(flag)+1], str(value))
+                self.assertEqual("--lazy-mode" in args, not unified)
+        self.assertNotIn("--spec-type", launch_args("auto", "gpu", HELP, unified_memory=True))
 
     def test_missing_flags_or_type_are_not_passed(self):
         self.assertEqual(launch_args("accelerated", "gpu", ""), [])
