@@ -141,7 +141,7 @@ def read_model_memory(model, projector, gguf_path):
                        kv_per_token, number("context_length"))
 
 
-def desktop_plans(host_free, gpu_free, model, requested=None):
+def desktop_plans(host_free, gpu_free, model, requested=None, *, prefer_gpu=False):
     gpu_budget = max(0, gpu_free - max(512 * MIB, model.weights // 14))
     host_budget = max(0, host_free - max(2_048 * MIB, host_free // 5))
     plans = []
@@ -153,8 +153,18 @@ def desktop_plans(host_free, gpu_free, model, requested=None):
             plans.append((tokens, "gpu"))
         if model.weights <= gpu_budget and cache <= host_budget:
             plans.append((tokens, "host-kv"))
+        # Allow the server to keep KV on its compute devices in the opt-in
+        # profile. Keep an intentionally conservative bound on host weights,
+        # and retain the original host-KV fitted path as a fallback.
+        if prefer_gpu and model.projector + cache <= gpu_budget and model.weights <= host_budget:
+            plans.append((tokens, "fit-kv"))
         if model.projector < gpu_budget and model.weights + cache <= host_budget:
             plans.append((tokens, "fit"))
+    if prefer_gpu:
+        # A smaller fully resident window often decodes faster than a larger
+        # CPU-KV window. Explicit context requests still have only one tier.
+        priority = {"gpu": 0, "fit-kv": 1, "host-kv": 2, "fit": 3}
+        plans.sort(key=lambda plan: (priority[plan[1]], -plan[0]))
     return plans
 
 
@@ -186,6 +196,7 @@ def main():
     parser.add_argument("--gpu", default="")
     parser.add_argument("--unified-memory", action="store_true")
     parser.add_argument("--context", type=int)
+    parser.add_argument("--prefer-gpu", action="store_true")
     parser.add_argument("--max-context", type=int, choices=CONTEXT_TIERS)
     parser.add_argument("--lower-context", type=int)
     parser.add_argument("--host-preflight", action="store_true")
@@ -230,7 +241,7 @@ def main():
             plans = jetson_plans(host_free, model, args.context)
         else:
             gpu_free = free_gpu_bytes(args.gpu)
-            plans = desktop_plans(host_free, gpu_free, model, args.context)
+            plans = desktop_plans(host_free, gpu_free, model, args.context, prefer_gpu=args.prefer_gpu)
     except ValueError as error:
         memory_unavailable(f"Phosphor could not measure memory for the backplane: {error}")
     else:
