@@ -24,6 +24,14 @@ if [[ "$selected" == prism ]]; then
         --ready "$state/voice.ready" --source "$microphone" --sink "$speaker"
 fi
 memory_tool="$(dirname "$0")/context_size.py"
+performance_tool="$(dirname "$0")/performance_profile.py"
+# Older installations lack the new setting. Retain their qualified launch
+# behavior; a pressure recovery also returns to the conservative profile.
+requested_performance=${performance_profile:-balanced}
+effective_performance=$requested_performance
+if [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} == 1 ]] || (( ${#jetson_args[@]} )); then
+    effective_performance=balanced
+fi
 if [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} == 1 && "$use_broker" == yes && ${2:-} != --scoped ]]; then
     "$voice_python" "$memory_tool" --host-preflight
 fi
@@ -113,6 +121,14 @@ talker_pid=${pids[-1]}
 ready http://127.0.0.1:18213/health "$talker_pid"
 model=$weights/backplane/model-q4_k_m.gguf
 projector=$weights/backplane/mmproj-bf16.gguf
+server_help=
+if [[ "$effective_performance" != balanced ]]; then
+    if ! server_help=$(timeout --kill-after=2 15 "$llama" --help 2>&1); then
+        printf 'Phosphor performance capability probe failed; keeping the balanced flags.\n' >&2
+        effective_performance=balanced
+    fi
+fi
+printf 'Phosphor performance profile: requested %s, candidate %s\n' "$requested_performance" "$effective_performance"
 context_args=()
 if [[ "$context" != auto ]]; then
     context_args=(--context "$context")
@@ -123,6 +139,9 @@ if (( ${#jetson_args[@]} )); then
     memory_args_plan=(--unified-memory)
 else
     memory_args_plan=(--gpu "${CUDA_VISIBLE_DEVICES:-$gpu}")
+    if [[ "$effective_performance" != balanced ]]; then
+        memory_args_plan+=(--prefer-gpu)
+    fi
 fi
 plan_text=$("$voice_python" "$memory_tool" --model "$model" --projector "$projector" \
     --gguf-path "$sources/llama_cpp/gguf-py" "${memory_args_plan[@]}" "${context_args[@]}")
@@ -142,6 +161,7 @@ for plan in "${plans[@]}"; do
     launcher=("$llama")
     case "$placement" in
         host-kv) placement_args+=(--no-kv-offload) ;;
+        fit-kv) placement_args=(--gpu-layers auto --fit on --fit-target 1024 --flash-attn on) ;;
         fit) placement_args=(--gpu-layers auto --fit on --fit-target 512 --no-kv-offload --flash-attn on) ;;
         cpu-mmap)
             device_args=(--device none --no-mmproj-offload)
@@ -154,29 +174,53 @@ for plan in "${plans[@]}"; do
     if [[ -n ${PHOSPHOR_CONTEXT_ATTEMPT_FILE:-} ]]; then
         printf '%s\n' "$context" > "$PHOSPHOR_CONTEXT_ATTEMPT_FILE"
     fi
-    start "${launcher[@]}" --model "$model" --mmproj "$projector" \
-        --alias phosphor --host 127.0.0.1 --port 18215 --no-webui --jinja \
-        --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
-        "${device_args[@]}" "${placement_args[@]}" --ctx-size "$context" \
-        --parallel 1 "${cache_args[@]}"
-    probe_status=0
-    ready http://127.0.0.1:18215/health "${pids[-1]}" 200 "$backplane_deadline" "$backplane_limit" || probe_status=$?
-    if ((probe_status == 0)) && kill -0 "$talker_pid" 2>/dev/null; then
-        backplane_ready=yes
+    profile_args=()
+    if [[ "$effective_performance" != balanced ]]; then
+        if profile_lines=$(printf '%s\n' "$server_help" | "$voice_python" "$performance_tool" \
+                --profile "$effective_performance" --placement "$placement"); then
+            if [[ -n "$profile_lines" ]]; then mapfile -t profile_args <<< "$profile_lines"; fi
+        else
+            printf 'Phosphor performance profile selection failed; keeping the balanced flags.\n' >&2
+            effective_performance=balanced
+        fi
+    fi
+    while true; do
+        active_performance=balanced
+        if (( ${#profile_args[@]} )); then active_performance=$effective_performance; fi
+        printf 'Phosphor backplane launch profile: %s, optional flags: %s\n' \
+            "$active_performance" "${profile_args[*]:-none}"
+        start "${launcher[@]}" --model "$model" --mmproj "$projector" \
+            --alias phosphor --host 127.0.0.1 --port 18215 --no-webui --jinja \
+            --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
+            "${device_args[@]}" "${placement_args[@]}" --ctx-size "$context" \
+            --parallel 1 "${cache_args[@]}" "${profile_args[@]}"
+        probe_status=0
+        ready http://127.0.0.1:18215/health "${pids[-1]}" 200 "$backplane_deadline" "$backplane_limit" || probe_status=$?
+        if ((probe_status == 0)) && kill -0 "$talker_pid" 2>/dev/null; then
+            backplane_ready=yes
+            break 2
+        fi
+        if ((probe_status == 2 && ${#jetson_args[@]} > 0)) && [[ "$placement" == gpu ]]; then
+            accelerated_timeout=yes
+            printf 'Phosphor will try the CPU-mapped backplane after the Jetson GPU load timed out\n' >&2
+        fi
+        kill "${pids[-1]}" 2>/dev/null || :
+        wait "${pids[-1]}" 2>/dev/null || :
+        unset 'pids[-1]'
+        if (( ${#profile_args[@]} )); then
+            kill -0 "$talker_pid" 2>/dev/null || exit 1
+            printf 'Phosphor accelerated flags did not reach readiness; retrying without them.\n' >&2
+            profile_args=()
+            effective_performance=balanced
+            continue
+        fi
         break
-    fi
-    if ((probe_status == 2 && ${#jetson_args[@]} > 0)) && [[ "$placement" == gpu ]]; then
-        accelerated_timeout=yes
-        printf 'Phosphor will try the CPU-mapped backplane after the Jetson GPU load timed out\n' >&2
-    fi
-    kill "${pids[-1]}" 2>/dev/null || :
-    wait "${pids[-1]}" 2>/dev/null || :
-    unset 'pids[-1]'
+    done
 done
 [[ "$backplane_ready" == yes ]] || exit 1
 context=$(curl -fsS --max-time 5 http://127.0.0.1:18215/props | "$voice_python" -c \
     'import json, sys; print(int(json.load(sys.stdin)["default_generation_settings"]["n_ctx"]))')
-printf 'Phosphor context size: %s tokens, placement %s\n' "$context" "$placement"
+printf 'Phosphor context size: %s tokens, placement %s, performance profile %s\n' "$context" "$placement" "$active_performance"
 export PHOSPHOR_CONTEXT_TOKENS="$context"
 start "$tools_python" -m sophon_harness.portal_server \
     --adapters "$sources/qwen_omni_adapters" --state "$state" --workspace "$state/workspace" \
