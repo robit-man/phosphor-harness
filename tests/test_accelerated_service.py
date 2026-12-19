@@ -1,0 +1,124 @@
+"""Exercise the service's real startup and retry control flow with fake workers."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "run_service.sh"
+
+
+class ServiceProfileTests(unittest.TestCase):
+    def test_failed_speculative_launch_retries_original_args(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            state = root / "state"
+            state.mkdir()
+
+            def executable(name, source):
+                path = bindir / name
+                path.write_text(textwrap.dedent(source).lstrip())
+                path.chmod(0o755)
+                return path
+
+            python = executable("fake-python", r"""
+                #!/usr/bin/env python3
+                import os
+                import sys
+                import time
+                args = sys.argv[1:]
+                if args[0] == "-":
+                    sys.stdin.read()
+                elif args[0] == "-c":
+                    exec(args[1])
+                elif args[:2] == ["-m", "sophon_harness.preferences"]:
+                    print("-\n-\nGPU-test\nno")
+                elif args[:2] == ["-m", "sophon_harness.control"]:
+                    print("phosphor")
+                elif args[:2] == ["-m", "sophon_harness.cli"]:
+                    time.sleep(0.1)
+                elif args[0].endswith("context_size.py") and "--model" in args:
+                    print("32768 gpu")
+                elif args[0].endswith("performance_profile.py"):
+                    os.execv(sys.executable, [sys.executable, *args])
+                else:
+                    time.sleep(60)
+            """)
+            llama = executable("fake-llama", r"""
+                #!/usr/bin/env python3
+                import json
+                import os
+                from pathlib import Path
+                import sys
+                import time
+                args = sys.argv[1:]
+                if args == ["--help"]:
+                    print("--lazy-mode MODE\n--batch-size N\n--ubatch-size N\n--metrics\n"
+                          "--spec-type [none|ngram-mod]\n--spec-ngram-mod-n-match N\n"
+                          "--spec-ngram-mod-n-min N\n--spec-ngram-mod-n-max N")
+                    sys.exit(0)
+                root = Path(os.environ["TEST_ROOT"])
+                with (root / "launches.jsonl").open("a") as f:
+                    f.write(json.dumps(args) + "\n")
+                if "--spec-type" in args:
+                    sys.exit(1)
+                (root / "backplane.ready").touch()
+                time.sleep(60)
+            """)
+            executable("curl", r"""
+                #!/usr/bin/env python3
+                import json
+                import os
+                from pathlib import Path
+                import sys
+                args = sys.argv[1:]
+                url = args[-1]
+                if url.endswith("/props"):
+                    print(json.dumps({"default_generation_settings": {"n_ctx": 32768}}))
+                elif ":18215/" in url:
+                    print("200" if (Path(os.environ["TEST_ROOT"]) / "backplane.ready").exists() else "503", end="")
+                elif ":18214/" in url:
+                    print("401", end="")
+                else:
+                    print("200", end="")
+            """)
+            config = root / "service.env"
+            import shlex
+            values = {
+                "code": str(root), "state": str(state), "profile": "unused",
+                "microphone": "", "speaker": "", "channels": "1", "channel": "0",
+                "context": "auto", "gpu": "GPU-test", "use_broker": "no",
+                "llama": str(llama), "tools_python": str(python),
+                "talker_python": str(python), "voice_python": str(python),
+                "weights": str(root / "weights"), "sources": str(root / "sources"),
+                "performance_profile": "accelerated",
+            }
+            config.write_text("\n".join(f"{key}={shlex.quote(value)}" for key, value in values.items())
+                              + "\njetson_args=()\ncamera=()\n")
+            env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"], TEST_ROOT=str(root))
+            # Workers and HTTP calls are mocked, including port preflight. No
+            # real GPU, audio device, tools, or localhost service is touched.
+            result = subprocess.run(["bash", str(SCRIPT), str(config)], env=env,
+                                    capture_output=True, text=True, timeout=20)
+            launches = [json.loads(line) for line in (root / "launches.jsonl").read_text().splitlines()]
+            self.assertEqual(len(launches), 2, result.stdout + result.stderr)
+            self.assertIn("--spec-type", launches[0])
+            self.assertNotIn("--spec-type", launches[1])
+            self.assertNotIn("--lazy-mode", launches[1])
+            for invocation in launches:
+                self.assertIn("--mmproj", invocation)
+                self.assertIn("--jinja", invocation)
+                self.assertEqual(invocation[invocation.index("--ctx-size") + 1], "32768")
+            self.assertIn("retrying without them", result.stderr)
+            self.assertIn("performance profile balanced", result.stdout)
+            self.assertEqual(result.returncode, 1)  # fake voice worker finishes instead of staying resident
+
+
+if __name__ == "__main__":
+    unittest.main()
