@@ -36,6 +36,55 @@ Automatic setup targets Ubuntu/Debian with a PulseAudio-compatible user session 
 
 Use `phosphor --doctor` to see the full L4T release, CUDA driver API level, integrated GPU compute capability and proposed runtime. Orin with CUDA 13.2 or newer uses PyTorch 2.13.0 and TorchAudio 2.11.1 from the CUDA 13.2 index in a separate environment. The installer still uses NVIDIA's JetPack 6 wheels on supported Orin installations with Python 3.10. Other ARM64 configurations use the matching CUDA 12.6 or CUDA 13.0 wheels or a compatible system installation. Setup runs FP16 and BF16 CUDA operations, the Talker's audio resampler and a CUDA mel spectrogram before marking the environment ready. A custom distribution can provide an existing environment with `--manual --voice-python`. The model requires an integrated NVIDIA GPU with compute capability 8.0 or newer, sufficient unified memory, and Python 3.10–3.12. [NVIDIA JetPack release archive](https://developer.nvidia.com/embedded/jetpack-archive) · [NVIDIA's Orin PyTorch configuration](https://github.com/NVIDIA/Isaac-GR00T/tree/main/scripts/deployment)
 
+### Backplane performance profiles (experimental)
+
+The local Ornith backplane already uses the verified model/projector pair, CUDA,
+Flash Attention, and Q8 KV on eligible GPU placements. Opt into a performance
+profile from a source checkout containing these changes (or a future qualified
+package). Retain any existing manual install overrides:
+
+```bash
+./quickstart.sh --manual --performance-profile accelerated --context auto
+```
+
+- `balanced` (default): unchanged memory planning and launch flags.
+- `auto`: on discrete NVIDIA GPUs, prefer fully resident GPU contexts over
+  larger CPU-KV placements; test fitted placement with GPU KV allowed before
+  host-KV fitting. Use advertised batching, residency, and metrics flags.
+- `accelerated`: the same placement policy plus experimental, weight-free
+  N-gram speculative decoding (`24/8/24`) when the installed server advertises
+  the required options. The dense Ornith backplane needs its own qualification;
+  Qwen4 MoE's longer speculative drafts are not assumed optimal here.
+
+No model or projector is replaced, no stock/draft weights are downloaded, and
+the pinned llama.cpp and its existing media, schema, and safety patches are
+preserved. Unsupported optional flags are omitted. If optional flags cause a
+startup failure, the same memory placement is retried without those flags;
+existing host-KV/CPU placement fallback remains. Memory-pressure recovery and
+Jetson use the balanced policy. The effective context is still read from the
+running server. Auto context retains the existing tiered planner; an explicit
+`--context` may request up to 1,048,576 tokens only when supported by the
+installed model metadata and available memory. In performance mode a smaller
+resident window can be preferred over a larger offloaded window. There is no
+promise of a million-token window for Ornith.
+
+Compare both profiles while the microphone, tools, and dreaming are idle:
+
+```bash
+phosphor benchmark --iterations 3 --max-tokens 160
+phosphor logs
+```
+
+The text-only benchmark sends a fixed request without tools, reports the
+elapsed time to the first output delta and backend-provided token rates (or
+null if not supplied), and does not measure voice synthesis. Compare the same
+model, context, runtime revision, and GPU conditions across modes, then measure
+committed speech to first PCM, interruptions, native tool calls, audio and
+camera comprehension, and Talker playback separately. Do not enable the
+experimental profile fleet-wide before those hardware checks pass. Prism is a
+separate authenticated acoustic service; this local profile does not alter its
+backend or audio protocol.
+
 On Jetson, the service sizes its context using the available unified memory after the Talker loads. When the accelerated backplane cannot start, the CPU backplane can map the verified language, image and audio weights directly from disk. The mapped path keeps all input modalities and may take longer to answer. The Sophon Talker still requires a working CUDA runtime.
 
 Supply explicit settings with `--manual`. For example:
