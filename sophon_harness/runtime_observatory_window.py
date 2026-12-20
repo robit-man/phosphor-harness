@@ -113,8 +113,8 @@ def rounded_rectangle(ctx, x, y, width, height, radius=3):
     ctx.close_path()
 
 
-def draw_interval(ctx, x0, x1, y, closed, opacity):
-    width, height = max(3, x1 - x0), 17
+def draw_interval(ctx, x0, x1, y, closed, opacity, birth=1):
+    width, height = max(3, x1 - x0), max(1, 17 * birth)
     top = y - height / 2
     ctx.save()
     rounded_rectangle(ctx, x0, top, width, height)
@@ -123,7 +123,7 @@ def draw_interval(ctx, x0, x1, y, closed, opacity):
     ctx.clip()
     ctx.set_source_rgba(*AMBER, .48 * opacity)
     ctx.set_line_width(.8)
-    for offset in range(-height, int(width) + height, 7):
+    for offset in range(-math.ceil(height), math.ceil(width + height), 7):
         ctx.move_to(x0 + offset, top + height)
         ctx.line_to(x0 + offset + height, top)
     ctx.stroke()
@@ -135,13 +135,57 @@ def draw_interval(ctx, x0, x1, y, closed, opacity):
     else:
         # The streaming end remains open. Its measured return closes the outline.
         ctx.move_to(x0 + width, top)
-        radius = min(3, width / 2)
+        radius = min(3, width / 2, height / 2)
         ctx.line_to(x0 + radius, top)
         ctx.arc_negative(x0 + radius, top + radius, radius, -math.pi / 2, -math.pi)
         ctx.line_to(x0, top + height - radius)
         ctx.arc_negative(x0 + radius, top + height - radius, radius, math.pi, math.pi / 2)
         ctx.line_to(x0 + width, top + height)
     ctx.stroke()
+
+
+def elastic_birth(age):
+    if age <= 0:
+        return 0
+    return max(0, min(1.12, 1 - math.exp(-age * 8) * math.cos(age * 13)))
+
+
+def branch(ctx, anchor_x, anchor_y, edge_x, middle_y, opacity):
+    # Join the diagonal branch to a horizontal rail through a small rounded elbow.
+    dx, dy = edge_x - anchor_x, middle_y - anchor_y
+    direction = 1 if dx >= 0 else -1
+    elbow_x = anchor_x + direction * min(abs(dy), max(0, abs(dx) - 5))
+    diagonal = math.hypot(elbow_x - anchor_x, dy)
+    horizontal = abs(edge_x - elbow_x)
+    radius = min(3, diagonal / 2, horizontal / 2)
+    ctx.set_source_rgba(*AMBER, opacity * .78)
+    ctx.set_line_width(.9)
+    ctx.move_to(anchor_x, anchor_y)
+    if diagonal > 0 and radius > 0:
+        ax = elbow_x - (elbow_x - anchor_x) / diagonal * radius
+        ay = middle_y - dy / diagonal * radius
+        bx = elbow_x + direction * radius
+        ctx.line_to(ax, ay)
+        ctx.curve_to(ax + (elbow_x - ax) * 2 / 3, ay + (middle_y - ay) * 2 / 3,
+                     bx + (elbow_x - bx) * 2 / 3, middle_y, bx, middle_y)
+    else:
+        ctx.line_to(elbow_x, middle_y)
+    ctx.line_to(edge_x, middle_y)
+    ctx.stroke()
+
+
+COMPACT_LABELS = {
+    "speech_detected": "HEARING", "client.speech_detected": "HEARING", "draft_started": "DRAFT",
+    "input.staged": "STAGED", "input.committed": "COMMIT", "turn_committed": "COMMIT",
+    "voice_transcript": "HEARD", "voice_model_started": "MODEL", "voice_model_timing": "MODEL",
+    "tool_dispatch": "TOOL", "tool_dispatch_end": "RETURN", "response.tool.call": "TOOL",
+    "tool.result": "RETURN", "tool_result": "RETURN", "response.text.final": "REPLY",
+    "voice_reply_prepared": "REPLY", "client.first_pcm_received": "PCM RX", "first_generated_pcm": "PCM GEN",
+    "first_non_silent_pcm": "PCM OUT", "client.playback_opened": "PLAY", "client.playback_drained": "DRAIN",
+    "client.playback_aborted": "ABORT", "response.done": "DONE", "turn_complete": "DONE",
+    "response.cancel": "CANCEL", "barge_in": "INTERRUPT", "turn_failed": "FAIL", "task_resumed": "RESUME",
+    "interruption_disposition": "DECISION", "listening": "LISTEN", "voice_ready": "READY",
+}
 
 
 def description(packet):
@@ -178,6 +222,7 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         self.filters = set(CHANNELS)
         self.last_render = None
         self.callouts = {}
+        self.hover_point = None
         self.last_frame = time.monotonic()
         root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13, margin=18)
         self.add(root_box)
@@ -232,8 +277,10 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         self.scope = Gtk.DrawingArea()
         self.scope.set_size_request(280, 230)
         self.scope.connect("draw", self.draw_scope)
-        self.scope.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.scope.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
         self.scope.connect("button-press-event", self.select_trace)
+        self.scope.connect("motion-notify-event", self.hover_motion)
+        self.scope.connect("leave-notify-event", self.hover_leave)
         split.pack1(self.scope, resize=True, shrink=False)
         packet = self.packet_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=10)
         packet.set_no_show_all(True)
@@ -307,8 +354,18 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             self.packet_panel.hide()
         self.scope.queue_draw()
 
+    def hover_motion(self, _widget, event):
+        self.hover_point = (event.x, event.y)
+        self.scope.queue_draw()
+        return False
+
+    def hover_leave(self, _widget, _event):
+        self.hover_point = None
+        self.scope.queue_draw()
+        return False
+
     def select_trace(self, widget, event):
-        left, right, top, bottom = 93, widget.get_allocated_width() - 58, 30, widget.get_allocated_height() - 14
+        left, right, top, bottom = 93, widget.get_allocated_width() - 58, 30, widget.get_allocated_height() - 30
         if not (left <= event.x <= right and top <= event.y <= bottom):
             return False
         channel = CHANNELS[min(len(CHANNELS) - 1, int((event.y - top) / (bottom - top) * len(CHANNELS)))]
@@ -441,7 +498,7 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         ctx.set_source_rgb(*MUTED)
         ctx.set_line_width(1)
         ctx.stroke()
-        left, right, top, bottom = 93, width - 58, 30, height - 14
+        left, right, top, bottom = 93, width - 58, 30, height - 30
         if right <= left or bottom <= top:
             return False
         lane = (bottom - top) / len(CHANNELS)
@@ -454,6 +511,8 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             if x - last_label >= 56 and (age == 0 or right - x >= 56):
                 label = time.strftime("%H:%M:%S", time.localtime(self.now - age))
                 text(ctx, x - 24, 20, label, 9, MUTED)
+                age_label = f"+{age // 60}m{age % 60:02d}s" if age >= 60 and age % 60 else (f"+{age // 60}m" if age >= 60 else f"+{age}s")
+                text(ctx, x - 18, bottom + 16, age_label, 9, MUTED)
                 last_label = x
         for index, channel in enumerate(CHANNELS):
             y = top + lane * (index + .5)
@@ -466,7 +525,9 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             ctx.line_to(width - 3, y + 12); ctx.line_to(right + 12, y + 12); ctx.close_path(); ctx.stroke()
             text(ctx, right + 17, y + 4, f"{counts[channel]:02d}", 11, AMBER)
         annotations = []
+        hover_candidates = []
         cutoff = self.now - self.period
+        motion = Gtk.Settings.get_default().get_property("gtk-enable-animations") and not self.paused
         intervals = event_intervals(self.events)
         for interval in intervals:
             channel = interval["channel"]
@@ -477,22 +538,44 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             x1 = left + (right - left) * time_position(self.now - end, self.period)
             y = top + lane * (CHANNELS.index(channel) + .5)
             age = self.now - end
+            birth = elastic_birth(self.now - interval["start"]) if motion else 1
             draw_interval(ctx, x0, x1, y, interval["end"] is not None,
-                          max(.4, 1 - .5 * min(1, max(0, age) / 120)))
+                          max(.4, 1 - .5 * min(1, max(0, age) / 120)), birth)
+            identifier = (channel, interval["start"], interval["packet"].get("request_id") or interval["packet"].get("call_id"))
+            item = (interval["packet"], x1, y, age, interval["end"] is None, identifier)
             if interval["end"] is None or age < 12.2:
-                annotations.append((interval["packet"], x1, y, age, interval["end"] is None,
-                                    (channel, interval["start"], interval["packet"].get("request_id") or interval["packet"].get("call_id"))))
+                annotations.append(item)
+            if self.hover_point is not None:
+                mouse_x, mouse_y = self.hover_point
+                if x0 - 12 <= mouse_x <= x1 + 12 and abs(mouse_y - y) <= 16:
+                    hover_candidates.append((abs(mouse_y - y) + max(x0 - mouse_x, mouse_x - x1, 0), item))
         for event in events:
             age = self.now - event["time"]
             x = left + (right - left) * time_position(age, self.period)
             y = top + lane * (CHANNELS.index(event["channel"]) + .5)
             opacity = max(.35, 1 - .4 * min(1, max(0, age) / 120))
-            ctx.set_source_rgba(*HOT, opacity); ctx.set_line_width(.8)
-            ctx.move_to(x, y - 10); ctx.line_to(x, y + 10); ctx.stroke()
-            ctx.arc(x, y, 1.7, 0, 6.283); ctx.fill()
+            if event["event"] in {"voice_model_started", "voice_model_timing", "tool_dispatch", "tool_dispatch_end",
+                                   "speech_detected", "client.speech_detected", "turn_committed", "input.committed",
+                                   "turn_complete", "turn_failed", "barge_in", "response.done", "response.cancel",
+                                   "first_non_silent_pcm", "client.playback_opened", "client.playback_drained",
+                                   "client.playback_aborted", "response.tool.call", "tool.result"}:
+                continue
+            # Instantaneous receipts remain compact packets; streaming operations have their own interval above.
+            ctx.set_source_rgba(*AMBER, opacity)
+            rounded_rectangle(ctx, x - 2, y - 5, 4, 10, 2)
+            ctx.fill()
+            item = (event, x, y, age, False, (event["channel"], event["time"], event["event"]))
             if age < 12.2 and event["event"] not in {"voice_model_started", "voice_model_timing", "tool_dispatch", "tool_dispatch_end"}:
-                annotations.append((event, x, y, age, False, (event["channel"], event["time"], event["event"])))
-        motion = Gtk.Settings.get_default().get_property("gtk-enable-animations") and not self.paused
+                annotations.append(item)
+            if self.hover_point is not None:
+                mouse_x, mouse_y = self.hover_point
+                if abs(mouse_x - x) <= 12 and abs(mouse_y - y) <= 16:
+                    hover_candidates.append((abs(mouse_x - x) + abs(mouse_y - y), item))
+        hovered = None
+        if hover_candidates:
+            hovered = min(hover_candidates, key=lambda item: item[0])[1]
+            annotations = [item for item in annotations if item[5] != hovered[5]]
+            annotations.insert(0, (hovered[0], hovered[1], hovered[2], hovered[3], True, hovered[5]))
         elapsed = min(.12, max(.001, time.monotonic() - self.last_frame))
         self.last_frame = time.monotonic()
         step = 1 - math.exp(-elapsed / .125) if motion else 1
@@ -503,12 +586,12 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             expansion, opacity = (1, 1) if active else annotation_life(age)
             if opacity < .02:
                 continue
-            label = description(packet) if expansion > .42 else packet["event"].replace("_", " ")
+            label = description(packet) if expansion > .42 else COMPACT_LABELS.get(packet["event"], packet["event"].replace("_", " "))
             ctx.select_font_face(FONT); ctx.set_font_size(9)
             box_width = min(max(44, ctx.text_extents(label).x_advance + 14), max(44, right - left), 68 + 170 * expansion)
             height_box = 19
-            candidates = [(x - box_width - 15, y - 27), (x - box_width - 15, y + 9),
-                          (x + 15, y - 27), (x + 15, y + 9)]
+            candidates = [(x - box_width - 36, y - 36), (x - box_width - 36, y + 17),
+                          (x + 36, y - 36), (x + 36, y + 17)]
             for proposed_x, proposed_y in candidates:
                 bx = max(left + 2, min(right - box_width - 2, proposed_x))
                 by = max(top + 2, min(bottom - height_box - 2, proposed_y))
@@ -522,22 +605,30 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
                     break
         for identifier, target in targets.items():
             if identifier not in self.callouts:
-                self.callouts[identifier] = [*target[:3], 0.0, *target[4:]]
+                self.callouts[identifier] = [target[0] + 6, target[1] + 11, max(12, target[2] * .25),
+                                             0.0, *target[4:], 0.0, 0.0, 0.0]
         for identifier, box in list(self.callouts.items()):
-            target = targets.get(identifier, (*box[:3], 0.0, *box[4:]))
-            for index in range(6):
-                box[index] += (target[index] - box[index]) * step
-            box[6] = target[6]
-            bx, by, box_width, opacity, anchor_x, anchor_y, label = box
+            target = targets.get(identifier, (*box[:3], 0.0, *box[4:7]))
+            for index in range(3):
+                velocity = box[7 + index]
+                if motion:
+                    dt = min(.06, elapsed)
+                    velocity = (velocity + (target[index] - box[index]) * 120 * dt) * math.exp(-14 * dt)
+                    box[index] += velocity * dt
+                else:
+                    velocity = 0
+                    box[index] = target[index]
+                box[7 + index] = velocity
+            box[3] += (target[3] - box[3]) * step
+            box[4:7] = target[4:7]
+            bx, by, box_width, opacity, anchor_x, anchor_y, label = box[:7]
             if opacity < .02:
                 if identifier not in targets:
                     del self.callouts[identifier]
                 continue
             edge = bx + box_width if anchor_x >= bx + box_width / 2 else bx
-            bend = edge + (7 if anchor_x >= edge else -7)
             middle = by + 9
-            ctx.set_source_rgba(*AMBER, opacity * .8); ctx.set_line_width(.8)
-            ctx.move_to(anchor_x, anchor_y); ctx.line_to(bend, middle); ctx.line_to(edge, middle); ctx.stroke()
+            branch(ctx, anchor_x, anchor_y, edge, middle, opacity)
             ctx.set_source_rgba(.06, .025, .012, opacity * .93)
             rounded_rectangle(ctx, bx, by, box_width, 19); ctx.fill_preserve()
             ctx.set_source_rgba(*AMBER, opacity); ctx.set_line_width(.7); ctx.stroke()
