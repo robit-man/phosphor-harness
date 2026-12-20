@@ -3,16 +3,21 @@
 
 import argparse
 from dataclasses import dataclass, replace
+import json
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
+import urllib.request
 
 MIB = 1024 * 1024
 CONTEXT_TIERS = (65_536, 32_768, 16_384, 8_192, 4_096)
 HOST_MEMORY_RESERVE = 1_536 * MIB
+EMERGENCY_MEMORY_RESERVE = 512 * MIB
+PRESSURE_SAMPLES = 8
+GROW_IDLE_SECONDS = 120
 MEMORY_UNAVAILABLE = 75
 
 
@@ -78,6 +83,7 @@ def compile_jobs(available, maximum):
 
 
 def watch_host_memory(meminfo, supervisor):
+    low = 0
     while os.getppid() == supervisor:
         try:
             available = available_host_bytes(meminfo)
@@ -85,6 +91,11 @@ def watch_host_memory(meminfo, supervisor):
             reason = f"cannot verify host memory: {error}"
         else:
             if available >= HOST_MEMORY_RESERVE:
+                low = 0
+                time.sleep(0.5)
+                continue
+            low += 1
+            if available >= EMERGENCY_MEMORY_RESERVE and low < PRESSURE_SAMPLES:
                 time.sleep(0.5)
                 continue
             reason = (f"only {available // MIB} MiB of host or cgroup memory is available; "
@@ -93,6 +104,59 @@ def watch_host_memory(meminfo, supervisor):
         if os.getppid() == supervisor:
             os.kill(supervisor, signal.SIGUSR1)
         return
+
+
+def next_context_tier(context, training_context):
+    return next((tokens for tokens in reversed(CONTEXT_TIERS)
+                 if context < tokens <= training_context), None)
+
+
+def context_growth_headroom(current, next_context, model, placement):
+    # A unified-memory growth trial must leave the live operating reserve,
+    # room for the incremental KV allocation and an additional compute margin.
+    multiplier = 2 if placement == "cpu-mmap" else 1
+    growth = (next_context - current) * model.kv_per_token * multiplier
+    return HOST_MEMORY_RESERVE + growth + 1024 * MIB
+
+
+def backplane_idle(state):
+    try:
+        activity = json.loads((state / "voice-activity.json").read_text())
+        if (activity.get("phase") != "listening" or time.monotonic() - float(activity["since"]) < GROW_IDLE_SECONDS
+                or not (state / "voice.ready").exists() or (state / "dreaming.active").exists()):
+            return False
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:18215/slots", timeout=2) as response:
+            slots = json.load(response)
+        return bool(slots) and all(slot.get("is_processing") is False for slot in slots)
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def watch_context_growth(meminfo, supervisor, state, growth_file, context, model, placement):
+    target = next_context_tier(context, model.training_context)
+    stable_since = None
+    while os.getppid() == supervisor:
+        try:
+            enough = target is not None and available_host_bytes(meminfo) >= context_growth_headroom(
+                context, target, model, placement)
+        except (OSError, ValueError):
+            enough = False
+        if enough and backplane_idle(state):
+            if stable_since is None:
+                stable_since = time.monotonic()
+            elif time.monotonic() - stable_since >= GROW_IDLE_SECONDS:
+                temporary = growth_file.with_name(growth_file.name + ".next")
+                temporary.write_text(f"{target}\n")
+                temporary.replace(growth_file)
+                print(f"Phosphor has sustained idle memory for {target} tokens; expanding context.",
+                      file=sys.stderr, flush=True)
+                if os.getppid() == supervisor:
+                    os.kill(supervisor, signal.SIGUSR2)
+                return
+        else:
+            stable_since = None
+        time.sleep(5)
 
 
 def memory_unavailable(reason):
@@ -203,12 +267,21 @@ def main():
     parser.add_argument("--talker-preflight", type=Path)
     parser.add_argument("--compile-jobs", type=int)
     parser.add_argument("--watch-supervisor", type=int)
+    parser.add_argument("--growth-file", type=Path)
+    parser.add_argument("--state", type=Path)
+    parser.add_argument("--grow-context", type=int)
+    parser.add_argument("--placement", default="gpu")
     args = parser.parse_args()
     if args.lower_context is not None:
         print(lower_context_tier(args.lower_context))
         return
     if args.watch_supervisor is not None:
-        watch_host_memory(args.meminfo, args.watch_supervisor)
+        if args.grow_context is None:
+            watch_host_memory(args.meminfo, args.watch_supervisor)
+        else:
+            model = read_model_memory(args.model, args.projector, args.gguf_path)
+            watch_context_growth(args.meminfo, args.watch_supervisor, args.state, args.growth_file,
+                                 args.grow_context, model, args.placement)
         return
     host_free = available_host_bytes(args.meminfo)
     if args.compile_jobs is not None:

@@ -30,7 +30,8 @@ from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
-from .context_compaction import CHECKPOINT, compact_active_turn, estimated_prompt_tokens, operator_request
+from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, compact_active_turn, estimated_prompt_tokens,
+                                 fit_tool_menu, operator_request, recent_tool_names)
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
 from .learned_skills import FOLLOW_LINK
 from .regex_tools import tighten_quoted_escapes
@@ -430,6 +431,15 @@ def _context_rejected(response):
     return isinstance(message, str) and "exceeds the available context size" in message
 
 
+def _context_counts(response):
+    try:
+        message = response.json()["error"]["message"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    match = re.search(r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)", message)
+    return tuple(map(int, match.groups())) if match else None
+
+
 def _shell_context(content):
     envelope = json.loads(content)
     data = envelope.get("data")
@@ -677,7 +687,31 @@ class OrnithBackplane:
 
         return asyncio.run(decode())
 
-    def _chat(self, messages, *, max_tokens, narrate_progress=False, workflow=(), **options):
+    def _exact_text_prompt_tokens(self, messages, options):
+        # The server owns the chat template and tokenizer. Audio/image patches
+        # consume additional tokens, so use rejection recovery for those turns.
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, list) and any(part.get("type") != "text" for part in content):
+                return None
+        try:
+            body = {"messages": [{key: value for key, value in message.items()
+                                  if key not in {_SCREEN_OBSERVATION, CHECKPOINT, CHECKPOINT_GRAPH}}
+                                 for message in messages],
+                    "chat_template_kwargs": {"enable_thinking": False, **options.get("chat_template_kwargs", {})}}
+            for key in ("tools", "tool_choice"):
+                if key in options:
+                    body[key] = options[key]
+            rendered = self._post("/apply-template", json=body)
+            rendered.raise_for_status()
+            prompt = rendered.json()["prompt"]
+            tokenized = self._post("/tokenize", json={"content": prompt, "add_special": False})
+            tokenized.raise_for_status()
+            return len(tokenized.json()["tokens"])
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            return None
+
+    def _chat(self, messages, *, max_tokens, narrate_progress=False, workflow=(), preferred_tools=(), **options):
         progress = self._progress.get() if narrate_progress else None
         diagnostics = self._diagnostics.get() if narrate_progress else None
         if progress is not None:
@@ -688,12 +722,37 @@ class OrnithBackplane:
         if sum(len(item["content"]) for item in messages[:newest_user]
                if item["role"] == "tool" and isinstance(item.get("content"), str)) > 9_000:
             messages = _compact_completed_turns(messages)
+        full_tools = options.get("tools", ())
+        preferred_tools = tuple(dict.fromkeys([*preferred_tools, *recent_tool_names(messages)]))
+        menu_notice = False
+
+        def resize_menu(history, budget, tools):
+            nonlocal menu_notice
+            fitted = fit_tool_menu(history, tools, budget, preferred=preferred_tools)
+            if len(fitted) == len(tools):
+                return history, False
+            if not menu_notice:
+                history = _system_instruction(history,
+                    "When a capability is not in the current native tool menu, use tool_search to discover its typed "
+                    "interface. The next turn exposes discovered tools. Use shell for composable local work. "
+                    "Continue the same operator request using verified tool evidence.")
+                menu_notice = True
+                fitted = fit_tool_menu(history, tools, budget, preferred=preferred_tools)
+            options["tools"] = fitted
+            logging.getLogger(__name__).info("Fit native tool menu to context: %d of %d definitions", len(fitted), len(tools))
+            return history, True
+
         # The launcher exports the actual allocated n_ctx. Compact before a
         # large request reaches the backplane, with exact rejection recovery
         # below for multimodal/tokenization cases the estimate cannot predict.
         if self.context_window:
             budget = self.context_window - max_tokens - 256
-            while estimated_prompt_tokens(messages, options.get("tools", ())) > budget:
+            estimated = estimated_prompt_tokens(messages, full_tools)
+            exact = (self._exact_text_prompt_tokens(messages, options)
+                     if full_tools and estimated > budget else None)
+            if (exact if exact is not None else estimated) > budget:
+                messages, _ = resize_menu(messages, budget, full_tools)
+            while (exact is None or exact > budget) and estimated_prompt_tokens(messages, options.get("tools", ())) > budget:
                 compact = _compact_completed_turns(messages)
                 if compact == messages:
                     compact = compact_active_turn(messages)
@@ -702,11 +761,14 @@ class OrnithBackplane:
                 if estimated_prompt_tokens(compact, options.get("tools", ())) >= estimated_prompt_tokens(messages, options.get("tools", ())):
                     break
                 messages = compact
+            if menu_notice:
+                options["tools"] = fit_tool_menu(messages, full_tools, budget, preferred=preferred_tools)
         try:
             while True:
                 payload = {
                     "model": self.model, "max_tokens": max_tokens,
-                    "messages": [{key: value for key, value in message.items() if key not in {_SCREEN_OBSERVATION, CHECKPOINT}}
+                    "messages": [{key: value for key, value in message.items()
+                                  if key not in {_SCREEN_OBSERVATION, CHECKPOINT, CHECKPOINT_GRAPH}}
                                  for message in messages],
                     "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "cache_prompt": True, **options,
                 }
@@ -729,7 +791,18 @@ class OrnithBackplane:
                 if compact == messages:
                     compact = compact_active_turn(messages)
                 if compact == messages:
-                    raise OrnithContextLimit("the current turn exceeds the model's context window")
+                    counts = _context_counts(response)
+                    if counts:
+                        actual, self.context_window = counts
+                        requested = estimated_prompt_tokens(messages, options.get("tools", ()))
+                        budget = min(self.context_window - max_tokens - 256,
+                                     requested - max(1, actual - self.context_window + max_tokens + 256))
+                    else:
+                        budget = self.context_window - max_tokens - 256 if self.context_window else 0
+                    messages, resized = resize_menu(messages, budget, options.get("tools", ()))
+                    if resized:
+                        continue
+                    raise OrnithContextLimit("the current turn exceeds the model's context window after history and tool-menu recovery")
                 logging.getLogger(__name__).info("Compacted context from %d to %d messages after a backplane limit", len(messages), len(compact))
                 messages = compact
             choice = response.json()["choices"][0]
@@ -1000,7 +1073,8 @@ class OrnithBackplane:
 
     def _structured_generation(self, rendered, tools, max_new_tokens, cancelled, *, require_tool=False,
                                replacement=None, dictated_content=None, require_stdin=False, workflow=(), task_progress=None,
-                               following_receipt=False, live_voice=False, file_context=False, plain_retry=False):
+                               following_receipt=False, live_voice=False, file_context=False, plain_retry=False,
+                               preferred_tools=()):
         options = {"tools": tools, "tool_choice": "required" if require_tool else "auto"} if tools else {}
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
         if FOLLOW_LINK in schemas and "browser_navigation" not in workflow:
@@ -1053,7 +1127,7 @@ class OrnithBackplane:
                     "chat_template_kwargs", {}).get("enable_thinking", True)
                 message = self._chat(
                     rendered, max_tokens=max_new_tokens, narrate_progress=narrate,
-                    workflow=workflow, **options,
+                    workflow=workflow, preferred_tools=preferred_tools, **options,
                 )
                 if cancelled.is_set():
                     return None
@@ -1486,6 +1560,7 @@ class OrnithBackplane:
             workflow=tuple(workflow.name for workflow in workflows),
             following_receipt=bool(result_names), live_voice=audio_index is not None,
             file_context="workspace_file" in result_names,
+            preferred_tools=sorted(named_tools),
         )
         if turn is None:
             return None

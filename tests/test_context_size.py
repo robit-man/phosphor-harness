@@ -3,8 +3,9 @@ import unittest
 from unittest.mock import patch
 
 from scripts.context_size import (
-    HOST_MEMORY_RESERVE, MIB, ModelMemory, available_host_bytes, compile_jobs, desktop_plans,
-    jetson_plans, lower_context_tier, select_orin_context, watch_host_memory,
+    HOST_MEMORY_RESERVE, MIB, PRESSURE_SAMPLES, ModelMemory, available_host_bytes, compile_jobs,
+    context_growth_headroom, desktop_plans, jetson_plans, lower_context_tier, next_context_tier,
+    select_orin_context, watch_context_growth, watch_host_memory,
 )
 
 
@@ -76,6 +77,41 @@ def test_live_memory_guard_notifies_only_its_supervisor_after_headroom_falls():
         watch_host_memory("/proc/meminfo", 123)
     sleep.assert_called_once_with(0.5)
     notify.assert_called_once_with(123, signal.SIGUSR1)
+
+
+def test_transient_unified_memory_dip_does_not_reduce_context():
+    transient = [1500 * MIB, HOST_MEMORY_RESERVE] + [1490 * MIB] * PRESSURE_SAMPLES
+    with patch("scripts.context_size.os.getppid", return_value=123), \
+            patch("scripts.context_size.available_host_bytes", side_effect=transient), \
+            patch("scripts.context_size.time.sleep") as sleep, \
+            patch("scripts.context_size.os.kill") as notify:
+        watch_host_memory("/proc/meminfo", 123)
+    assert sleep.call_count == len(transient) - 1
+    notify.assert_called_once_with(123, signal.SIGUSR1)
+
+
+def test_growth_requires_additional_kv_and_operating_headroom():
+    model = ModelMemory(6932 * MIB, 1600 * MIB, 69_632, 262_144)
+    target = next_context_tier(4096, model.training_context)
+    assert target == 8192
+    assert context_growth_headroom(4096, target, model, "gpu") == HOST_MEMORY_RESERVE + 272 * MIB + 1024 * MIB
+    assert context_growth_headroom(4096, target, model, "cpu-mmap") == HOST_MEMORY_RESERVE + 544 * MIB + 1024 * MIB
+    assert next_context_tier(65536, model.training_context) is None
+
+
+def test_context_growth_waits_for_sustained_idle_headroom(tmp_path):
+    model = ModelMemory(6932 * MIB, 1600 * MIB, 69_632, 262_144)
+    growth = tmp_path / "growth"
+    with patch("scripts.context_size.os.getppid", return_value=123), \
+            patch("scripts.context_size.available_host_bytes", return_value=4000 * MIB), \
+            patch("scripts.context_size.backplane_idle", side_effect=[True, False, True, True]), \
+            patch("scripts.context_size.time.monotonic", side_effect=[0, 100, 221]), \
+            patch("scripts.context_size.time.sleep") as sleep, \
+            patch("scripts.context_size.os.kill") as notify:
+        watch_context_growth("/proc/meminfo", 123, tmp_path, growth, 4096, model, "gpu")
+    assert growth.read_text().strip() == "8192"
+    assert sleep.call_count == 3
+    notify.assert_called_once_with(123, signal.SIGUSR2)
 
 
 def test_memory_recovery_reduces_the_previous_actual_context_by_one_tier():

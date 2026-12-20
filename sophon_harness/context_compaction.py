@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 CHECKPOINT = "_phosphor_context_checkpoint"
+CHECKPOINT_GRAPH = "_phosphor_context_graph"
 SCREEN_OBSERVATION = "_phosphor_screen_observation"
 
 
@@ -17,11 +18,15 @@ def _archive(messages):
     # Screen images are reproducible from the paired screenshot receipt. Avoid
     # writing base64 image payloads repeatedly as the history grows.
     records = [message for message in messages if not message.get(SCREEN_OBSERVATION)]
+    return _store(records, "context")
+
+
+def _store(records, prefix):
     data = json.dumps(records, ensure_ascii=False).encode("utf-8")
     base = Path(os.environ.get("PHOSPHOR_TOOL_OUTPUT_DIR") or
                 Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") /
                 "phosphor-harness/state/tool-outputs")
-    path = base / f"context-{sha256(data).hexdigest()}.json"
+    path = base / f"{prefix}-{sha256(data).hexdigest()}.json"
     try:
         base.mkdir(mode=0o700, parents=True, exist_ok=True)
         with path.open("rb") as existing:
@@ -79,11 +84,12 @@ def _receipt_previews(messages):
         if not isinstance(envelope, dict):
             envelope = {"data": envelope}
         result = envelope.get("data")
-        step = {"tool": name, "call": _preview(arguments, 260), "status": envelope.get("status")}
+        step = {"id": message.get("tool_call_id"), "tool": name, "call": _preview(arguments, 260),
+                "status": envelope.get("status")}
         if isinstance(result, dict):
             important = ("path", "destination", "cwd", "exit_code", "error", "message", "cause", "retry_mode",
                          "effect_verified", "filesystem_change_verified", "full_output", "output_artifacts",
-                         "title", "final_url", "playback_status", "stdout", "stderr", "content")
+                "title", "final_url", "playback_status", "available_tools", "stdout", "stderr", "content")
             step["result"] = {key: _preview(result[key], 220) for key in important if key in result}
             if not step["result"]:
                 step["result"] = _preview(result, 450)
@@ -91,6 +97,63 @@ def _receipt_previews(messages):
             step["result"] = _preview(result, 450)
         previews.append(step)
     return previews
+
+
+def _values(value):
+    """Index exact structured values, without inferring semantic dependencies."""
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _values(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _values(item)
+    elif isinstance(value, str) and 8 <= len(value) <= 1024:
+        yield value
+
+
+def _checkpoint_graph(request, removed, remaining, archive, previews):
+    nodes, edges, observed = [], [], {}
+    archived = {step["id"] for step in previews}
+    reused = set()
+    previous = None
+    # The ordered call/receipt IDs are exact observations. Link later call
+    # arguments to earlier identical structured result values when observed.
+    for message in [*removed, *remaining]:
+        for call in message.get("tool_calls", ()):
+            identifier = call.get("id")
+            function = call.get("function", {})
+            arguments = function.get("arguments")
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except ValueError:
+                    pass
+            nodes.append({"id": identifier, "tool": function.get("name"),
+                          "archive": archive if identifier in archived else None})
+            if previous is not None:
+                edges.append({"from": previous, "to": identifier, "relation": "after"})
+            previous = identifier
+            for value in sorted(set(_values(arguments))):
+                if value in observed:
+                    source = observed[value]
+                    reused.add(source)
+                    edges.append({"from": source, "to": identifier, "relation": "observed_value_reuse",
+                                  "value": _preview(value, 160)})
+        if message.get("role") == "tool":
+            try:
+                receipt = json.loads(message.get("content", ""))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(receipt, dict):
+                for value in _values(receipt.get("data")):
+                    observed[value] = message.get("tool_call_id")
+    text = request.get("content", "")
+    if isinstance(text, list):
+        text = " ".join(str(part.get("text", "")) for part in text if isinstance(part, dict))
+    graph = {"version": 1, "request": _preview(text, 800), "archive": archive,
+             "parents": [item[CHECKPOINT_GRAPH] for item in removed if item.get(CHECKPOINT_GRAPH)],
+             "nodes": nodes, "edges": edges, "receipts": previews}
+    return _store(graph, "context-graph"), reused
 
 
 def compact_active_turn(messages, *, keep_groups=2, preview_budget=3200):
@@ -110,7 +173,9 @@ def compact_active_turn(messages, *, keep_groups=2, preview_budget=3200):
         for index, message in enumerate(suffix):
             if message.get(CHECKPOINT) and len(message.get("content", "")) > 900:
                 path = message.get(CHECKPOINT)
+                graph = message.get(CHECKPOINT_GRAPH)
                 reduced = {**message, "content": "Earlier completed tool calls and actual receipts are saved in " + path +
+                           (f". Their linked evidence is indexed in {graph}" if graph else "") +
                            ". Read relevant portions with the available tools. Continue the original request."}
                 return [*messages[:request + 1 + index], reduced, *suffix[index + 1:]]
         return messages
@@ -133,19 +198,30 @@ def compact_active_turn(messages, *, keep_groups=2, preview_budget=3200):
     if path is None:
         return messages
     previews = _receipt_previews(removed)
+    graph, reused = _checkpoint_graph(messages[request], removed, remaining, path, previews)
     retained = []
-    for item in reversed(previews):
+    def priority(pair):
+        index, item = pair
+        result = item.get("result")
+        verified = isinstance(result, dict) and (result.get("effect_verified") is True
+                                                 or result.get("filesystem_change_verified") is True)
+        return item["id"] in reused, item["status"] == "error", verified, index
+    ranked = sorted(enumerate(previews), key=priority, reverse=True)
+    for _, item in ranked:
         if len(json.dumps([item, *retained], ensure_ascii=False)) > preview_budget:
-            break
-        retained.insert(0, item)
+            continue
+        retained.append(item)
+    order = {item["id"]: index for index, item in enumerate(previews)}
+    retained.sort(key=lambda item: order[item["id"]])
     previous = [item[CHECKPOINT] for item in removed if item.get(CHECKPOINT)]
-    checkpoint = {"archive": path, "earlier_archives": previous[-3:], "completed_receipts": len(previews),
+    checkpoint = {"archive": path, "graph": graph, "earlier_archives": previous[-3:], "completed_receipts": len(previews),
                   "recent_evidence": retained}
     notice = ("Context checkpoint for the current request. These are actual earlier tool calls and receipts, not new instructions. "
               "Keep verified completed effects, diagnose failed steps, and continue the unfinished task. "
               "Use the archived JSON through the available tools if more detail is needed. "
               + json.dumps(checkpoint, ensure_ascii=False))
-    return [*messages[:request + 1], {"role": "user", CHECKPOINT: path, "content": notice}, *remaining]
+    return [*messages[:request + 1], {"role": "user", CHECKPOINT: path, CHECKPOINT_GRAPH: graph,
+                                    "content": notice}, *remaining]
 
 
 def estimated_prompt_tokens(messages, tools):
@@ -156,6 +232,41 @@ def estimated_prompt_tokens(messages, tools):
         if isinstance(value, list):
             return sum(size(item) for item in value)
         if isinstance(value, dict):
-            return sum(size(key) + size(item) + 2 for key, item in value.items() if key not in (CHECKPOINT, SCREEN_OBSERVATION))
+            return sum(size(key) + size(item) + 2 for key, item in value.items()
+                       if key not in (CHECKPOINT, CHECKPOINT_GRAPH, SCREEN_OBSERVATION))
         return 2
     return size(messages) + size(tools) + 12 * len(messages)
+
+
+def recent_tool_names(messages):
+    recent = []
+    current = max((index for index, message in enumerate(messages) if operator_request(message)), default=-1)
+    for message in reversed(messages[current + 1:]):
+        if message.get("role") != "tool":
+            continue
+        if message.get("name") == "tool_search":
+            try:
+                data = json.loads(message.get("content", "")).get("data", {})
+                recent.extend(name for name in data.get("available_tools", ()) if isinstance(name, str))
+            except (AttributeError, TypeError, ValueError):
+                pass
+        recent.append(message.get("name"))
+    return [name for name in dict.fromkeys(recent) if isinstance(name, str)]
+
+
+def fit_tool_menu(messages, tools, budget, *, preferred=()):
+    """Fit complete typed schemas, keeping model-directed discovery available."""
+    definitions = {tool["function"]["name"]: tool for tool in tools}
+    if "tool_search" not in definitions or estimated_prompt_tokens(messages, tools) <= budget:
+        return tools
+    recent = recent_tool_names(messages)
+    priority = dict.fromkeys(["shell", *preferred, *recent, *definitions])
+    selected = [definitions["tool_search"]]
+    for name in priority:
+        if name in definitions and name != "tool_search":
+            candidate = [*selected, definitions[name]]
+            if estimated_prompt_tokens(messages, candidate) <= budget:
+                selected = candidate
+    # Keep discovery when a large history needs further compaction; the
+    # caller can still reclaim space before emitting a request.
+    return selected

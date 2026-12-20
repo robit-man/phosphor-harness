@@ -58,6 +58,7 @@ stop_for_memory() {
     exit 75
 }
 trap stop_for_memory USR1
+trap 'exit 76' USR2
 
 unlink "$state/voice.ready" 2>/dev/null || :
 start() {
@@ -139,6 +140,8 @@ if [[ "$effective_performance" != balanced ]]; then
 fi
 printf 'Phosphor performance profile: requested %s, candidate %s\n' "$requested_performance" "$effective_performance"
 context_args=()
+automatic_context=no
+[[ "$context" != auto ]] || automatic_context=yes
 if [[ "$context" != auto ]]; then
     context_args=(--context "$context")
 elif [[ -n ${PHOSPHOR_RECOVERY_MAX_CONTEXT:-} ]]; then
@@ -249,6 +252,11 @@ start "$voice_python" -m sophon_harness.cli --token-file "$state/portal.token" \
     voice --suite "$sources/fine_tuning_suite" --profile "$profile" --ornith-url http://127.0.0.1:18215 \
     --ornith-model phosphor --vad "$sources/sophon_realtime/e2e/config/silero_vad.onnx" \
     "${audio_devices[@]}" --channels "$channels" --channel "$channel" --preferences-root "$root" --ready-file "$state/voice.ready"
+if [[ "$automatic_context" == yes && -n ${PHOSPHOR_CONTEXT_GROWTH_FILE:-} ]] && (( ${#jetson_args[@]} )) && ((context < 65536)); then
+    start "$voice_python" "$memory_tool" --watch-supervisor "$$" --grow-context "$context" \
+        --growth-file "$PHOSPHOR_CONTEXT_GROWTH_FILE" --state "$state" --placement "$placement" \
+        --model "$model" --projector "$projector" --gguf-path "$sources/llama_cpp/gguf-py"
+fi
 wait -n
 # A worker exiting normally is also a service failure when it was meant to stay up.
 exit 1
