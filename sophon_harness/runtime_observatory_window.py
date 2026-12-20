@@ -152,8 +152,14 @@ def draw_interval(ctx, x0, x1, y, closed, opacity, birth=1):
     tip = x0 + width
     chamfer = min(height / 2, width / 2)
     outline = [(x0, top), (tip - chamfer, top), (tip, y), (tip - chamfer, bottom), (x0, bottom)]
+    def shape():
+        if closed:
+            rounded_rectangle(ctx, x0, top, width, height, 3)
+        else:
+            rounded_polyline(ctx, outline, closed=True, sharp=(2,))
+
     ctx.save()
-    rounded_polyline(ctx, outline, closed=True, sharp=(2,))
+    shape()
     ctx.set_source_rgba(*AMBER, .13 * opacity)
     ctx.fill_preserve()
     ctx.clip()
@@ -166,14 +172,9 @@ def draw_interval(ctx, x0, x1, y, closed, opacity, birth=1):
     ctx.restore()
     ctx.set_source_rgba(*HOT, opacity)
     ctx.set_line_width(1)
-    if closed:
-        rounded_polyline(ctx, outline, closed=True, sharp=(2,))
-    else:
-        # The leading point mates with the right-hand rail. Only the tiny
-        # opening at its tip remains unclosed until the operation returns.
-        gap = min(.9, chamfer / 2)
-        rounded_polyline(ctx, [(tip - gap, y - gap), (tip - chamfer, top), (x0, top),
-                               (x0, bottom), (tip - chamfer, bottom), (tip - gap, y + gap)])
+    # Active packets mate with the right rail through a sharp chamfer. A
+    # recorded completion changes that leading edge to the normal flat border.
+    shape()
     ctx.stroke()
 
 
