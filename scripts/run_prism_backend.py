@@ -111,6 +111,41 @@ def run(profile_path, performance, native_args, runner=launch):
     return result
 
 
+def speech_language_profile(profile):
+    """Keep generated speech aligned with the configured native Talker language."""
+    candidate = copy.deepcopy(profile)
+    language = {"en": "English", "zh": "Mandarin Chinese", "ja": "Japanese"}.get(candidate.get("language", "en"))
+    prompt = candidate.get("system_prompt")
+    if language is None or not isinstance(prompt, str):
+        return candidate
+    guidance = (f"This session's speech renderer uses {language}. Speak in {language} for ordinary conversation "
+                f"and clarify unintelligible speech briefly in {language}. Preserve foreign words explicitly requested by the speaker.")
+    if guidance not in prompt:
+        candidate["system_prompt"] = f"{prompt.rstrip()}\n\n{guidance}"
+    return candidate
+
+
+def run_with_language_guidance(profile_path, performance, native_args, runner=launch):
+    profile_path = profile_path.resolve(strict=True)
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    candidate = speech_language_profile(profile)
+    if candidate == profile:
+        return run(profile_path, performance, native_args, runner)
+    # Keep all relative checkpoint and token paths in the original directory.
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".prism-language-",
+                                     suffix=".json", dir=profile_path.parent, delete=False) as handle:
+        alternate = Path(handle.name)
+        try:
+            json.dump(candidate, handle)
+        except BaseException:
+            alternate.unlink(missing_ok=True)
+            raise
+    try:
+        return run(alternate, performance, native_args, runner)
+    finally:
+        alternate.unlink(missing_ok=True)
+
+
 def main():
     if sys.argv[1:2] == ["--_native"]:
         from training_suite.sophon_native_server import add_arguments, run_cli
@@ -121,12 +156,14 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--speech-language-guidance", action="store_true")
     parser.add_argument("--performance-profile", choices=PROFILES, default="balanced")
     args, native_args = parser.parse_known_args()
     # Native CLI owns the remaining settings, including the required allocator
     # limit, broker CUDA UUID, speech worker and authenticated loopback endpoint.
     try:
-        return run(args.profile, args.performance_profile, native_args)
+        serve = run_with_language_guidance if args.speech_language_guidance else run
+        return serve(args.profile, args.performance_profile, native_args)
     except (OSError, ValueError, TypeError) as error:
         parser.exit(1, f"Prism performance setup failed: {error}\n")
 

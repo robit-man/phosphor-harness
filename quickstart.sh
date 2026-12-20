@@ -47,7 +47,7 @@ case "${1:-}" in
         # The server requires its own native model environment and the original
         # authenticated acoustic profile. Do not select a device or bypass the broker.
         export PYTHONPATH="$sources/prism_client:$code${PYTHONPATH:+:$PYTHONPATH}"
-        exec "$native_python" "$code/scripts/run_prism_backend.py" --performance-profile "${performance_profile:-balanced}" "$@" ;;
+        exec "$native_python" "$code/scripts/run_prism_backend.py" --speech-language-guidance --performance-profile "${performance_profile:-balanced}" "$@" ;;
     benchmark)
         shift
         [[ -r "$root/current/scripts/benchmark_backplane.py" ]] || fail "install Phosphor to benchmark its local backplane"

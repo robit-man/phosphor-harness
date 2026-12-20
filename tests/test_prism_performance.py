@@ -113,3 +113,29 @@ class PrismPerformanceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_configured_speech_language_guidance_does_not_change_profile_or_other_fields(tmp_path):
+    from scripts.run_prism_backend import run_with_language_guidance, speech_language_profile
+
+    profile = {"system_prompt": "Talk to the operator.", "language": "ja", "model": "../native"}
+    changed = speech_language_profile(profile)
+    assert "renderer uses Japanese" in changed["system_prompt"]
+    assert "foreign words explicitly requested" in changed["system_prompt"]
+    assert speech_language_profile(changed) == changed
+    assert profile["system_prompt"] == "Talk to the operator."
+    assert speech_language_profile({"system_prompt": "Talk."})["system_prompt"].endswith(
+        "Preserve foreign words explicitly requested by the speaker.")
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(profile))
+    calls = []
+
+    def runner(candidate, args):
+        calls.append(candidate)
+        assert candidate.parent == path.parent and args == ["--port", "19695"]
+        assert json.loads(candidate.read_text()) == changed
+        return 0, True, False
+
+    assert run_with_language_guidance(path, "balanced", ["--port", "19695"], runner) == 0
+    assert not calls[0].exists()
+    assert json.loads(path.read_text()) == profile
