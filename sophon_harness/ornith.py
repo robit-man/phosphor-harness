@@ -781,18 +781,23 @@ class OrnithBackplane:
                                 tool_choice=payload.get("tool_choice"), streaming=progress is not None,
                                 workflows=list(workflow))
                 started = time.monotonic()
+                timing = self._timing.get()
+                schema = payload.get("response_format", {}).get("json_schema", {})
+                stage = schema.get("name") or (
+                    "multimodal" if any(isinstance(item.get("content"), list)
+                                        for item in payload["messages"]) else "native")
+                request_id = uuid4().hex if timing is not None else None
+                if timing is not None:
+                    timing(phase="start", request_id=request_id, stage=stage)
                 response = None
                 try:
                     response = (self._stream_chat(payload, progress) if progress is not None else
                                 self._post("/v1/chat/completions", json=payload))
                 finally:
-                    if (timing := self._timing.get()) is not None:
-                        fields = {"elapsed_s": round(time.monotonic() - started, 3),
+                    if timing is not None:
+                        fields = {"phase": "end", "request_id": request_id, "stage": stage,
+                                  "elapsed_s": round(time.monotonic() - started, 3),
                                   "http_status": response.status_code if response is not None else None}
-                        schema = payload.get("response_format", {}).get("json_schema", {})
-                        fields["stage"] = schema.get("name") or (
-                            "multimodal" if any(isinstance(item.get("content"), list)
-                                                for item in payload["messages"]) else "native")
                         if response is not None and response.is_success:
                             with suppress(ValueError, TypeError, AttributeError):
                                 body = response.json()

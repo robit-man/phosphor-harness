@@ -81,6 +81,7 @@ class Tray(DesktopDialogs):
         self.auto_update = self.item(self.menu, "Automatic updates", self.toggle_auto_update)
         self.update = self.item(self.menu, "Check for updates now", lambda: self.apply(systemctl, "start", "--no-block", UPDATE))
         self.item(self.menu, "Service status…", lambda: self.read_details("Phosphor service status", systemctl, "show", SERVICE))
+        self.item(self.menu, "Observatory…", self.open_observatory)
         self.item(self.menu, "Recent logs…", self.logs)
         self.item(self.menu, "Quit tray", app.quit)
 
@@ -331,6 +332,14 @@ class Tray(DesktopDialogs):
             widget.destroy()
 
         dialog.connect("response", save)
+
+    def open_observatory(self):
+        from runtime_observatory_window import ObservatoryWindow
+
+        if getattr(self, "observatory", None) is None or self.observatory.closed:
+            self.observatory = ObservatoryWindow(self.app, self.root)
+        self.observatory.show_all()
+        self.observatory.present()
 
     def logs(self):
         def journal():

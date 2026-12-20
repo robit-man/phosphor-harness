@@ -19,6 +19,7 @@ from .preferences import read_preferences
 from .reasoning import read_reasoning
 from .pulse_audio import AudioRouteChanged, echo_cancel, select_devices
 from .voice_activity import publish_activity
+from .runtime_observatory import publish_runtime_event
 
 
 async def check_connection(config, token):
@@ -35,6 +36,7 @@ async def check_connection(config, token):
 def log_event(root, event, **fields):
     try:
         publish_activity(root, event)
+        publish_runtime_event(root, {**fields, "event": event})
     except OSError as error:
         print(json.dumps({"event": "activity_status_failed", "error_type": type(error).__name__}), flush=True)
     print(json.dumps(fields | {"event": event}), flush=True)
@@ -126,7 +128,14 @@ async def listen_route(args, config, token, prefs, route):
                 reply_active = False
                 if kind == "response.done":
                     log_event(args.root, "turn_failed")
-            log_event(args.root, kind, **event)
+            if kind in {"response.tool.call", "tool.result", "response.text.final"}:
+                # Trace native activity without copying tool arguments, result data or spoken text into the journal.
+                details = {key: event[key] for key in ("generation", "name", "status") if key in event}
+                if "id" in event:
+                    details["call_id"] = event["id"]
+                log_event(args.root, kind, **details)
+            else:
+                log_event(args.root, kind, **event)
 
         options = reasoning_options(args.root, run_live)
         if not options:
@@ -135,7 +144,7 @@ async def listen_route(args, config, token, prefs, route):
             await run_live(config["url"], frames, boundaries, player,
                            lambda text: print(text, flush=True), report_event,
                            token=token, prebuffer_ms=prefs.get("buffer_ms", config["prebuffer_ms"]),
-                           **options)
+                           trace_tools=True, trace_final_text=True, **options)
 
 
 async def listen(args, config, token):

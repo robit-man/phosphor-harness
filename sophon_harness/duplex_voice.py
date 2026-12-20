@@ -196,8 +196,8 @@ class DuplexVoice:
         options = {"progress": progress} if self.progress_enabled else {}
         if isinstance(self.runtime.backplane, OrnithBackplane):
             def timing(**fields):
-                self.log(event="voice_model_timing", generation=turn.generation,
-                         committed=turn.committed_at is not None, **fields)
+                self.log(event="voice_model_started" if fields.get("phase") == "start" else "voice_model_timing",
+                         generation=turn.generation, committed=turn.committed_at is not None, **fields)
             options["timing"] = timing
         if self.log_voice_diagnostics and turn.password is None:
             options["diagnostics"] = diagnostics
@@ -211,10 +211,13 @@ class DuplexVoice:
             user = {"role": "user", "content": ""}
             model_audio = self.embed(turn.pcm, cancelled)
             try:
+                native_options = {}
+                if isinstance(self.runtime.backplane, OrnithBackplane):
+                    native_options["tool_observer"] = lambda **fields: self.log(generation=turn.generation, **fields)
                 for event in self.tools.run_committed_turn(
                     self.runtime, [*messages[:-1], user], media=model_audio, cancelled=cancelled,
                     await_commit=await_commit, max_new_tokens=self.profile["max_new_tokens"],
-                    max_tool_rounds=self.runtime.backplane.tool_rounds, language=self.profile["language"],
+                    max_tool_rounds=self.runtime.backplane.tool_rounds, language=self.profile["language"], **native_options,
                 ):
                     turn.heard = model_audio.user_text or ""
                     if isinstance(event, NativeAssistantTurn):

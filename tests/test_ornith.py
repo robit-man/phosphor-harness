@@ -76,12 +76,14 @@ class OrnithTests(unittest.TestCase):
         with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
             with model.interruptible(Event(), timing=lambda **fields: timings.append(fields)):
                 model._chat([{"role": "user", "content": "A private request."}], max_tokens=32)
-        self.assertEqual(len(timings), 1)
-        self.assertEqual(timings[0]["stage"], "native")
-        self.assertEqual(timings[0]["http_status"], 200)
-        self.assertEqual(timings[0]["prompt_tokens"], 18)
-        self.assertEqual(timings[0]["completion_tokens"], 5)
-        self.assertGreaterEqual(timings[0]["elapsed_s"], 0)
+        self.assertEqual(len(timings), 2)
+        self.assertEqual([row["phase"] for row in timings], ["start", "end"])
+        self.assertEqual(timings[0]["request_id"], timings[1]["request_id"])
+        self.assertEqual(timings[1]["stage"], "native")
+        self.assertEqual(timings[1]["http_status"], 200)
+        self.assertEqual(timings[1]["prompt_tokens"], 18)
+        self.assertEqual(timings[1]["completion_tokens"], 5)
+        self.assertGreaterEqual(timings[1]["elapsed_s"], 0)
         self.assertNotIn("private", json.dumps(timings))
 
     def test_completion_audit_can_request_remaining_native_work(self):

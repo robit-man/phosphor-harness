@@ -213,7 +213,7 @@ fi
 if ! pkg-config --exists libssl 2>/dev/null; then packages+=(libssl-dev); fi
 if [[ "$prepare" == no ]] && ! /usr/bin/python3 -c \
     'import gi; gi.require_version("Gtk", "3.0"); gi.require_version("AyatanaAppIndicator3", "0.1")' 2>/dev/null; then
-    packages+=(python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1)
+    packages+=(python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1)
 fi
 # Install common desktop helpers during initial setup.
 if [[ "$prepare" == no && "$upgrade" != yes ]]; then

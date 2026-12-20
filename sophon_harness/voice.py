@@ -34,6 +34,7 @@ from .speak_thinking import start_reasoning_player
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE, spoken_password
 from .tools import VOICE_TOOL_ROUNDS, PortalTools, active_tools
 from .voice_activity import publish_activity
+from .runtime_observatory import publish_runtime_event
 from .voice_sources import DEFAULT, VoiceSources
 
 RATE = 16_000
@@ -395,6 +396,7 @@ def run_voice(args, profile, backplane, embed, metadata):
                 ready_file.unlink(missing_ok=True)
             try:
                 publish_activity(root, fields["event"])
+                publish_runtime_event(root, fields)
             except OSError as error:
                 log(event="activity_status_failed", error_type=type(error).__name__)
 

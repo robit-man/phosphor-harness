@@ -1,0 +1,590 @@
+"""Native amber activity scope for the Phosphor tray."""
+
+from collections import Counter, deque
+from pathlib import Path
+import json
+import math
+import subprocess
+import sys
+from threading import Thread
+import time
+from urllib.request import urlopen
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk, Gdk
+
+if __package__:
+    from .runtime_observatory import CHANNELS, cpu_counters, gpu_utilization, memory_available, read_events, time_position, TIME_WINDOWS, annotation_life, event_intervals
+else:
+    from runtime_observatory import CHANNELS, cpu_counters, gpu_utilization, memory_available, read_events, time_position, TIME_WINDOWS, annotation_life, event_intervals
+
+
+AMBER = (1, .67, .13)
+HOT = (1, .89, .36)
+MUTED = (.59, .32, .10)
+EDGE = (.29, .14, .045)
+BLACK = (.009, .004, .004)
+FONT = "Departure Mono"
+CSS = b"""
+window.phosphor-observatory, .phosphor-observatory box, .phosphor-observatory grid,
+.phosphor-observatory scrolledwindow, .phosphor-observatory viewport, .phosphor-observatory list {
+  background: #020101; color: #ffaa20; font-family: 'Departure Mono', monospace;
+}
+.phosphor-observatory headerbar { background: #090402; color: #ffaa20; border-bottom: 1px solid #79340c; }
+.phosphor-observatory headerbar .title { color: #ffaa20; }
+.phosphor-observatory label { color: #ffaa20; }
+.phosphor-observatory button, .phosphor-observatory combobox button {
+  color: #ffaa20; background: #090402; border: 1px solid #8d4512; border-radius: 3px; box-shadow: none; text-shadow: none;
+}
+.phosphor-observatory button:checked, .phosphor-observatory button:hover { background: #321505; color: #ffe25b; }
+.phosphor-observatory button:focus, .phosphor-observatory combobox:focus,
+.phosphor-observatory flowboxchild:focus, .phosphor-observatory row:focus {
+  outline-style: none; outline-width: 0; box-shadow: none;
+}
+.phosphor-observatory .scope-small { font-size: 10px; color: #c88f39; }
+.phosphor-observatory .scope-value { font-size: 15px; color: #ffe25b; }
+.phosphor-observatory .scope-card { border: 1px solid #79340c; border-radius: 3px; padding: 7px; background: #090402; }
+.phosphor-observatory .scope-packet { border: 1px solid #79340c; border-radius: 3px; padding: 8px; }
+.phosphor-observatory row { background: #090402; color: #ffaa20; border: 1px solid #422007; border-radius: 3px; }
+.phosphor-observatory row:selected { background: #301605; color: #ffe25b; }
+"""
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def unit_state(unit):
+    try:
+        result = subprocess.run(["systemctl", "--user", "show", "-p", "ActiveState", "--value", unit],
+                                capture_output=True, text=True, timeout=2, check=False)
+        return result.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def snapshot(root):
+    active = unit_state("phosphor.service")
+    model = read_json(root / "selection.json", {}).get("model", "phosphor")
+    installed = read_json(root / "installed.json", {}).get("version", "—")
+    phase = read_json(root / "state/voice-activity.json", {}).get("phase", "waiting") if active == "active" else active
+    managed = read_json(root / "state/managed-prism-backend.json", {}).get("service", "")
+    backend = unit_state(managed) if managed == "phosphor-prism-backend.service" else active
+    context = None
+    if active == "active" and model == "phosphor":
+        try:
+            with urlopen("http://127.0.0.1:18215/props", timeout=.6) as reply:
+                context = json.load(reply)["default_generation_settings"]["n_ctx"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return {"active": active, "phase": phase, "backend": backend, "model": model,
+            "version": installed, "context": context, "events": read_events(root),
+            "cpu": cpu_counters(), "gpu": gpu_utilization(), "memory": memory_available()}
+
+
+def text(ctx, x, y, value, size=12, color=AMBER):
+    ctx.set_source_rgb(*color)
+    ctx.select_font_face(FONT)
+    ctx.set_font_size(size)
+    ctx.move_to(x, y)
+    ctx.show_text(value)
+
+
+def line(ctx, x1, y1, x2, y2, color=EDGE, width=1):
+    ctx.set_source_rgb(*color)
+    ctx.set_line_width(width)
+    ctx.move_to(x1, y1)
+    ctx.line_to(x2, y2)
+    ctx.stroke()
+
+
+def rounded_rectangle(ctx, x, y, width, height, radius=3):
+    radius = min(radius, width / 2, height / 2)
+    ctx.new_sub_path()
+    ctx.arc(x + width - radius, y + radius, radius, -math.pi / 2, 0)
+    ctx.arc(x + width - radius, y + height - radius, radius, 0, math.pi / 2)
+    ctx.arc(x + radius, y + height - radius, radius, math.pi / 2, math.pi)
+    ctx.arc(x + radius, y + radius, radius, math.pi, 3 * math.pi / 2)
+    ctx.close_path()
+
+
+def draw_interval(ctx, x0, x1, y, closed, opacity):
+    width, height = max(3, x1 - x0), 17
+    top = y - height / 2
+    ctx.save()
+    rounded_rectangle(ctx, x0, top, width, height)
+    ctx.set_source_rgba(*AMBER, .13 * opacity)
+    ctx.fill_preserve()
+    ctx.clip()
+    ctx.set_source_rgba(*AMBER, .48 * opacity)
+    ctx.set_line_width(.8)
+    for offset in range(-height, int(width) + height, 7):
+        ctx.move_to(x0 + offset, top + height)
+        ctx.line_to(x0 + offset + height, top)
+    ctx.stroke()
+    ctx.restore()
+    ctx.set_source_rgba(*HOT, opacity)
+    ctx.set_line_width(1)
+    if closed:
+        rounded_rectangle(ctx, x0, top, width, height)
+    else:
+        # The streaming end remains open. Its measured return closes the outline.
+        ctx.move_to(x0 + width, top)
+        radius = min(3, width / 2)
+        ctx.line_to(x0 + radius, top)
+        ctx.arc_negative(x0 + radius, top + radius, radius, -math.pi / 2, -math.pi)
+        ctx.line_to(x0, top + height - radius)
+        ctx.arc_negative(x0 + radius, top + height - radius, radius, math.pi, math.pi / 2)
+        ctx.line_to(x0 + width, top + height)
+    ctx.stroke()
+
+
+def description(packet):
+    event = packet["event"].replace("_", " ").replace(".", " ")
+    fragments = [packet.get("stage") or packet.get("name") or ", ".join(packet.get("names", [])),
+                 packet.get("action"), packet.get("status"), packet.get("error_type")]
+    if "elapsed_s" in packet:
+        fragments.append(f'{packet["elapsed_s"]:.2f}s')
+    if "after_turn_commit_s" in packet:
+        fragments.append(f'{packet["after_turn_commit_s"]:.2f}s from commit')
+    return event + "  " + " · ".join(str(value) for value in fragments if value)
+
+
+class ObservatoryWindow(Gtk.ApplicationWindow):
+    def __init__(self, app, root):
+        super().__init__(application=app, title="Phosphor Observatory")
+        self.root = root
+        self.set_default_size(1080, 745)
+        self.set_size_request(530, 430)
+        self.set_resizable(True)
+        self.fullscreen_active = False
+        self.get_style_context().add_class("phosphor-observatory")
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.events = []
+        self.resource_trace = deque(maxlen=90)
+        self.previous_cpu = None
+        self.period = 300
+        self.now = time.time()
+        self.paused = False
+        self.working = False
+        self.closed = False
+        self.filters = set(CHANNELS)
+        self.last_render = None
+        self.callouts = {}
+        self.last_frame = time.monotonic()
+        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13, margin=18)
+        self.add(root_box)
+        cards = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                            column_spacing=8, row_spacing=6, min_children_per_line=2, max_children_per_line=5)
+        self.labels = {}
+        for label in ("VOICE LOOP", "BACKPLANE", "CONTEXT", "FIRST SPEAKER PCM", "MEM AVAILABLE"):
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            card.get_style_context().add_class("scope-card")
+            caption = Gtk.Label(label=label, xalign=0)
+            caption.get_style_context().add_class("scope-small")
+            value = Gtk.Label(label="—", xalign=0)
+            value.get_style_context().add_class("scope-value")
+            card.pack_start(caption, False, False, 0)
+            card.pack_start(value, False, False, 0)
+            cards.add(card)
+            self.labels[label] = value
+        root_box.pack_start(cards, False, False, 0)
+        controls = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=False,
+                               column_spacing=5, row_spacing=5, min_children_per_line=2, max_children_per_line=12)
+        all_button = Gtk.Button(label="ALL")
+        all_button.connect("clicked", lambda *_: self.enable_all())
+        controls.add(all_button)
+        self.toggles = {}
+        for channel in CHANNELS:
+            toggle = Gtk.ToggleButton(label=channel, active=True)
+            toggle.connect("toggled", self.toggle_channel, channel)
+            controls.add(toggle)
+            self.toggles[channel] = toggle
+        self.pause_button = Gtk.ToggleButton(label="Ⅱ")
+        self.pause_button.set_tooltip_text("Pause or resume display")
+        self.pause_button.connect("toggled", self.toggle_pause)
+        controls.add(self.pause_button)
+        duration = Gtk.ComboBoxText()
+        for seconds in (60, 300, 600, 900):
+            duration.append(str(seconds), f"{seconds // 60} MIN")
+        duration.set_active_id("300")
+        duration.connect("changed", self.change_period)
+        controls.add(duration)
+        self.fullscreen_button = Gtk.Button(label="FULL")
+        self.fullscreen_button.set_tooltip_text("Toggle fullscreen (F11, Escape)")
+        self.fullscreen_button.connect("clicked", lambda *_: self.toggle_fullscreen())
+        controls.add(self.fullscreen_button)
+        self.packets_button = Gtk.ToggleButton(label="PACKETS 000")
+        self.packets_button.set_tooltip_text("Expand or collapse recorded packet details")
+        self.packets_button.connect("toggled", self.toggle_packets)
+        controls.add(self.packets_button)
+        self.connect("key-press-event", self.key_press)
+        self.connect("window-state-event", self.window_state)
+        root_box.pack_start(controls, False, False, 0)
+        split = self.split = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, wide_handle=True)
+        self.scope = Gtk.DrawingArea()
+        self.scope.set_size_request(280, 230)
+        self.scope.connect("draw", self.draw_scope)
+        self.scope.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.scope.connect("button-press-event", self.select_trace)
+        split.pack1(self.scope, resize=True, shrink=False)
+        packet = self.packet_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=10)
+        packet.set_no_show_all(True)
+        packet.get_style_context().add_class("scope-packet")
+        packet.set_size_request(190, -1)
+        self.packet_heading = Gtk.Label(label="PACKETS", xalign=0)
+        packet.pack_start(self.packet_heading, False, False, 0)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.packet_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.packet_list.connect("row-selected", self.packet_selected)
+        scroll.add(self.packet_list)
+        packet.pack_start(scroll, True, True, 0)
+        self.detail = Gtk.Label(label="Select a recorded packet", xalign=0, yalign=0, wrap=True, selectable=True)
+        self.detail.get_style_context().add_class("scope-small")
+        packet.pack_start(self.detail, False, False, 0)
+        split.pack2(packet, resize=False, shrink=True)
+        root_box.pack_start(split, True, True, 0)
+        self.resources = Gtk.DrawingArea()
+        self.resources.set_size_request(-1, 82)
+        self.resources.connect("draw", self.draw_resources)
+        root_box.pack_start(self.resources, False, False, 0)
+        self.footer = Gtk.Label(label="Reading local runtime…", xalign=0)
+        self.footer.get_style_context().add_class("scope-small")
+        root_box.pack_start(self.footer, False, False, 0)
+        self.connect("destroy", self.on_close)
+        self.timer = GLib.timeout_add_seconds(2, self.refresh)
+        self.animation = GLib.timeout_add(40, self.animate)
+        self.refresh()
+
+    def on_close(self, _window):
+        self.closed = True
+        GLib.source_remove(self.timer)
+        GLib.source_remove(self.animation)
+
+    def animate(self):
+        if self.closed:
+            return False
+        if not self.paused and Gtk.Settings.get_default().get_property("gtk-enable-animations"):
+            self.now = time.time()
+            self.scope.queue_draw()
+        return True
+
+    def window_state(self, _window, event):
+        self.fullscreen_active = bool(event.new_window_state & Gdk.WindowState.FULLSCREEN)
+        self.fullscreen_button.set_label("EXIT FULL" if self.fullscreen_active else "FULL")
+        return False
+
+    def toggle_fullscreen(self):
+        if self.fullscreen_active:
+            self.unfullscreen()
+        else:
+            self.fullscreen()
+
+    def key_press(self, _widget, event):
+        if event.keyval == Gdk.KEY_F11:
+            self.toggle_fullscreen()
+            return True
+        if event.keyval == Gdk.KEY_Escape and self.fullscreen_active:
+            self.unfullscreen()
+            return True
+        return False
+
+    def toggle_packets(self, button):
+        expanded = button.get_active()
+        self.packet_panel.set_no_show_all(not expanded)
+        if expanded:
+            self.packet_panel.show_all()
+            self.split.set_position(max(280, int(self.split.get_allocated_width() * .67)))
+        else:
+            self.packet_panel.hide()
+        self.scope.queue_draw()
+
+    def select_trace(self, widget, event):
+        left, right, top, bottom = 93, widget.get_allocated_width() - 58, 30, widget.get_allocated_height() - 14
+        if not (left <= event.x <= right and top <= event.y <= bottom):
+            return False
+        channel = CHANNELS[min(len(CHANNELS) - 1, int((event.y - top) / (bottom - top) * len(CHANNELS)))]
+        packets = [packet for packet in self.visible_events() if packet["channel"] == channel]
+        if not packets:
+            return False
+        def distance(packet):
+            return abs(left + (right - left) * time_position(self.now - packet["time"], self.period) - event.x)
+        selected = min(packets, key=distance)
+        if distance(selected) > 12:
+            return False
+        self.packets_button.set_active(True)
+        for row in self.packet_list.get_children():
+            if row.packet == selected:
+                self.packet_list.select_row(row)
+                break
+        else:
+            self.detail.set_text(description(selected))
+        return True
+
+    def enable_all(self):
+        enabled = self.filters != set(CHANNELS)
+        for toggle in self.toggles.values():
+            toggle.set_active(enabled)
+
+    def toggle_channel(self, button, channel):
+        if button.get_active():
+            self.filters.add(channel)
+        else:
+            self.filters.discard(channel)
+        self.render_packets()
+        self.scope.queue_draw()
+
+    def toggle_pause(self, button):
+        self.paused = button.get_active()
+        button.set_label("▶" if self.paused else "Ⅱ")
+        if self.paused:
+            self.footer.set_text("DISPLAY PAUSED  ·  SERVICE CONTINUES")
+        else:
+            self.refresh()
+
+    def change_period(self, combo):
+        self.period = int(combo.get_active_id())
+        self.render_packets()
+        self.scope.queue_draw()
+
+    def refresh(self):
+        if self.closed or self.paused or self.working:
+            return not self.closed
+        self.working = True
+        def read():
+            try:
+                data = snapshot(self.root)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                GLib.idle_add(self.finish_refresh, None, str(error))
+            else:
+                GLib.idle_add(self.finish_refresh, data, None)
+        Thread(target=read, daemon=True).start()
+        return True
+
+    def finish_refresh(self, data, error):
+        self.working = False
+        if self.closed or self.paused:
+            return False
+        if error is not None:
+            self.footer.set_text("Runtime read unavailable: " + error[:150])
+            return False
+        self.now = time.time()
+        self.events = data["events"]
+        self.labels["VOICE LOOP"].set_text(data["phase"].upper())
+        self.labels["BACKPLANE"].set_text(data["backend"].upper())
+        self.labels["CONTEXT"].set_text(f'{data["context"]:,}' if data["context"] else "—")
+        pcm = next((event.get("after_turn_commit_s") for event in reversed(self.events)
+                    if event["event"] == "first_non_silent_pcm"), None)
+        self.labels["FIRST SPEAKER PCM"].set_text(f"{pcm:.2f}s" if pcm is not None else "—")
+        mem = data["memory"]
+        self.labels["MEM AVAILABLE"].set_text(f"{mem / 1024:.1f} GiB" if mem is not None else "—")
+        cpu = data["cpu"]
+        utilization = None
+        if cpu and self.previous_cpu and cpu[0] > self.previous_cpu[0]:
+            utilization = 100 * (1 - (cpu[1] - self.previous_cpu[1]) / (cpu[0] - self.previous_cpu[0]))
+        self.previous_cpu = cpu
+        self.resource_trace.append((utilization, data["gpu"]))
+        self.footer.set_text(f'{data["version"]}  ·  {data["model"].upper()}  ·  LOCAL RUNTIME  ·  {time.strftime("%H:%M:%S")}')
+        self.render_packets()
+        self.scope.queue_draw()
+        self.resources.queue_draw()
+        return False
+
+    def visible_events(self):
+        return [event for event in self.events if event["time"] >= self.now - self.period and event["channel"] in self.filters]
+
+    def render_packets(self):
+        visible = self.visible_events()
+        self.packet_heading.set_text(f"PACKETS  {len(visible):03d}")
+        self.packets_button.set_label(f"PACKETS {len(visible):03d}")
+        recent = visible[-70:][::-1]
+        signature = tuple((event["time"], event["event"]) for event in recent)
+        if signature == self.last_render:
+            return
+        self.last_render = signature
+        for row in self.packet_list.get_children():
+            self.packet_list.remove(row)
+        if not recent:
+            self.detail.set_text("No recorded packets in this time window. Live resource readings continue below.")
+        for event in recent:
+            row = Gtk.ListBoxRow()
+            row.packet = event
+            body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, margin=7)
+            stamp = Gtk.Label(label=time.strftime("%H:%M:%S", time.localtime(event["time"])) + "  " + event["channel"], xalign=0)
+            stamp.get_style_context().add_class("scope-small")
+            body.pack_start(stamp, False, False, 0)
+            value = Gtk.Label(label=description(event), xalign=0, wrap=True)
+            body.pack_start(value, False, False, 0)
+            row.add(body)
+            self.packet_list.add(row)
+        self.packet_list.show_all()
+
+    def packet_selected(self, _list, row):
+        if row is not None:
+            fields = [f"{key.replace('_', ' ')}  {value}" for key, value in row.packet.items()
+                      if key not in {"time", "channel", "event"}]
+            self.detail.set_text("\n".join(fields) or description(row.packet))
+
+    def draw_scope(self, widget, ctx):
+        width, height = widget.get_allocated_width(), widget.get_allocated_height()
+        ctx.set_source_rgb(*BLACK)
+        ctx.paint()
+        rounded_rectangle(ctx, 1.5, 1.5, width - 3, height - 3, 3)
+        ctx.set_source_rgb(*MUTED)
+        ctx.set_line_width(1)
+        ctx.stroke()
+        left, right, top, bottom = 93, width - 58, 30, height - 14
+        if right <= left or bottom <= top:
+            return False
+        lane = (bottom - top) / len(CHANNELS)
+        events = self.visible_events()
+        counts = Counter(event["channel"] for event in events)
+        last_label = -100.0
+        for age in TIME_WINDOWS[self.period]:
+            x = left + (right - left) * time_position(age, self.period)
+            line(ctx, x, top, x, bottom, EDGE)
+            if x - last_label >= 56 and (age == 0 or right - x >= 56):
+                label = time.strftime("%H:%M:%S", time.localtime(self.now - age))
+                text(ctx, x - 24, 20, label, 9, MUTED)
+                last_label = x
+        for index, channel in enumerate(CHANNELS):
+            y = top + lane * (index + .5)
+            line(ctx, left, y, right, y, MUTED if channel in self.filters else EDGE, .8)
+            ctx.set_source_rgb(*EDGE)
+            ctx.move_to(5, y - 12); ctx.line_to(left - 12, y - 12); ctx.line_to(left, y)
+            ctx.line_to(left - 12, y + 12); ctx.line_to(5, y + 12); ctx.close_path(); ctx.stroke()
+            text(ctx, 11, y + 4, channel, 10, AMBER if channel in self.filters else MUTED)
+            ctx.move_to(right, y); ctx.line_to(right + 12, y - 12); ctx.line_to(width - 3, y - 12)
+            ctx.line_to(width - 3, y + 12); ctx.line_to(right + 12, y + 12); ctx.close_path(); ctx.stroke()
+            text(ctx, right + 17, y + 4, f"{counts[channel]:02d}", 11, AMBER)
+        annotations = []
+        cutoff = self.now - self.period
+        intervals = event_intervals(self.events)
+        for interval in intervals:
+            channel = interval["channel"]
+            end = interval["end"] if interval["end"] is not None else self.now
+            if channel not in self.filters or end < cutoff or interval["start"] > self.now:
+                continue
+            x0 = left + (right - left) * time_position(self.now - interval["start"], self.period)
+            x1 = left + (right - left) * time_position(self.now - end, self.period)
+            y = top + lane * (CHANNELS.index(channel) + .5)
+            age = self.now - end
+            draw_interval(ctx, x0, x1, y, interval["end"] is not None,
+                          max(.4, 1 - .5 * min(1, max(0, age) / 120)))
+            if interval["end"] is None or age < 12.2:
+                annotations.append((interval["packet"], x1, y, age, interval["end"] is None,
+                                    (channel, interval["start"], interval["packet"].get("request_id") or interval["packet"].get("call_id"))))
+        for event in events:
+            age = self.now - event["time"]
+            x = left + (right - left) * time_position(age, self.period)
+            y = top + lane * (CHANNELS.index(event["channel"]) + .5)
+            opacity = max(.35, 1 - .4 * min(1, max(0, age) / 120))
+            ctx.set_source_rgba(*HOT, opacity); ctx.set_line_width(.8)
+            ctx.move_to(x, y - 10); ctx.line_to(x, y + 10); ctx.stroke()
+            ctx.arc(x, y, 1.7, 0, 6.283); ctx.fill()
+            if age < 12.2 and event["event"] not in {"voice_model_started", "voice_model_timing", "tool_dispatch", "tool_dispatch_end"}:
+                annotations.append((event, x, y, age, False, (event["channel"], event["time"], event["event"])))
+        motion = Gtk.Settings.get_default().get_property("gtk-enable-animations") and not self.paused
+        elapsed = min(.12, max(.001, time.monotonic() - self.last_frame))
+        self.last_frame = time.monotonic()
+        step = 1 - math.exp(-elapsed / .125) if motion else 1
+        occupied = []
+        targets = {}
+        # Open streams have priority; spacing keeps branches and packet labels clear of nearby labels.
+        for packet, x, y, age, active, identifier in sorted(annotations, key=lambda row: (not row[4], row[3]))[:10]:
+            expansion, opacity = (1, 1) if active else annotation_life(age)
+            if opacity < .02:
+                continue
+            label = description(packet) if expansion > .42 else packet["event"].replace("_", " ")
+            ctx.select_font_face(FONT); ctx.set_font_size(9)
+            box_width = min(max(44, ctx.text_extents(label).x_advance + 14), max(44, right - left), 68 + 170 * expansion)
+            height_box = 19
+            candidates = [(x - box_width - 15, y - 27), (x - box_width - 15, y + 9),
+                          (x + 15, y - 27), (x + 15, y + 9)]
+            for proposed_x, proposed_y in candidates:
+                bx = max(left + 2, min(right - box_width - 2, proposed_x))
+                by = max(top + 2, min(bottom - height_box - 2, proposed_y))
+                if motion:
+                    by += math.sin(age * 1.25 + y * .02) * 2
+                rectangle = (bx, by, box_width, height_box)
+                if all(bx >= ox + ow + 7 or bx + box_width + 7 <= ox or by >= oy + oh + 7 or by + height_box + 7 <= oy
+                       for ox, oy, ow, oh in occupied):
+                    occupied.append(rectangle)
+                    targets[identifier] = (bx, by, box_width, opacity, x, y, label)
+                    break
+        for identifier, target in targets.items():
+            if identifier not in self.callouts:
+                self.callouts[identifier] = [*target[:3], 0.0, *target[4:]]
+        for identifier, box in list(self.callouts.items()):
+            target = targets.get(identifier, (*box[:3], 0.0, *box[4:]))
+            for index in range(6):
+                box[index] += (target[index] - box[index]) * step
+            box[6] = target[6]
+            bx, by, box_width, opacity, anchor_x, anchor_y, label = box
+            if opacity < .02:
+                if identifier not in targets:
+                    del self.callouts[identifier]
+                continue
+            edge = bx + box_width if anchor_x >= bx + box_width / 2 else bx
+            bend = edge + (7 if anchor_x >= edge else -7)
+            middle = by + 9
+            ctx.set_source_rgba(*AMBER, opacity * .8); ctx.set_line_width(.8)
+            ctx.move_to(anchor_x, anchor_y); ctx.line_to(bend, middle); ctx.line_to(edge, middle); ctx.stroke()
+            ctx.set_source_rgba(.06, .025, .012, opacity * .93)
+            rounded_rectangle(ctx, bx, by, box_width, 19); ctx.fill_preserve()
+            ctx.set_source_rgba(*AMBER, opacity); ctx.set_line_width(.7); ctx.stroke()
+            ctx.select_font_face(FONT); ctx.set_font_size(9)
+            visible_label = label
+            if ctx.text_extents(visible_label).x_advance > box_width - 10:
+                while visible_label and ctx.text_extents(visible_label + "…").x_advance > box_width - 10:
+                    visible_label = visible_label[:-1]
+                visible_label += "…"
+            ctx.set_source_rgba(*AMBER, opacity); ctx.move_to(bx + 5, by + 13); ctx.show_text(visible_label)
+        return False
+
+    def draw_resources(self, widget, ctx):
+        width, height = widget.get_allocated_width(), widget.get_allocated_height()
+        ctx.set_source_rgb(*BLACK); ctx.paint()
+        count = len(self.resource_trace)
+        for index, label in enumerate(("CPU", "GPU")):
+            y = 18 + index * 45
+            latest = self.resource_trace[-1][index] if count else None
+            text(ctx, 8, y + 6, label, 12)
+            text(ctx, 47, y + 6, f"{latest:4.0f}%" if latest is not None else "  —", 12, HOT)
+            line(ctx, 110, y + 15, width - 8, y + 15, EDGE)
+            spacing = (width - 125) / 90
+            for column, sample in enumerate(self.resource_trace, 90 - count):
+                value = sample[index]
+                if value is None:
+                    continue
+                x = 110 + column * spacing
+                for dot in range(max(1, round(min(100, max(0, value)) / 12.5))):
+                    ctx.set_source_rgb(*AMBER)
+                    ctx.rectangle(x, y + 11 - dot * 3.6, max(1, spacing - 2), 2)
+                    ctx.fill()
+        return False
+
+
+def main():
+    root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.home() / ".local/share/phosphor-harness"
+    app = Gtk.Application(application_id="io.github.robit_man.PhosphorObservatory")
+    def activate(application):
+        windows = application.get_windows()
+        if windows:
+            windows[0].present()
+        else:
+            ObservatoryWindow(application, root).show_all()
+    app.connect("activate", activate)
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

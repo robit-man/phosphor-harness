@@ -6,6 +6,7 @@ import base64
 from datetime import date
 import hashlib
 import json
+import time
 from pathlib import Path
 import re
 from shlex import join as shell_join
@@ -714,6 +715,7 @@ class PortalTools:
         from training_suite.sophon_runtime import NativeToolResult
 
         options.setdefault("tool_timeout_s", self.tool_timeout_s + 2)
+        tool_observer = options.pop("tool_observer", None)
         observe = getattr(runtime.backplane, "observe_camera", None)
         media = options.get("media")
         cancelled = options.get("cancelled")
@@ -721,12 +723,20 @@ class PortalTools:
         if hasattr(media, "audio_observation"):
             definitions = [*definitions, TURN_AUDIO_TOOL]
         browser_learning = BrowserLearningTurn(self._browser, self.skills)
+
+        def remember_observed_urls(name, data):
+            if name == "web_search":
+                browser_learning.remember_urls(data, elements=(("results", "url"),))
+            elif name in {"web_fetch", FOLLOW_LINK}:
+                browser_learning.remember_urls(data, fields=("url", "final_url"),
+                                               elements=(("verified_hops", "url"),))
+
         if options.get("language", "en") == "en" and hasattr(media, "grounded_task"):
             from .grounded_tasks import GroundedTask
 
             media.grounded_task = GroundedTask()
 
-        def dispatch(call, cancelled):
+        def invoke_dispatch(call, cancelled):
             request = getattr(media, "user_text", None) or messages[-1].get("content", "")
             if call.name == TURN_AUDIO_OBSERVATION:
                 if cancelled.is_set():
@@ -767,12 +777,22 @@ class PortalTools:
                 return self._camera_result(call, observe, lambda: request, cancelled)
             result = self.dispatch(call, cancelled, learning=browser_learning)
             if result.status == "ok" and isinstance(result.data, dict):
-                if call.name == "web_search":
-                    browser_learning.remember_urls(result.data, elements=(("results", "url"),))
-                elif call.name in {"web_fetch", FOLLOW_LINK}:
-                    browser_learning.remember_urls(result.data, fields=("url", "final_url"),
-                                                   elements=(("verified_hops", "url"),))
+                remember_observed_urls(call.name, result.data)
             return result
+
+        def dispatch(call, cancelled):
+            if tool_observer is None:
+                return invoke_dispatch(call, cancelled)
+            started = time.monotonic()
+            tool_observer(event="tool_dispatch", name=call.name, call_id=call.id)
+            result = None
+            try:
+                result = invoke_dispatch(call, cancelled)
+                return result
+            finally:
+                tool_observer(event="tool_dispatch_end", name=call.name, call_id=call.id,
+                              status=result.status if result is not None else "interrupted",
+                              elapsed_s=round(time.monotonic() - started, 3))
 
         settled = False
         for event in runtime.run_committed_turn(

@@ -1,6 +1,6 @@
 {
   "name": "phosphor-harness",
-  "version": "0.4.55",
+  "version": "0.4.56",
   "description": "Local multimodal voice, vision and tool harness for Phosphor",
   "license": "Apache-2.0",
   "repository": {
