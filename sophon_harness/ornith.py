@@ -15,6 +15,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import time
 from urllib.parse import urlsplit
 import wave
 from uuid import uuid4
@@ -611,6 +612,7 @@ class OrnithBackplane:
         self._cancel = ContextVar("ornith_cancel", default=None)
         self._progress = ContextVar("ornith_progress", default=None)
         self._diagnostics = ContextVar("ornith_diagnostics", default=None)
+        self._timing = ContextVar("ornith_timing", default=None)
 
     def __enter__(self):
         return self
@@ -619,16 +621,18 @@ class OrnithBackplane:
         self.client.close()
 
     @contextmanager
-    def interruptible(self, cancelled, *, progress=None, diagnostics=None):
+    def interruptible(self, cancelled, *, progress=None, diagnostics=None, timing=None):
         token = self._cancel.set(cancelled)
         progress_token = self._progress.set(progress)
         diagnostics_token = self._diagnostics.set(diagnostics)
+        timing_token = self._timing.set(timing)
         try:
             yield
         finally:
             self._cancel.reset(token)
             self._progress.reset(progress_token)
             self._diagnostics.reset(diagnostics_token)
+            self._timing.reset(timing_token)
 
     @staticmethod
     async def _wait_connection(awaitable, cancelled):
@@ -776,8 +780,26 @@ class OrnithBackplane:
                     diagnostics(tools=[tool["function"]["name"] for tool in payload.get("tools", ())],
                                 tool_choice=payload.get("tool_choice"), streaming=progress is not None,
                                 workflows=list(workflow))
-                response = (self._stream_chat(payload, progress) if progress is not None else
-                            self._post("/v1/chat/completions", json=payload))
+                started = time.monotonic()
+                response = None
+                try:
+                    response = (self._stream_chat(payload, progress) if progress is not None else
+                                self._post("/v1/chat/completions", json=payload))
+                finally:
+                    if (timing := self._timing.get()) is not None:
+                        fields = {"elapsed_s": round(time.monotonic() - started, 3),
+                                  "http_status": response.status_code if response is not None else None}
+                        schema = payload.get("response_format", {}).get("json_schema", {})
+                        fields["stage"] = schema.get("name") or (
+                            "multimodal" if any(isinstance(item.get("content"), list)
+                                                for item in payload["messages"]) else "native")
+                        if response is not None and response.is_success:
+                            with suppress(ValueError, TypeError, AttributeError):
+                                body = response.json()
+                                usage = body.get("usage", {})
+                                fields.update({key: usage[key] for key in ("prompt_tokens", "completion_tokens")
+                                               if isinstance(usage.get(key), int)})
+                        timing(**fields)
                 if not _context_rejected(response):
                     response.raise_for_status()
                     break
@@ -996,7 +1018,7 @@ class OrnithBackplane:
                 return None
         return NativeAssistantTurn(failure_text, ())
 
-    def _grounded_turn(self, task, request, rendered, current, tools, cancelled):
+    def _grounded_turn(self, task, request, rendered, current, tools, cancelled, *, proposed=None):
         available = {tool["function"]["name"]: tool for tool in tools}
         if not task.checked:
             task.checked = True
@@ -1043,6 +1065,16 @@ class OrnithBackplane:
             if cancelled.is_set():
                 return None
             progress = task.progress(current)
+        if proposed is not None and proposed.calls and progress.next_tool is not None:
+            # The primary generation already chose a native action. Reuse it
+            # when it satisfies the ordered evidence plan.
+            first = proposed.calls[0]
+            try:
+                progress.validate_call(first)
+            except ValueError:
+                pass
+            else:
+                return NativeAssistantTurn("", (first,))
         while (name := progress.next_tool) is not None:
             if name == FOLLOW_LINK:
                 remaining = json.dumps(progress.links, ensure_ascii=False)
@@ -1277,9 +1309,11 @@ class OrnithBackplane:
             rendered = _system_instruction(rendered, guidance)
         if tools:
             rendered = _system_instruction(rendered, _ACTION_GUIDANCE)
-        if request and media is not None and media.grounded_task is not None and not media.visual_evidence:
+        grounded_task = (media.grounded_task if request and media is not None and not media.visual_evidence
+                         else None)
+        if grounded_task is not None and grounded_task.checked:
             if task_turn := self._grounded_turn(
-                media.grounded_task, request, rendered, current, tools or [], cancelled,
+                grounded_task, request, rendered, current, tools or [], cancelled,
             ):
                 return task_turn
             if cancelled.is_set():
@@ -1564,6 +1598,14 @@ class OrnithBackplane:
         )
         if turn is None:
             return None
+        if (grounded_task is not None and not grounded_task.checked and not rounds
+                and turn.calls and all(call.name in {FOLLOW_LINK, CLOCK} for call in turn.calls)):
+            if task_turn := self._grounded_turn(
+                grounded_task, request, rendered, current, tools or [], cancelled, proposed=turn,
+            ):
+                return task_turn
+            if cancelled.is_set():
+                return None
         if save_pattern_next and not verify_next:
             calls = tuple(
                 NativeToolCall(call.id, "workspace_file", {"action": "write", "path": call.arguments["path"],

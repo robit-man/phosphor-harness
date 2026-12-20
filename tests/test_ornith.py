@@ -65,6 +65,25 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(requests[0]["max_tokens"], 384)
         self.assertTrue(requests[0]["cache_prompt"])
 
+    def test_request_timing_records_stage_and_counts_without_message_content(self):
+        timings = []
+
+        def handler(_request):
+            body = completion(content="A private response.").json()
+            body["usage"] = {"prompt_tokens": 18, "completion_tokens": 5}
+            return httpx.Response(200, json=body)
+
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            with model.interruptible(Event(), timing=lambda **fields: timings.append(fields)):
+                model._chat([{"role": "user", "content": "A private request."}], max_tokens=32)
+        self.assertEqual(len(timings), 1)
+        self.assertEqual(timings[0]["stage"], "native")
+        self.assertEqual(timings[0]["http_status"], 200)
+        self.assertEqual(timings[0]["prompt_tokens"], 18)
+        self.assertEqual(timings[0]["completion_tokens"], 5)
+        self.assertGreaterEqual(timings[0]["elapsed_s"], 0)
+        self.assertNotIn("private", json.dumps(timings))
+
     def test_completion_audit_can_request_remaining_native_work(self):
         from sophon_harness.desktop_controls import DESKTOP_CONTROL_TOOL
         from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall

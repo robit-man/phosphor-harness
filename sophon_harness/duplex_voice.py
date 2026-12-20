@@ -22,7 +22,7 @@ from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame
 from training_suite.sophon_vad import SophonVoiceBoundaries
 
 from .episode_recording import EpisodeRecorder
-from .ornith import InvalidAcousticEvidence, NoIntelligibleSpeech
+from .ornith import InvalidAcousticEvidence, NoIntelligibleSpeech, OrnithBackplane
 from .personality import prompt_suffix
 from .pulse_audio import AudioRouteChanged, _inventory, echo_cancel, restore_capture, select_devices
 from .speak_thinking import LiveReasoningSpeech, REASONING_GAIN_DB, REASONING_PITCH_SEMITONES, TOOL_NAME as THINKING_TOOL
@@ -194,6 +194,11 @@ class DuplexVoice:
             turn.reasoning_speech.feed(text, rate)
 
         options = {"progress": progress} if self.progress_enabled else {}
+        if isinstance(self.runtime.backplane, OrnithBackplane):
+            def timing(**fields):
+                self.log(event="voice_model_timing", generation=turn.generation,
+                         committed=turn.committed_at is not None, **fields)
+            options["timing"] = timing
         if self.log_voice_diagnostics and turn.password is None:
             options["diagnostics"] = diagnostics
         with self.runtime.backplane.interruptible(cancelled, **options):

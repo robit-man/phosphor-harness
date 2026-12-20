@@ -40,10 +40,12 @@ def test_suppresses_early_final_and_verifies_two_identical_labels_plus_clock():
         requests.append(payload)
         index = len(requests)
         if index == 1:
-            return _completion(content='{"links":["Continue","Continue"],"clock":"month","clock_first":false}')
+            return _completion(tool=CLOCK, arguments={}, identifier="premature-clock")
         if index == 2:
+            return _completion(content='{"links":["Continue","Continue"],"clock":"month","clock_first":false}')
+        if index == 3:
             return _completion(content="The page is already open.")
-        if index == 5:
+        if index == 6:
             assert payload["tools"] == [CLOCK_SCHEMA] and payload["tool_choice"] == "required"
             return _completion(tool=CLOCK, arguments={}, identifier="clock")
         return _completion(tool=FOLLOW_LINK, arguments={"label": "Continue"}, identifier=str(index))
@@ -57,7 +59,7 @@ def test_suppresses_early_final_and_verifies_two_identical_labels_plus_clock():
 
     events = _run("Follow Continue twice, then read the month from the device clock.", handler, dispatch)
     assert [call.name for call in dispatched] == [FOLLOW_LINK, FOLLOW_LINK, CLOCK]
-    assert "rejected before execution" in requests[2]["messages"][0]["content"]
+    assert "rejected before execution" in requests[3]["messages"][0]["content"]
     assert [event.text for event in events if getattr(event, "text", "")] == [
         "The page title is Actual Destination. The current month is July."
     ]
@@ -68,7 +70,7 @@ def test_ambiguous_observation_stops_clicking_and_asks_for_the_visible_label():
 
     def handler(http):
         requests.append(json.loads(http.content))
-        if len(requests) == 1:
+        if len(requests) == 2:
             return _completion(content='{"links":["Flights"],"clock":"none","clock_first":false}')
         return _completion(tool=FOLLOW_LINK, arguments={"label": "Flights"}, identifier="find")
 
@@ -107,12 +109,12 @@ def test_replans_from_browser_evidence_without_repeating_an_earlier_effect():
     def handler(http):
         requests.append(json.loads(http.content))
         index = len(requests)
-        if index == 1:
+        if index == 2:
             return _completion(content='{"links":["Tickets","open Ferry"],"clock":"none","clock_first":false}')
         if index == 4:
             assert "browser verified these initial labels" in requests[-1]["messages"][0]["content"]
             return _completion(content='{"links":["Tickets","Ferry"],"clock":"none","clock_first":false}')
-        label = {2: "Tickets", 3: "open Ferry", 5: "Ferry"}[index]
+        label = {1: "Tickets", 3: "open Ferry", 5: "Ferry"}[index]
         return _completion(tool=FOLLOW_LINK, arguments={"label": label}, identifier=str(index))
 
     def dispatch(call, _cancel):
@@ -136,8 +138,10 @@ def test_failed_browser_generation_leaves_independent_clock_step_runnable():
         requests.append(json.loads(http.content))
         index = len(requests)
         if index == 1:
+            return _completion(tool=CLOCK, arguments={}, identifier="premature-clock")
+        if index == 2:
             return _completion(content='{"links":["Harbor"],"clock":"month","clock_first":false}')
-        if index < 4:
+        if index < 5:
             return _completion(content="A claim without a tool call.")
         return _completion(tool=CLOCK, arguments={}, identifier="clock")
 
@@ -146,7 +150,7 @@ def test_failed_browser_generation_leaves_independent_clock_step_runnable():
         return NativeToolResult(call, "ok", {"date": "2026-07-01"})
 
     events = _run("Open Harbor, then tell me the month from your clock.", handler, dispatch)
-    assert 'with these grounded arguments: {"label": "Harbor"}' in requests[2]["messages"][0]["content"]
+    assert 'with these grounded arguments: {"label": "Harbor"}' in requests[3]["messages"][0]["content"]
     assert events[-1].text == "I couldn't verify the requested link Harbor. The current month is July."
 
 
@@ -157,10 +161,10 @@ def test_parallel_duplicate_native_calls_only_advance_one_ordered_step():
     def handler(http):
         requests.append(json.loads(http.content))
         index = len(requests)
-        if index == 1:
+        if index == 2:
             return _completion(content='{"links":["Continue","Continue"],"clock":"none","clock_first":false}')
         reply = _completion(tool=FOLLOW_LINK, arguments={"label": "Continue"}, identifier=f"next-{index}")
-        if index == 2:
+        if index == 1:
             body = reply.json()
             tool_calls = body["choices"][0]["message"]["tool_calls"]
             tool_calls.append({**tool_calls[0], "id": "duplicate-next"})
@@ -174,7 +178,7 @@ def test_parallel_duplicate_native_calls_only_advance_one_ordered_step():
         ]})
 
     events = _run("Follow Continue twice and say the title.", handler, dispatch)
-    assert dispatched == ["next-2", "next-3"]
+    assert dispatched == ["next-1", "next-3"]
     assert events[-1].text == "The page title is Stage 2."
 
 
@@ -187,3 +191,19 @@ def test_repair_retains_later_requested_links_omitted_from_revised_plan():
     task.repair_links({"links": ["Gallery"], "clock": "none", "clock_first": False},
                       progress, ("Gallery",), request)
     assert task.progress(()).links == ("Gallery", "Tickets")
+
+
+def test_ordinary_voice_reply_does_not_request_an_unrelated_observation_plan():
+    requests = []
+
+    def handler(http):
+        requests.append(json.loads(http.content))
+        return _completion(content="A triangle has three sides.")
+
+    def dispatch(*_):
+        raise AssertionError("A direct reply needs no tool dispatch")
+
+    events = _run("How many sides does a triangle have?", handler, dispatch)
+    assert len(requests) == 1
+    assert "response_format" not in requests[0]
+    assert events[-1].text == "A triangle has three sides."
