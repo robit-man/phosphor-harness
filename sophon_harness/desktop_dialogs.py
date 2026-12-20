@@ -220,7 +220,7 @@ class DesktopDialogs:
             handle.add("Speak thinking", thinking)
         advanced = Gtk.Expander(label="Advanced")
         grid = Gtk.Grid(row_spacing=8, column_spacing=12, margin_top=8)
-        echo = toggle(prefs.get("echo_cancel", True))
+        echo = toggle(prefs.get("echo_cancel", not prism))
         buffer = number(prefs.get("buffer_ms", prism_config.get("prebuffer_ms", 0) if prism else 900),
                         (0, 2000), 50)
         for index, (label, widget) in enumerate((("Echo cancellation", echo), ("Reply playback buffer (ms)", buffer))):

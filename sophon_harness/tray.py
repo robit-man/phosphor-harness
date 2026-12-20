@@ -238,9 +238,11 @@ class Tray(DesktopDialogs):
     def show_voice_sources(self, sources=None, *, ready=False):
         if sources is None:
             sources = self.voice_sources.views()
-        available = self.menu_model == "phosphor"
+        prism = self.menu_model == "prism"
+        available = (self.menu_model == "phosphor" or (prism and self.voice_sources.prism_available(
+            settings(self.root).get("prism", {}).get("url"))))
         self.voice_item.set_sensitive(available)
-        signature = (sources, ready)
+        signature = (sources, ready, prism, available)
         if self.voice_signature == signature:
             return
         self.voice_signature = signature
@@ -253,7 +255,7 @@ class Tray(DesktopDialogs):
             self.item(self.voice_menu, f'{"●" if selected else "○"} {voice["label"]}',
                       lambda selected_id=voice["id"]: self.apply(self.voice_sources.select, selected_id))
         self.voice_menu.append(Gtk.SeparatorMenuItem())
-        self.item(self.voice_menu, "Import voice clip…", self.choose_voice_clip).set_sensitive(ready)
+        self.item(self.voice_menu, "Import voice clip…", self.choose_voice_clip).set_sensitive(ready and not prism)
         self.voice_menu.show_all()
 
     def choose_voice_clip(self):

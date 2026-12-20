@@ -63,7 +63,9 @@ async def listen_route(args, config, token, prefs, route):
     )
     reply_active = pcm_started = False
     with ExitStack() as routes:
-        use_aec = prefs.get("echo_cancel", True)
+        # Prism's default path preserves the native microphone and PCM rate.
+        # WebRTC processing is still available as an explicit preference.
+        use_aec = prefs.get("echo_cancel", False)
         try:
             microphone, speaker = routes.enter_context(echo_cancel(source, sink, use_aec))
         except AudioRouteChanged:

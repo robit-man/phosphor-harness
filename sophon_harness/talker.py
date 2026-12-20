@@ -55,6 +55,30 @@ def provide_triton_when_absent() -> bool:
     return True
 
 
+def follow_selected_voice(session_factory):
+    """Resolve the local default in the renderer, keeping stock wire acknowledgements.
+
+    Explicit named requests and the stock non-English prompts remain unchanged.
+    The original launcher still validates names, affect controls and voice tensors.
+    """
+    def factory(stock_session, profiles, prompt_kv=None, affect_profile=None):
+        profile_session = session_factory(stock_session, profiles, prompt_kv, affect_profile)
+
+        class LocalDefaultSession(profile_session):
+            def __init__(self, core, lang, voice_key, emit):
+                if lang == "en" and (voice_key is None or isinstance(voice_key, str)):
+                    voice, delimiter, affect = (voice_key or "").partition("\x1f")
+                    if voice in ("", "brand_en"):
+                        selected = profiles.selected()
+                        if selected in profiles:
+                            voice_key = selected + delimiter + affect
+                super().__init__(core, lang, voice_key, emit)
+
+        return LocalDefaultSession
+
+    return factory
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True, help="Pinned Sophon Realtime source")
@@ -64,7 +88,10 @@ def main() -> None:
     parser.add_argument("--orin", action="store_true")
     parser.add_argument("--unified-memory", action="store_true")
     parser.add_argument("--voice-state", type=Path, help="Use managed local voice presets")
+    parser.add_argument("--managed-prism-url", help="Local Prism acoustic endpoint whose stock voice follows the active preset")
     args = parser.parse_args()
+    if args.managed_prism_url and args.voice_state is None:
+        parser.error("managed Prism voice selection requires --voice-state")
     speech_weights = args.speech_weights.resolve()
     base_config = speech_weights / "base/config.json"
     if not base_config.is_file():
@@ -103,21 +130,33 @@ def main() -> None:
     provide_triton_when_absent()
     sys.path.insert(0, str(source))
     run_app = web.run_app
+    ready = None
 
     def start_on_loopback(*app_args, **app_kwargs):
+        nonlocal ready
         gc.collect()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         app_kwargs["host"] = "127.0.0.1"
+        if args.managed_prism_url:
+            ready = profiles.advertise_prism(args.managed_prism_url)
         return run_app(*app_args, **app_kwargs)
 
     web.run_app = start_on_loopback
     if args.voice_state is not None or (speech_weights / "affect-controls.json").is_file():
-        from training_suite.sophon_voice_profiles import _launch
+        from training_suite import sophon_voice_profiles
         from .voice_sources import VoiceSources
 
         profiles = VoiceSources(args.voice_state) if args.voice_state is not None else {}
-        _launch(entry.parent, speech_weights, profiles, args.port)
+        session_factory = sophon_voice_profiles._session_class
+        try:
+            if args.managed_prism_url:
+                sophon_voice_profiles._session_class = follow_selected_voice(session_factory)
+            sophon_voice_profiles._launch(entry.parent, speech_weights, profiles, args.port)
+        finally:
+            sophon_voice_profiles._session_class = session_factory
+            if ready is not None:
+                ready.unlink(missing_ok=True)
     else:
         sys.argv = [str(entry), "--port", str(args.port)]
         runpy.run_path(str(entry), run_name="__main__")

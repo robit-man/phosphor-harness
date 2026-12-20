@@ -2,6 +2,8 @@
 
 from collections.abc import Mapping
 import hashlib
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -20,6 +22,17 @@ PRESET_DIR = Path(__file__).with_name("voice_presets")
 CUSTOM = re.compile(r"clip-[a-f0-9]{24}")
 SUFFIXES = (".aac", ".flac", ".m4a", ".mp3", ".ogg", ".wav")
 MAX_UPLOAD = 50 * 1024**2
+
+
+def process_start(pid):
+    """Identify an active Linux worker without accepting a reused PID."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 class VoiceSources(Mapping):
@@ -72,9 +85,27 @@ class VoiceSources(Mapping):
             ],
         }
 
-    def select(self, voice):
-        import json
 
+    def prism_available(self, acoustic_url):
+        """Only show local voice controls for a worker that advertises them."""
+        try:
+            record = read_json(self.directory / "prism-ready.json", {})
+            start = process_start(record.get("pid"))
+            return bool(acoustic_url and record.get("acoustic_url") == acoustic_url
+                        and start is not None and start == record.get("start"))
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def advertise_prism(self, acoustic_url):
+        self.prepare_directory()
+        record = {"acoustic_url": acoustic_url, "pid": os.getpid(), "start": process_start(os.getpid())}
+        if record["start"] is None:
+            raise RuntimeError("Cannot identify the managed Prism speech worker.")
+        path = self.directory / "prism-ready.json"
+        write_file(path, json.dumps(record) + "\n")
+        return path
+
+    def select(self, voice):
         if voice != DEFAULT and voice not in self:
             raise ValueError("This voice source is unavailable.")
         self.prepare_directory()
