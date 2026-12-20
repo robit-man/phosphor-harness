@@ -49,6 +49,11 @@ def reasoning_options(root, client):
     return {}
 
 
+def trace_options(client):
+    parameters = inspect.signature(client).parameters
+    return {name: True for name in ("trace_tools", "trace_final_text") if name in parameters}
+
+
 async def listen_route(args, config, token, prefs, route):
     source, sink = route
     silence = prefs.get("silence_ms", config["silence_ms"])
@@ -144,7 +149,7 @@ async def listen_route(args, config, token, prefs, route):
             await run_live(config["url"], frames, boundaries, player,
                            lambda text: print(text, flush=True), report_event,
                            token=token, prebuffer_ms=prefs.get("buffer_ms", config["prebuffer_ms"]),
-                           trace_tools=True, trace_final_text=True, **options)
+                           **trace_options(run_live), **options)
 
 
 async def listen(args, config, token):

@@ -65,3 +65,15 @@ def test_prism_reasoning_options_match_the_installed_client(tmp_path):
     assert callback() == "high"
     write_reasoning(tmp_path, "low")
     assert callback() == "low"
+
+
+def test_prism_observatory_trace_options_support_legacy_clients():
+    from sophon_harness.prism import trace_options
+
+    def legacy(*, trace_tools=False): pass
+    def current(*, trace_tools=False, trace_final_text=False): pass
+    def older(): pass
+
+    assert trace_options(legacy) == {"trace_tools": True}
+    assert trace_options(current) == {"trace_tools": True, "trace_final_text": True}
+    assert trace_options(older) == {}

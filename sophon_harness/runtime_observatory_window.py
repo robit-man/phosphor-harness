@@ -113,34 +113,67 @@ def rounded_rectangle(ctx, x, y, width, height, radius=3):
     ctx.close_path()
 
 
+def rounded_polyline(ctx, points, radius=3, *, closed=False, sharp=()):
+    """Round a polyline's elbows while leaving selected mating points sharp."""
+    def corner(previous, current, following, index):
+        x, y = current
+        incoming = math.hypot(x - previous[0], y - previous[1])
+        outgoing = math.hypot(following[0] - x, following[1] - y)
+        size = 0 if index in sharp else min(radius, incoming / 2, outgoing / 2)
+        if not size:
+            return current, current
+        return ((x + (previous[0] - x) * size / incoming, y + (previous[1] - y) * size / incoming),
+                (x + (following[0] - x) * size / outgoing, y + (following[1] - y) * size / outgoing))
+
+    ctx.new_sub_path()
+    if closed:
+        first, _ = corner(points[-1], points[0], points[1], 0)
+        ctx.move_to(*first)
+        indices = range(len(points))
+    else:
+        ctx.move_to(*points[0])
+        indices = range(1, len(points) - 1)
+    for i in indices:
+        current = points[i]
+        a, b = corner(points[(i - 1) % len(points)], current, points[(i + 1) % len(points)], i)
+        ctx.line_to(*a)
+        if a != b:
+            ctx.curve_to(a[0] + (current[0] - a[0]) * 2 / 3, a[1] + (current[1] - a[1]) * 2 / 3,
+                         b[0] + (current[0] - b[0]) * 2 / 3, b[1] + (current[1] - b[1]) * 2 / 3, *b)
+    if closed:
+        ctx.close_path()
+    else:
+        ctx.line_to(*points[-1])
+
+
 def draw_interval(ctx, x0, x1, y, closed, opacity, birth=1):
     width, height = max(3, x1 - x0), max(1, 17 * birth)
-    top = y - height / 2
+    top, bottom = y - height / 2, y + height / 2
+    tip = x0 + width
+    chamfer = min(height / 2, width / 2)
+    outline = [(x0, top), (tip - chamfer, top), (tip, y), (tip - chamfer, bottom), (x0, bottom)]
     ctx.save()
-    rounded_rectangle(ctx, x0, top, width, height)
+    rounded_polyline(ctx, outline, closed=True, sharp=(2,))
     ctx.set_source_rgba(*AMBER, .13 * opacity)
     ctx.fill_preserve()
     ctx.clip()
     ctx.set_source_rgba(*AMBER, .48 * opacity)
     ctx.set_line_width(.8)
     for offset in range(-math.ceil(height), math.ceil(width + height), 7):
-        ctx.move_to(x0 + offset, top + height)
+        ctx.move_to(x0 + offset, bottom)
         ctx.line_to(x0 + offset + height, top)
     ctx.stroke()
     ctx.restore()
     ctx.set_source_rgba(*HOT, opacity)
     ctx.set_line_width(1)
     if closed:
-        rounded_rectangle(ctx, x0, top, width, height)
+        rounded_polyline(ctx, outline, closed=True, sharp=(2,))
     else:
-        # The streaming end remains open. Its measured return closes the outline.
-        ctx.move_to(x0 + width, top)
-        radius = min(3, width / 2, height / 2)
-        ctx.line_to(x0 + radius, top)
-        ctx.arc_negative(x0 + radius, top + radius, radius, -math.pi / 2, -math.pi)
-        ctx.line_to(x0, top + height - radius)
-        ctx.arc_negative(x0 + radius, top + height - radius, radius, math.pi, math.pi / 2)
-        ctx.line_to(x0 + width, top + height)
+        # The leading point mates with the right-hand rail. Only the tiny
+        # opening at its tip remains unclosed until the operation returns.
+        gap = min(.9, chamfer / 2)
+        rounded_polyline(ctx, [(tip - gap, y - gap), (tip - chamfer, top), (x0, top),
+                               (x0, bottom), (tip - chamfer, bottom), (tip - gap, y + gap)])
     ctx.stroke()
 
 
@@ -517,12 +550,14 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         for index, channel in enumerate(CHANNELS):
             y = top + lane * (index + .5)
             line(ctx, left, y, right, y, MUTED if channel in self.filters else EDGE, .8)
-            ctx.set_source_rgb(*EDGE)
-            ctx.move_to(5, y - 12); ctx.line_to(left - 12, y - 12); ctx.line_to(left, y)
-            ctx.line_to(left - 12, y + 12); ctx.line_to(5, y + 12); ctx.close_path(); ctx.stroke()
+            ctx.set_source_rgb(*MUTED)
+            rounded_polyline(ctx, [(1.5, y - 12), (left - 12, y - 12), (left, y),
+                                   (left - 12, y + 12), (1.5, y + 12)], sharp=(2,))
+            ctx.stroke()
             text(ctx, 11, y + 4, channel, 10, AMBER if channel in self.filters else MUTED)
-            ctx.move_to(right, y); ctx.line_to(right + 12, y - 12); ctx.line_to(width - 3, y - 12)
-            ctx.line_to(width - 3, y + 12); ctx.line_to(right + 12, y + 12); ctx.close_path(); ctx.stroke()
+            rounded_polyline(ctx, [(width - 1.5, y - 12), (right + 12, y - 12), (right, y),
+                                   (right + 12, y + 12), (width - 1.5, y + 12)], sharp=(2,))
+            ctx.stroke()
             text(ctx, right + 17, y + 4, f"{counts[channel]:02d}", 11, AMBER)
         annotations = []
         hover_candidates = []
