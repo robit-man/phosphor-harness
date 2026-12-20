@@ -1,6 +1,7 @@
 """Bounded local telemetry for the desktop activity scope."""
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -20,7 +21,7 @@ EVENT_CHANNEL = {
     "voice_ready": "VOICE", "listening": "VOICE", "microphone_reconnecting": "VOICE",
     "audio_route_followed": "VOICE", "client.playback_opened": "SAID",
     "client.playback_drained": "VOICE", "client.playback_aborted": "VOICE",
-    "prism_unavailable": "VOICE", "session.ready": "VOICE",
+    "prism_unavailable": "VOICE", "echo_cancel_unavailable": "VOICE", "session.ready": "VOICE",
     "client.speech_detected": "INPUT", "input.staged": "INPUT", "input.rejected": "INPUT",
     "response.tool.call": "TOOLS", "tool.result": "TOOLS", "response.text.final": "SAID",
     "client.first_pcm_received": "SAID", "response.speech_error": "SAID",
@@ -65,7 +66,7 @@ def event_packet(fields, timestamp=None):
         return None
     channel = EVENT_CHANNEL[event]
     if event in {"voice_model_started", "voice_model_timing"}:
-        if fields.get("stage") in {"multimodal", "acoustic_evidence"}:
+        if fields.get("stage") in {"multimodal", "acoustic_evidence", "encode"}:
             channel = "HEARD"
         elif fields.get("stage") == "interruption_disposition":
             channel = "TASKS"
@@ -132,6 +133,74 @@ def read_events(root, seconds=900):
         except (OSError, subprocess.SubprocessError):
             pass
     return sorted(events, key=lambda event: event["time"])[-1600:]
+
+
+def prism_backend_events(root, seconds=900):
+    """Read the managed native backend's observed audio, prefill and decode clocks."""
+    path = root / "prism-managed-backend/model.log"
+    try:
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size - MAX_BYTES))
+            lines = stream.read(MAX_BYTES).splitlines()
+    except OSError:
+        return []
+    offset = time.time() - time.monotonic()
+    cutoff = time.time() - seconds
+    packets = []
+    phases = {}
+
+    def emit(event, row, stage, phase, timestamp, key, **extra):
+        if not isinstance(timestamp, int):
+            return
+        wall = offset + timestamp / 1e9
+        if wall < cutoff or wall > time.time() + 1:
+            return
+        fields = {"event": event, "stage": stage, "phase": phase, "generation": row.get("generation"),
+                  "request_id": key, **extra}
+        packet = event_packet(fields, wall)
+        if packet is not None:
+            packet["origin"] = "prism_backend"
+            packets.append(packet)
+
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(row, dict) or row.get("type") not in {"trace.turn.timing", "trace.turn.decode"}:
+            continue
+        session = hashlib.sha256(str(row.get("session", "")).encode()).hexdigest()[:12]
+        base = f"prism-{session}-{row.get('generation')}"
+        if row["type"] == "trace.turn.decode":
+            for name, begin_key, end_key in (("prefill", "prefill_started_ns", "first_token_ns"),
+                                             ("decode", "first_token_ns", "decode_finished_ns")):
+                begin, end = row.get(begin_key), row.get(end_key)
+                if name == "prefill" and end is None:
+                    end = row.get("decode_finished_ns")
+                if isinstance(begin, int) and isinstance(end, int) and end >= begin:
+                    key = f"{base}-{row.get('round', 0)}-{name}"
+                    emit("voice_model_started", row, name, "start", begin, key)
+                    emit("voice_model_timing", row, name, "end", end, key,
+                         elapsed_s=round((end - begin) / 1e9, 3), prompt_tokens=row.get("prompt_tokens"),
+                         completion_tokens=row.get("generated_tokens"))
+            continue
+        phase = row.get("phase")
+        timestamp = row.get("monotonic_ns")
+        if phase in {"encode_start", "model_start"}:
+            name = "encode" if phase == "encode_start" else "native"
+            key = f"{base}-{name}"
+            phases[key] = timestamp
+            emit("voice_model_started", row, name, "start", timestamp, key)
+        elif phase in {"encode_end", "first_reply", "worker_done", "worker_error", "interrupted"}:
+            for name in ("encode",) if phase == "encode_end" else ("native", "encode"):
+                key = f"{base}-{name}"
+                begin = phases.pop(key, None)
+                if isinstance(begin, int) and isinstance(timestamp, int):
+                    emit("voice_model_timing", row, name, "end", timestamp, key,
+                         elapsed_s=round((timestamp - begin) / 1e9, 3))
+        elif phase == "first_nonzero_pcm":
+            emit("first_generated_pcm", row, "native_speech", "end", timestamp, f"{base}-pcm")
+    return sorted(packets, key=lambda packet: packet["time"])
 
 
 def event_intervals(events):

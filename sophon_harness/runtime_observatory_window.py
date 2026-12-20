@@ -16,9 +16,9 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk, Gdk
 
 if __package__:
-    from .runtime_observatory import CHANNELS, cpu_counters, gpu_utilization, memory_available, read_events, time_position, TIME_WINDOWS, annotation_life, event_intervals
+    from .runtime_observatory import CHANNELS, cpu_counters, gpu_utilization, memory_available, read_events, time_position, TIME_WINDOWS, annotation_life, event_intervals, prism_backend_events
 else:
-    from runtime_observatory import CHANNELS, cpu_counters, gpu_utilization, memory_available, read_events, time_position, TIME_WINDOWS, annotation_life, event_intervals
+    from runtime_observatory import CHANNELS, cpu_counters, gpu_utilization, memory_available, read_events, time_position, TIME_WINDOWS, annotation_life, event_intervals, prism_backend_events
 
 
 AMBER = (1, .67, .13)
@@ -49,6 +49,10 @@ window.phosphor-observatory, .phosphor-observatory box, .phosphor-observatory gr
 .phosphor-observatory .scope-packet { border: 1px solid #79340c; border-radius: 3px; padding: 8px; }
 .phosphor-observatory row { background: #090402; color: #ffaa20; border: 1px solid #422007; border-radius: 3px; }
 .phosphor-observatory row:selected { background: #301605; color: #ffe25b; }
+.phosphor-observatory paned > separator, .phosphor-observatory paned > separator:hover,
+.phosphor-observatory paned > separator:active {
+  background: transparent; background-image: none; border: none; box-shadow: none;
+}
 """
 
 
@@ -82,8 +86,14 @@ def snapshot(root):
                 context = json.load(reply)["default_generation_settings"]["n_ctx"]
         except (OSError, ValueError, KeyError, TypeError):
             pass
+    events = read_events(root)
+    if model == "prism" and managed == "phosphor-prism-backend.service":
+        events.extend(prism_backend_events(root))
+        events.sort(key=lambda item: item["time"])
+        context = next((event.get("prompt_tokens") for event in reversed(events)
+                        if event.get("origin") == "prism_backend" and event.get("prompt_tokens") is not None), None)
     return {"active": active, "phase": phase, "backend": backend, "model": model,
-            "version": installed, "context": context, "events": read_events(root),
+            "version": installed, "context": context, "events": events,
             "cpu": cpu_counters(), "gpu": gpu_utilization(), "memory": memory_available()}
 
 
@@ -237,6 +247,7 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
     def __init__(self, app, root):
         super().__init__(application=app, title="Phosphor Observatory")
         self.root = root
+        self.set_icon_from_file(str(Path(__file__).with_name("observatory-icon.png")))
         self.set_default_size(1080, 745)
         self.set_size_request(530, 430)
         self.set_resizable(True)
@@ -258,11 +269,13 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         self.callouts = {}
         self.hover_point = None
         self.last_frame = time.monotonic()
+        self.pane_animation = None
         root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13, margin=18)
         self.add(root_box)
         cards = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
                             column_spacing=8, row_spacing=6, min_children_per_line=2, max_children_per_line=5)
         self.labels = {}
+        self.captions = {}
         for label in ("VOICE LOOP", "BACKPLANE", "CONTEXT", "FIRST SPEAKER PCM", "MEM AVAILABLE"):
             card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             card.get_style_context().add_class("scope-card")
@@ -274,6 +287,7 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             card.pack_start(value, False, False, 0)
             cards.add(card)
             self.labels[label] = value
+            self.captions[label] = caption
         root_box.pack_start(cards, False, False, 0)
         controls = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=False,
                                column_spacing=5, row_spacing=5, min_children_per_line=2, max_children_per_line=12)
@@ -345,10 +359,29 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         self.animation = GLib.timeout_add(40, self.animate)
         self.refresh()
 
+    def show_observatory(self):
+        self.show_all()
+        self.deiconify()
+        timestamp = Gtk.get_current_event_time()
+        # Status notifier activation arrives over D-Bus without a GTK input event.
+        # Obtain an X server timestamp so X11 window managers can honor activation.
+        if timestamp == Gdk.CURRENT_TIME:
+            try:
+                from gi.repository import GdkX11
+                window = self.get_window()
+                if isinstance(window, GdkX11.X11Window):
+                    timestamp = GdkX11.x11_get_server_time(window)
+            except (ImportError, ValueError):
+                pass
+        self.present_with_time(timestamp)
+
     def on_close(self, _window):
         self.closed = True
         GLib.source_remove(self.timer)
         GLib.source_remove(self.animation)
+        if self.pane_animation is not None:
+            GLib.source_remove(self.pane_animation)
+            self.pane_animation = None
 
     def animate(self):
         if self.closed:
@@ -380,13 +413,37 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
 
     def toggle_packets(self, button):
         expanded = button.get_active()
-        self.packet_panel.set_no_show_all(not expanded)
+        if self.pane_animation is not None:
+            GLib.source_remove(self.pane_animation)
+            self.pane_animation = None
+        width = max(1, self.split.get_allocated_width())
+        initial = self.split.get_position() / width if self.packet_panel.get_visible() else 1.0
         if expanded:
+            self.packet_panel.set_no_show_all(False)
             self.packet_panel.show_all()
-            self.split.set_position(max(280, int(self.split.get_allocated_width() * .67)))
+            self.split.set_position(round(width * initial))
+        started = time.monotonic()
+        duration = .28 if Gtk.Settings.get_default().get_property("gtk-enable-animations") else 0
+
+        def frame():
+            proportion = min(1, (time.monotonic() - started) / duration) if duration else 1
+            eased = proportion * proportion * (3 - 2 * proportion)
+            current_width = max(1, self.split.get_allocated_width())
+            target = max(280 / current_width, .67) if expanded else 1.0
+            self.split.set_position(round(current_width * (initial + (target - initial) * eased)))
+            self.scope.queue_draw()
+            if proportion < 1:
+                return True
+            if not expanded:
+                self.packet_panel.hide()
+                self.packet_panel.set_no_show_all(True)
+            self.pane_animation = None
+            return False
+
+        if duration:
+            self.pane_animation = GLib.timeout_add(16, frame)
         else:
-            self.packet_panel.hide()
-        self.scope.queue_draw()
+            frame()
 
     def hover_motion(self, _widget, event):
         self.hover_point = (event.x, event.y)
@@ -471,9 +528,17 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         self.events = data["events"]
         self.labels["VOICE LOOP"].set_text(data["phase"].upper())
         self.labels["BACKPLANE"].set_text(data["backend"].upper())
+        self.captions["CONTEXT"].set_text("PROMPT TOKENS" if data["model"] == "prism" else "CONTEXT")
         self.labels["CONTEXT"].set_text(f'{data["context"]:,}' if data["context"] else "—")
         pcm = next((event.get("after_turn_commit_s") for event in reversed(self.events)
                     if event["event"] == "first_non_silent_pcm"), None)
+        if data["model"] == "prism":
+            commits = {event.get("generation"): event["time"] for event in self.events if event["event"] == "input.committed"}
+            receive = next((event for event in reversed(self.events) if event["event"] == "client.first_pcm_received" and event.get("generation") in commits), None)
+            self.captions["FIRST SPEAKER PCM"].set_text("FIRST PCM RX")
+            pcm = max(0, receive["time"] - commits[receive["generation"]]) if receive is not None else None
+        else:
+            self.captions["FIRST SPEAKER PCM"].set_text("FIRST SPEAKER PCM")
         self.labels["FIRST SPEAKER PCM"].set_text(f"{pcm:.2f}s" if pcm is not None else "—")
         mem = data["memory"]
         self.labels["MEM AVAILABLE"].set_text(f"{mem / 1024:.1f} GiB" if mem is not None else "—")
@@ -508,7 +573,8 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         for event in recent:
             row = Gtk.ListBoxRow()
             row.packet = event
-            body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, margin=7)
+            row.set_margin_bottom(7)
+            body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin=9)
             stamp = Gtk.Label(label=time.strftime("%H:%M:%S", time.localtime(event["time"])) + "  " + event["channel"], xalign=0)
             stamp.get_style_context().add_class("scope-small")
             body.pack_start(stamp, False, False, 0)
@@ -702,13 +768,13 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
 
 def main():
     root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.home() / ".local/share/phosphor-harness"
+    GLib.set_prgname("io.github.robit_man.PhosphorObservatory")
+    GLib.set_application_name("Phosphor Observatory")
     app = Gtk.Application(application_id="io.github.robit_man.PhosphorObservatory")
     def activate(application):
         windows = application.get_windows()
-        if windows:
-            windows[0].present()
-        else:
-            ObservatoryWindow(application, root).show_all()
+        window = windows[0] if windows else ObservatoryWindow(application, root)
+        window.show_observatory()
     app.connect("activate", activate)
     return app.run([sys.argv[0]])
 

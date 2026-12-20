@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sophon-standalone-harness"
-version = "0.4.59"
+version = "0.4.60"
 description = "Phosphor voice, vision and tool harness"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
@@ -15,4 +15,4 @@ sophon-harness = "sophon_harness.cli:main"
 sophon-tool-server = "sophon_harness.portal_server:main"
 
 [tool.setuptools.package-data]
-sophon_harness = ["voice_presets/*.safetensors", "voice_presets/README.md"]
+sophon_harness = ["voice_presets/*.safetensors", "voice_presets/README.md", "observatory-icon.png"]

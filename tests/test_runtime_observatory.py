@@ -41,3 +41,29 @@ def test_scope_keeps_stream_open_until_its_actual_return():
     assert event_intervals([started])[0]["end"] is None
     assert event_intervals([started, returned])[0]["start"] == 100
     assert event_intervals([started, returned])[0]["end"] == 103.5
+
+
+def test_managed_prism_observatory_reads_actual_backend_clock_intervals(tmp_path):
+    import json
+    import time
+    from sophon_harness.runtime_observatory import prism_backend_events, event_intervals
+
+    directory = tmp_path / "prism-managed-backend"
+    directory.mkdir()
+    now = time.monotonic_ns()
+    rows = [
+        {"type": "trace.turn.timing", "session": "test-session", "generation": 3,
+         "phase": "encode_start", "monotonic_ns": now - 4_000_000_000},
+        {"type": "trace.turn.timing", "session": "test-session", "generation": 3,
+         "phase": "encode_end", "monotonic_ns": now - 3_900_000_000},
+        {"type": "trace.turn.decode", "session": "test-session", "generation": 3, "round": 0,
+         "prefill_started_ns": now - 3_000_000_000, "first_token_ns": now - 2_000_000_000,
+         "decode_finished_ns": now - 1_000_000_000, "prompt_tokens": 123, "generated_tokens": 10,
+         "content": "private speech"},
+    ]
+    (directory / "model.log").write_text("\n".join(json.dumps(row) for row in rows))
+    events = prism_backend_events(tmp_path)
+    assert len(events) == 6
+    assert all(event["origin"] == "prism_backend" and "content" not in event for event in events)
+    assert [event["elapsed_s"] for event in events if event.get("phase") == "end"] == [.1, 1., 1.]
+    assert len(event_intervals(events)) == 3

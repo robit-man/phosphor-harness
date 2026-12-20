@@ -143,7 +143,7 @@ def absolute_install_args(args):
     return saved
 
 
-def install_desktop(root, code, config_home, version, args, *, voice_python=None, sources=None):
+def install_desktop(root, code, config_home, version, args, *, voice_python=None, sources=None, data_home=None):
     previous_version = read_json(root / "installed.json", {}).get("version")
     current = root / "current"
     with TemporaryDirectory(dir=root) as temporary:
@@ -182,6 +182,19 @@ Icon=audio-input-microphone
 Exec=/usr/bin/python3 {desktop_arg(tray)} {desktop_arg(root)}
 Terminal=false
 """)
+    if data_home is not None:
+        observatory = current / "sophon_harness/runtime_observatory_window.py"
+        icon = current / "sophon_harness/observatory-icon.png"
+        write_file(data_home / "applications/io.github.robit_man.PhosphorObservatory.desktop", f"""[Desktop Entry]
+Type=Application
+Name=Phosphor Observatory
+Icon={icon}
+Exec=/usr/bin/python3 {desktop_arg(observatory)} {desktop_arg(root)}
+StartupWMClass=io.github.robit_man.PhosphorObservatory
+StartupNotify=true
+Terminal=false
+Categories=Utility;
+""")
     installed = {"version": version, "args": absolute_install_args(args)}
     if voice_python is not None:
         installed["voice_python"] = str(voice_python)
@@ -208,6 +221,7 @@ def main():
     install = actions.add_parser("install-desktop")
     install.add_argument("--runtime-python", type=Path)
     install.add_argument("--sources", type=Path)
+    install.add_argument("--data-home", type=Path)
     install.add_argument("root", type=Path)
     install.add_argument("code", type=Path)
     install.add_argument("config_home", type=Path)
@@ -221,7 +235,7 @@ def main():
             change_selection(args.root, model=args.model)
         else:
             new = install_desktop(args.root, args.code, args.config_home, args.version, args.args,
-                                  voice_python=args.runtime_python, sources=args.sources)
+                                  voice_python=args.runtime_python, sources=args.sources, data_home=args.data_home)
             print("new" if new else "existing")
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"Phosphor: {error}\n")

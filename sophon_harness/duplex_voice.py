@@ -24,7 +24,7 @@ from training_suite.sophon_vad import SophonVoiceBoundaries
 from .episode_recording import EpisodeRecorder
 from .ornith import InvalidAcousticEvidence, NoIntelligibleSpeech, OrnithBackplane
 from .personality import prompt_suffix
-from .pulse_audio import AudioRouteChanged, _inventory, echo_cancel, restore_capture, select_devices
+from .pulse_audio import AudioRouteChanged, _inventory, echo_cancel, prefer_high_fidelity_output, restore_capture, select_devices
 from .speak_thinking import LiveReasoningSpeech, REASONING_GAIN_DB, REASONING_PITCH_SEMITONES, TOOL_NAME as THINKING_TOOL
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
@@ -586,7 +586,7 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
     with _stop_on_signal(), recording as recorder, _live_validation_audio(validation_audio, log) as replay:
         while True:
             try:
-                physical = select_devices(source, sink, prefer_default=prefer_default)
+                physical = prefer_high_fidelity_output(*select_devices(source, sink, prefer_default=prefer_default))
                 with echo_cancel(*physical, with_aec, channel=channel) as (microphone, speaker):
                     vad.reset()
                     silence = profile.get("turn_silence_ms", 512)

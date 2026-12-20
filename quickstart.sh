@@ -299,7 +299,7 @@ export PYTHONNOUSERSITE=1
 runtime_version=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$here/package.json")
 code=$root/releases/$runtime_version
 mkdir -p "$code/sophon_harness" "$code/scripts" "$state"
-cp "$here"/sophon_harness/*.py "$code/sophon_harness/"
+cp "$here"/sophon_harness/*.py "$here/sophon_harness/observatory-icon.png" "$code/sophon_harness/"
 mkdir -p "$code/sophon_harness/voice_presets"
 cp "$here"/sophon_harness/voice_presets/*.safetensors "$code/sophon_harness/voice_presets/"
 cp "$here/scripts/supervise_service.sh" "$here/scripts/run_service.sh" "$here/scripts/context_size.py" "$here/scripts/performance_profile.py" "$here/scripts/benchmark_backplane.py" "$here/scripts/run_prism_backend.py" \
@@ -540,7 +540,7 @@ UNIT
 if ! cmp -s "$generated" "$unit"; then mv -T "$generated" "$unit"; changed=yes
 else unlink "$generated"; fi
 timer_install=$("$python" "$code/sophon_harness/control.py" install-desktop \
-    --runtime-python "$voice_python" --sources "$sources" \
+    --runtime-python "$voice_python" --sources "$sources" --data-home "${XDG_DATA_HOME:-$HOME/.local/share}" \
     "$root" "$code" "${XDG_CONFIG_HOME:-$HOME/.config}" "$runtime_version" "${install_request[@]}")
 systemctl --user daemon-reload
 if [[ "$timer_install" == new ]]; then systemctl --user enable --now phosphor-update.timer

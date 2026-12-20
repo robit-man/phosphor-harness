@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from contextlib import aclosing
+from contextlib import ExitStack, aclosing
 import inspect
 import json
 from pathlib import Path
@@ -17,7 +17,7 @@ from training_suite.sophon_vad import SileroSpeechProbability, SophonVoiceBounda
 from .control import settings, validated_prism
 from .preferences import read_preferences
 from .reasoning import read_reasoning
-from .pulse_audio import AudioRouteChanged, echo_cancel, select_devices
+from .pulse_audio import AudioRouteChanged, echo_cancel, prefer_high_fidelity_output, select_devices
 from .voice_activity import publish_activity
 from .runtime_observatory import publish_runtime_event
 
@@ -62,11 +62,17 @@ async def listen_route(args, config, token, prefs, route):
         commit_silence_ms=silence,
     )
     reply_active = pcm_started = False
-    with echo_cancel(source, sink, prefs.get("echo_cancel", False)) as (microphone, speaker):
+    with ExitStack() as routes:
+        use_aec = prefs.get("echo_cancel", True)
+        try:
+            microphone, speaker = routes.enter_context(echo_cancel(source, sink, use_aec))
+        except AudioRouteChanged:
+            use_aec = False
+            microphone, speaker = source, sink
+            log_event(args.root, "echo_cancel_unavailable")
         devices = {"route": route, "microphone": microphone, "speaker": speaker}
-        # Without echo cancellation a device change is followed in place, keeping the Prism session and
-        # any task it is running. Echo cancellation is bound to one device pair and reconnects instead.
-        follow_in_place = not prefs.get("echo_cancel", False)
+        # Echo cancellation is bound to the device pair; a change reconnects that route.
+        follow_in_place = not use_aec
 
         async def capture():
             loop = asyncio.get_running_loop()
@@ -163,6 +169,7 @@ async def listen(args, config, token):
             try:
                 route = await asyncio.to_thread(select_devices, args.source or None, args.sink or None,
                                                 prefer_default=prefs.get("microphone") == "")
+                route = await asyncio.to_thread(prefer_high_fidelity_output, *route)
                 await listen_route(args, config, token, prefs, route)
                 return
             except AudioRouteChanged as error:

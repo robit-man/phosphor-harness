@@ -46,7 +46,7 @@ def test_install_keeps_existing_update_preference_and_arguments(tmp_path, monkey
     runtime_python = tmp_path / "voice-cu130/bin/python"
     sources = tmp_path / "sources-pinned"
     assert not control.install_desktop(tmp_path, code, config, "0.4.15", args + ["--update-install"],
-                                       voice_python=runtime_python, sources=sources)
+                                       voice_python=runtime_python, sources=sources, data_home=tmp_path / "data")
     assert (tmp_path / "current").resolve() == code
     assert json.loads((tmp_path / "installed.json").read_text()) == {
         "version": "0.4.15", "args": ["--weights", str(tmp_path / "weights"), "--context", "4096"],
@@ -55,6 +55,9 @@ def test_install_keeps_existing_update_preference_and_arguments(tmp_path, monkey
     timer = (config / "systemd/user" / control.TIMER).read_text()
     assert "OnCalendar=*:0/15" in timer and "Persistent=true" in timer
     assert "phosphor" in (config / "autostart/phosphor-tray.desktop").read_text().lower()
+    launcher = (tmp_path / "data/applications/io.github.robit_man.PhosphorObservatory.desktop").read_text()
+    assert "runtime_observatory_window.py" in launcher and "observatory-icon.png" in launcher
+    assert "StartupWMClass=io.github.robit_man.PhosphorObservatory" in launcher
 
 
 def test_update_rejects_files_outside_package(tmp_path):

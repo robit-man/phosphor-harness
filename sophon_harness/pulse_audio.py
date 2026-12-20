@@ -45,9 +45,49 @@ def select_devices(source, sink, sources=None, *, prefer_default=False):
         source = default_source
     microphone = select_input(sources, source, default_source)
     speaker = sink or defaults["default_sink_name"]
+    if sink and sink.startswith("bluez_output.") and sink != defaults["default_sink_name"]:
+        # Bluetooth profile switches may change the sink's numeric suffix.
+        prefix = sink.rsplit(".", 1)[0] + "."
+        speaker = next((item["name"] for item in _inventory("sinks")
+                        if item["name"].startswith(prefix)), speaker)
     if not microphone or not speaker or speaker.startswith("phosphor_duplex_"):
         raise AudioRouteChanged("waiting for the microphone and speaker")
     return microphone, speaker
+
+
+def prefer_high_fidelity_output(source, sink):
+    """Use an available playback profile when an independent mic is selected."""
+    if not sink.startswith("bluez_output.") or source.startswith("bluez_input."):
+        return source, sink
+    try:
+        address = sink.split(".")[1]
+        card_name = "bluez_card." + address
+        card = next((item for item in _inventory("cards") if item.get("name") == card_name), None)
+        if card is None or not card.get("active_profile", "").startswith("headset-head-unit"):
+            return source, sink
+        # Do not reconfigure a Bluetooth device being used for someone else's call or playback.
+        capture_ids = {item["index"] for item in _inventory("sources")
+                       if item.get("name", "").startswith("bluez_input." + address + ".")}
+        speaker_ids = {item["index"] for item in _inventory("sinks")
+                       if item.get("name", "").startswith("bluez_output." + address + ".")}
+        if any(stream.get("source") in capture_ids and not stream.get("corked", False)
+               for stream in _inventory("source-outputs")):
+            return source, sink
+        if any(stream.get("sink") in speaker_ids and not stream.get("corked", False)
+               for stream in _inventory("sink-inputs")):
+            return source, sink
+        profiles = [(name, value) for name, value in card.get("profiles", {}).items()
+                    if name.startswith("a2dp-sink") and value.get("available") in (True, "yes")]
+        if not profiles:
+            return source, sink
+        profile = max(profiles, key=lambda item: item[1].get("priority", 0))[0]
+        _pactl("set-card-profile", card_name, profile)
+        replacement = next((item["name"] for item in _inventory("sinks")
+                            if item.get("name", "").startswith("bluez_output." + address + ".")), sink)
+        return source, replacement
+    except (AudioRouteChanged, ValueError, KeyError, IndexError, TypeError):
+        # A changing audio route must never block readiness.
+        return source, sink
 
 
 def restore_capture(pid, name, sources=None):

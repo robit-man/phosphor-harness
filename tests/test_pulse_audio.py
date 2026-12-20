@@ -78,3 +78,24 @@ class PulseAudioTests(unittest.TestCase):
                 with echo_cancel("physical", "speaker", True, channel=1):
                     self.fail("invalid input channel yielded a route")
             self.assertEqual(pactl.call_count, 2)
+
+
+def test_independent_microphone_prefers_available_bluetooth_playback_profile():
+    from sophon_harness.pulse_audio import prefer_high_fidelity_output
+
+    inventory = {
+        "cards": [{"name": "bluez_card.AA_BB", "active_profile": "headset-head-unit-cvsd",
+                   "profiles": {"a2dp-sink": {"available": True, "priority": 18}}}],
+        "sources": [{"index": 5, "name": "bluez_input.AA_BB.0"}],
+        "sinks": [{"index": 6, "name": "bluez_output.AA_BB.1"}],
+        "source-outputs": [{"source": 4, "corked": False}], "sink-inputs": [],
+    }
+    with patch("sophon_harness.pulse_audio._inventory", side_effect=lambda name: inventory[name]), \
+         patch("sophon_harness.pulse_audio._pactl") as command:
+        assert prefer_high_fidelity_output("alsa_input.usb", "bluez_output.AA_BB.1") == (
+            "alsa_input.usb", "bluez_output.AA_BB.1")
+        command.assert_called_once_with("set-card-profile", "bluez_card.AA_BB", "a2dp-sink")
+        command.reset_mock()
+        inventory["source-outputs"] = [{"source": 5, "corked": False}]
+        prefer_high_fidelity_output("alsa_input.usb", "bluez_output.AA_BB.1")
+        command.assert_not_called()

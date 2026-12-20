@@ -18,7 +18,7 @@ try:
 except (ValueError, ImportError):
     gi.require_version("AppIndicator3", "0.1")
     from gi.repository import AppIndicator3 as AppIndicator
-from gi.repository import GLib, Gtk
+from gi.repository import Gdk, Gio, GLib, Gtk
 
 from desktop_dialogs import DesktopDialogs
 from tray_icon import BlockIcon, STATES
@@ -334,12 +334,14 @@ class Tray(DesktopDialogs):
         dialog.connect("response", save)
 
     def open_observatory(self):
-        from runtime_observatory_window import ObservatoryWindow
-
-        if getattr(self, "observatory", None) is None or self.observatory.closed:
-            self.observatory = ObservatoryWindow(self.app, self.root)
-        self.observatory.show_all()
-        self.observatory.present()
+        launcher = Gio.DesktopAppInfo.new("io.github.robit_man.PhosphorObservatory.desktop")
+        if launcher is not None:
+            context = Gdk.Display.get_default().get_app_launch_context()
+            context.set_timestamp(Gtk.get_current_event_time())
+            launcher.launch([], context)
+        else:
+            script = Path(__file__).with_name("runtime_observatory_window.py")
+            Gio.Subprocess.new([sys.executable, str(script), str(self.root)], Gio.SubprocessFlags.NONE)
 
     def logs(self):
         def journal():
