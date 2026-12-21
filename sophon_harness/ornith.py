@@ -1267,11 +1267,30 @@ class OrnithBackplane:
             return None
         return NativeAssistantTurn("I couldn't form a valid tool request for that turn.", ())
 
+    def prepare_conversation_media(self, media):
+        if media.user_text is None:
+            self._perceive(media)
+
+    def classify_conversation(self, messages, choices, *, cancelled):
+        # Constrained native classification is a small text-only request. It
+        # cannot issue actions and shares the same resident backbone.
+        if cancelled.is_set():
+            return None
+        schema = {"type": "object", "additionalProperties": False, "properties": {
+            "decision": {"type": "string", "enum": list(choices)},
+        }, "required": ["decision"]}
+        message = self._chat(messages, max_tokens=32,
+                             chat_template_kwargs={"enable_thinking": False},
+                             response_format={"type": "json_schema", "json_schema": {
+                                 "name": "conversation_intent", "strict": True, "schema": schema,
+                             }})
+        return _arguments(message.get("content"))["decision"]
+
     def complete_turn(self, messages, *, media=None, tools=None, audio_index=None, max_new_tokens, cancelled):
         if cancelled.is_set():
             return None
-        if media is not None and media.user_text is None:
-            self._perceive(media)
+        if media is not None:
+            self.prepare_conversation_media(media)
         if cancelled.is_set():
             return None
         if media is not None and media.image is not None and media.visual_evidence is None:

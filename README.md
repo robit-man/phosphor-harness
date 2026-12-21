@@ -12,7 +12,7 @@ npx --yes phosphor-harness
 
 For a persistent CLI, run `npm install -g phosphor-harness` and then `phosphor`. From a source checkout, use `./quickstart.sh`. The normal install starts the service on login. Check it with `phosphor status`, follow activity with `phosphor logs`, or stop it and disable startup with `phosphor stop`.
 
-The animated block icon opens service status, recent logs, pause, resume, restart, and separate controls for login startup and automatic updates. Gray resting blocks show that voice is paused. Green shows listening or hearing speech, amber shows starting or thinking, blue shows playback, purple shows memory consolidation, and a red cross shows a service failure. The tray starts with the desktop session and can also be opened with `npx --yes phosphor-harness tray`. The updater checks npm every 15 minutes for a newer stable release. It retries temporary HTTP 404s for new release tarballs and defers to the next check if the package is still unavailable or another setup is running. Disable **Automatic updates** to stop these checks, or use **Check for updates now** whenever you want to update manually. Updating preserves the selected model, installer overrides, and the service's login and pause settings. An update restarts an enabled service whose previous process failed, while an intentionally stopped service stays paused.
+The animated block icon opens service status, recent logs, pause, resume, restart, and separate controls for login startup and automatic updates. Gray resting blocks show that voice is paused. Green shows listening or hearing speech, amber shows starting or thinking, blue shows playback, purple shows memory consolidation, and a red cross shows a service failure. The tray starts with the desktop session through `phosphor-tray.service`, recovers automatically when its process crashes, and can also be opened with `npx --yes phosphor-harness tray`. Updates restore a missing indicator in an active graphical session. The updater checks npm every 15 minutes for a newer stable release. It retries temporary HTTP 404s for new release tarballs and defers to the next check if the package is still unavailable or another setup is running. Disable **Automatic updates** to stop these checks, or use **Check for updates now** whenever you want to update manually. Updating preserves the selected model, installer overrides, and the service's login and pause settings. An update restarts an enabled service whose previous process failed, while an intentionally stopped service stays paused.
 
 **Observatory…** opens the native runtime window from the tray. The application launcher and `phosphor observatory` open the same single-instance window. Resize it, press F11 for fullscreen, or expand packets for measured event detail. The scope follows actual local service and Prism events. The native mapping event is recorded in the launcher log to diagnose desktop display failures.
 
@@ -366,14 +366,16 @@ Retained acoustic conversation history keeps the original projected caller audio
 with its separately labeled recognition hypothesis. Native tool feedback reports
 repeated unchanged observations without choosing a tool for the model. An
 unfinished draft that repeats a sustained token pattern is discarded before
-any public speech or tool dispatch, and the runtime retries the original request
-with its real receipts. A second draft may complete intentional repetition.
+any public speech or tool dispatch.
 
-For native conversation, interrupted and failed replies carry an explicit history
-marker. If an unpublished draft copies the preceding assistant reply and appends
-the current caller's utterance, the runtime retries the same conversation without
-prompt-cache reuse. The model can still intentionally quote or repeat text on the
-retry. PulseAudio remapping and echo-cancellation routes carry their creator's
+The resident backbone makes a small native intent assessment using the current
+recognition hypothesis and recent conversation. It can remain silent for
+unrelated room dialogue, recognize a request to render supplied words, or
+participate normally. The actual audio and device tool catalog remain available
+to the main native generation. Silence is an explicit completed turn without
+PCM or device actions and is excluded from history. A natural follow-up can
+retain the most recent interrupted request; successive unfinished drafts
+without observed tool results do not accumulate as caller-only turns. PulseAudio remapping and echo-cancellation routes carry their creator's
 process identity, birth time and route identifier. The next connection reclaims
 abandoned owned routes, in dependency order, while preserving routes owned by
 live processes and unrelated audio modules.
@@ -385,10 +387,12 @@ cancellation semantics. A failed utterance logs the actual speech error category
 message, and received/submitted PCM bytes. Its retained history marks the earlier
 turn as interrupted or failed and leaves the speaker's newest request in charge.
 
-Unpublished replies that copy the complete current recognition hypothesis also
-receive one model-native retry. The original caller audio, genuine receipts and
-conversation remain available, and the model can still intentionally repeat text
-when requested. The same conversational comparison applies to the native acoustic
+Unpublished copied or accumulated drafts receive a separate native semantic
+review of the actual caller intent and proposed words. A genuinely requested
+reading, quotation, repetition, or repeated factual answer can pass this review.
+An unrelated utterance can end silently. Otherwise the model retries with its
+original audio and tool evidence, and a persistently copied draft is rejected
+before speech or external action. These controls apply to the native acoustic
 and Ornith paths.
 
 The live harness has no aggregate utterance duration cap. The pinned speech

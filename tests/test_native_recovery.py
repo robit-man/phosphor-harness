@@ -116,24 +116,26 @@ def test_unpublished_copied_caller_draft_is_retried_with_same_native_audio_and_h
     assert model.calls[1][0][1:] == messages[1:]
 
 
-@pytest.mark.parametrize("drafts, expected, disposition", [
-    ([("There are two chairs.", None), ("", {"action": "ignore"})], "", "ignored"),
-    ([("Please repeat the calendar date.", None),
-      ("", {"action": "repeat", "text": "Please repeat the calendar date."})],
-     "Please repeat the calendar date.", "intentional_repeat"),
-    ([("Please repeat the calendar date.", None), ("Today is Friday.", None)], "Today is Friday.", None),
+
+@pytest.mark.parametrize("draft, intent, review, expected, disposition", [
+    ("There are two chairs.", "ignore", None, "", "ignored"),
+    ("Please repeat the calendar date.", "respond", "accept", "Please repeat the calendar date.", None),
+    ("Today is Friday.", "respond", None, "Today is Friday.", None),
 ])
-def test_live_disposition_is_native_and_committed_without_dispatch(drafts, expected, disposition):
+def test_live_disposition_is_native_and_committed_without_dispatch(draft, intent, review, expected, disposition):
     from types import SimpleNamespace
-    from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+    from training_suite.models.native_turn import NativeAssistantTurn
     from training_suite.sophon_runtime import NativeTurnRuntime
 
     class Backplane:
+        def classify_conversation(self, messages, choices, *, cancelled):
+            assert "latest_room_speech" in messages[-1]["content"]
+            return intent if "respond" in choices else review
+
         def complete_turn(self, messages, **options):
+            assert intent != "ignore"
             assert any(tool["function"]["name"] == "conversation_disposition" for tool in options["tools"])
-            text, arguments = drafts.pop(0)
-            return NativeAssistantTurn(text, (NativeToolCall("control", "conversation_disposition", arguments),)
-                                       if arguments else ())
+            return NativeAssistantTurn(draft, ())
 
     media = SimpleNamespace(transcript_evidence="There are two chairs. Please repeat the calendar date.")
     result = list(NativeTurnRuntime(Backplane()).run_committed_turn(
@@ -143,6 +145,27 @@ def test_live_disposition_is_native_and_committed_without_dispatch(drafts, expec
     assert result == [NativeAssistantTurn(expected, (), disposition)]
 
 
+def test_explicit_repeat_control_still_requires_model_semantic_review():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        def classify_conversation(self, messages, choices, *, cancelled):
+            return "respond" if "respond" in choices else "ignore"
+
+        def complete_turn(self, messages, **options):
+            return NativeAssistantTurn("", (NativeToolCall("control", "conversation_disposition", {
+                "action": "repeat", "text": "Several large containers",
+            }),))
+
+    assert list(NativeTurnRuntime(Backplane()).run_committed_turn(
+        [{"role": "user", "content": ""}],
+        media=SimpleNamespace(transcript_evidence="We have several large containers to ship."),
+        speak=False, conversation_disposition=True,
+    )) == [NativeAssistantTurn("", (), "ignored")]
+
+
 def test_repeated_copied_drafts_never_get_released():
     from types import SimpleNamespace
     from training_suite.models.native_turn import NativeAssistantFormatError, NativeAssistantTurn
@@ -150,6 +173,9 @@ def test_repeated_copied_drafts_never_get_released():
 
     class Backplane:
         attempts = 0
+
+        def classify_conversation(self, messages, choices, *, cancelled):
+            return "respond" if "respond" in choices else "retry"
 
         def complete_turn(self, messages, **options):
             self.attempts += 1
