@@ -88,6 +88,38 @@ def test_model_selected_public_update_is_spoken_and_never_dispatched_to_device()
     assert dispatched == [inspect_call]
 
 
+def test_native_public_style_review_preserves_answer_and_requested_words():
+    import json
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        def __init__(self, intent):
+            self.intent = intent
+            self.reviews = 0
+
+        def classify_conversation(self, messages, choices, **options):
+            return self.intent if self.intent in choices else 'accept'
+
+        def complete_turn(self, messages, **options):
+            return NativeAssistantTurn('The result is ready. What can I do for you?', ())
+
+        def review_public_speech(self, messages, *, cancelled, max_new_tokens):
+            self.reviews += 1
+            closing = json.loads(messages[-1]['content'])['closing_sentence']
+            assert closing == ('What can I do for you?' if self.reviews == 1 else 'The result is ready.')
+            return 'solicit_work' if self.reviews == 1 else 'conversational'
+
+    for intent, expected, reviews in [('respond', 'The result is ready.', 2),
+                                     ('repeat', 'The result is ready. What can I do for you?', 0)]:
+        model = Backplane(intent)
+        events = list(NativeTurnRuntime(model).run_committed_turn([{'role': 'user', 'content': ''}],
+            media=SimpleNamespace(transcript_evidence='Finish the result.'), speak=False, conversation_disposition=True))
+        assert events[-1].text == expected
+        assert model.reviews == reviews
+
+
 @pytest.mark.parametrize("inline", [True, False])
 def test_model_selected_task_acknowledgment_is_heard_before_main_tool_generation(inline):
     from types import SimpleNamespace

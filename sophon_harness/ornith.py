@@ -63,6 +63,7 @@ _VOICE_GUIDANCE = (
 )
 _ACTION_GUIDANCE = (
     "Use Bash or device tools when they help. Adapt to tool results, verify requested changes and respect permissions. "
+    "Match the scope of each observation to the request before reaching a conclusion. "
     "Answer ordinary factual or conversational questions directly when your knowledge is sufficient. "
     "Use tools for requested actions, current or local information, and facts that need evidence."
 )
@@ -1363,6 +1364,21 @@ class OrnithBackplane:
         message = self._chat(messages, max_tokens=64, chat_template_kwargs={"enable_thinking":False})
         turn = self._decode(message, [])
         return turn.text if not turn.calls and not cancelled.is_set() else None
+
+    def review_public_speech(self, messages, *, cancelled, max_new_tokens):
+        if cancelled.is_set():
+            return None
+        system, user = messages
+        prompt = [{**system, "content": system["content"] + " Return the speech act as JSON."}, user]
+        schema = {"type": "object", "additionalProperties": False, "properties": {
+            "act": {"type": "string", "enum": ["solicit_work", "conversational"]},
+        }, "required": ["act"]}
+        message = self._chat(prompt, max_tokens=max_new_tokens,
+                             chat_template_kwargs={"enable_thinking": False}, temperature=0.0,
+                             response_format={"type": "json_schema", "json_schema": {
+                                 "name": "public_speech_style", "strict": True, "schema": schema,
+                             }})
+        return _arguments(message.get("content"))["act"]
 
     def complete_turn(self, messages, *, media=None, tools=None, audio_index=None, max_new_tokens, cancelled):
         if cancelled.is_set():

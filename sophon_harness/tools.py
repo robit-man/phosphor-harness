@@ -367,6 +367,10 @@ class PortalTools:
                     "establish a new capability and require a corresponding request, so avoid them for inventory alone. "
                     "Use the result to close the request or choose the next genuinely necessary check."
                 )}}
+            if name == "terminal_session":
+                definition = {**definition, "function": {**function, "description": function["description"] +
+                    " The list action enumerates only terminal sessions managed by this portal. Machine-wide terminal "
+                    "processes or windows can be inspected through shell or desktop observations."}}
             tools[name] = definition
         if "tool_search" not in tools:
             raise ValueError("the tool API does not expose typed tool discovery")
@@ -642,6 +646,9 @@ class PortalTools:
             receipt = _text_receipt(value, self.token)
             if name == "episodic_search":
                 receipt = _compact_episodic_receipt(receipt)
+            if name == "terminal_session" and arguments.get("action") == "list" and receipt.get("scope") == "current_portal_session":
+                receipt["scope_detail"] = ("This inventory covers terminal sessions managed by the current portal. "
+                                           "It excludes unrelated desktop terminals and other shell processes on the machine.")
             if name == "workspace_file" and arguments.get("action") == "list" and arguments.get("path") in (".", ""):
                 receipt["standard_folders"] = file_locations()["folders"]
             if name == "web_fetch" and receipt.get("truncated") is True:

@@ -1,7 +1,7 @@
 {
   "fine_tuning_suite": {
     "repository": "https://github.com/robit-man/fine_tuning_suite",
-    "commit": "ec8009f4f3b72fbbb5df104f08f9beccb2aca44f"
+    "commit": "d095265eaad63a07eb0d3fe7c39d3375fad82ca9"
   },
   "qwen_omni_adapters": {
     "repository": "https://github.com/robit-man/qwen-omni-adapters",

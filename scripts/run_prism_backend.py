@@ -279,6 +279,7 @@ def compact_round_prompt(messages, visible_tools, audio_index, *, personality_ro
     system, *history = messages
     guidance = ("Review the actual current request and tool receipts. If they establish the requested result, "
                 "answer now. Otherwise resolve only the specific missing information or effect. "
+                "Interpret each observation within its reported scope. An empty scoped list does not establish absence outside that scope. "
                 "Use the tool menu and the reported failure details as needed. Do not repeat a completed check "
                 "or expand the scope without a reason from the request.")
     progress = receipt_progress(turn)
