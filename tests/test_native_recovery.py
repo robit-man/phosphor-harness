@@ -450,6 +450,37 @@ def test_explicit_repeat_control_still_requires_model_semantic_review():
     )) == [NativeAssistantTurn("", (), "ignored")]
 
 
+def test_missing_text_recognition_uses_audio_to_review_unconfirmed_repetition():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        attempts = 0
+        reviews = 0
+
+        def classify_conversation_audio(self, messages, choices, **options):
+            if "respond" in choices:
+                return "respond"
+            self.reviews += 1
+            return "retry" if self.reviews == 1 else "accept"
+
+        def complete_turn(self, messages, **options):
+            self.attempts += 1
+            if self.attempts == 1:
+                return NativeAssistantTurn("", (NativeToolCall("control", "conversation_disposition", {
+                    "action": "repeat", "text": "Where did the comet originate?",
+                }),))
+            return NativeAssistantTurn("It formed in the outer solar system.", ())
+
+    model = Backplane()
+    result = list(NativeTurnRuntime(model).run_committed_turn(
+        [{"role": "user", "content": ""}], media=SimpleNamespace(), speak=False, conversation_disposition=True,
+    ))
+    assert result == [NativeAssistantTurn("It formed in the outer solar system.", ())]
+    assert model.attempts == 2 and model.reviews == 2
+
+
 def test_repeated_copied_drafts_never_get_released():
     from types import SimpleNamespace
     from training_suite.models.native_turn import NativeAssistantFormatError, NativeAssistantTurn
