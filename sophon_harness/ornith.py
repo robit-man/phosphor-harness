@@ -31,7 +31,7 @@ from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
-from .conversation_recovery import accumulated_reply, copied_caller_reply, control_present
+from .conversation_recovery import accumulated_reply, copied_caller_reply, control_present, grounded_addressee_evidence
 from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, compact_active_turn, estimated_prompt_tokens,
                                  fit_tool_menu, operator_request, recent_tool_names)
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
@@ -1283,7 +1283,8 @@ class OrnithBackplane:
         review = "accept" in choices
         system, *history = messages
         instructions = (
-            "Return JSON. State addressee evidence in at most twelve words, then classify the addressee independently "
+            "Return JSON. Quote the exact words in latest_room_speech that establish another addressee, "
+            "or use an empty string when no such evidence exists. Then classify the addressee independently "
             "of whether the utterance is a question or request. Use 'elsewhere' only for positive evidence "
             "of another addressee or an ongoing unrelated exchange. Use 'uncertain' when the evidence "
             "does not establish who is addressed. An addressed request for Phosphor does not need its name. "
@@ -1292,6 +1293,8 @@ class OrnithBackplane:
             "or 'uncertain' if the evidence is ambiguous. For evidence_kind, distinguish explicitly addressing "
             "another person, continuation of an established side exchange, unrelated ambient speech, an ongoing "
             "addressed interaction, or genuinely uncertain evidence. A missing addressee alone is uncertain. "
+            "A first-person statement or plan can invite normal conversation. "
+            "Use side_exchange only when recent_unaddressed_room_speech establishes that exchange. "
         )
         field = "adequacy" if review else "intent"
         decisions = ["fulfills_request", "needs_revision"] if review else ["conversation", "requested_words"]
@@ -1314,7 +1317,10 @@ class OrnithBackplane:
                              }})
         decision = _arguments(message.get("content"))
         evidence = decision["evidence_kind"]
-        unrelated = evidence in {"other_address", "side_exchange"} or (evidence == "ambient" and not engaged_context)
+        data = json.loads(history[-1]["content"] if isinstance(history[-1]["content"], str)
+                          else next(part["text"] for part in history[-1]["content"] if part.get("type") == "text"))
+        unrelated = grounded_addressee_evidence(evidence, decision["addressee_evidence"], data["latest_room_speech"],
+                                                room_context=room_context)
         if (decision["addressee"] == "elsewhere" and unrelated) or (
                 room_context and decision["invitation"] == "no_invitation" and unrelated):
             return "ignore"
@@ -1322,7 +1328,7 @@ class OrnithBackplane:
             return "ignore"
         if review:
             if action_review and decision["addressee"] != "phosphor" and decision["invitation"] != "invited":
-                return "ignore" if room_context else "retry"
+                return "retry"
             return "accept" if decision["adequacy"] == "fulfills_request" else "retry"
         if decision["addressee"] != "phosphor":
             return "uncertain"

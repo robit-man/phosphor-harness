@@ -38,6 +38,15 @@ def copied_previous_reply(reply, previous):
     return len(draft) >= 4 and draft == _words(previous)
 
 
+def grounded_addressee_evidence(kind, quote, caller, *, room_context=False):
+    """Require a quoted current utterance and positive evidence of another addressee."""
+    if kind != "other_address" and not (kind == "side_exchange" and room_context):
+        return False
+    evidence, speech = _words(quote), _words(caller)
+    return bool(evidence) and any(speech[start:start + len(evidence)] == evidence
+                                  for start in range(len(speech) - len(evidence) + 1))
+
+
 CONTROL_NAME = "conversation_disposition"
 CONTROL_TOOL = {
     "type": "function",

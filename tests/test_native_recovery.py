@@ -5,6 +5,63 @@ import pytest
 from sophon_harness.native_recovery import install_native_recovery, repetition_period
 
 
+def test_addressee_evidence_requires_a_grounded_quote_and_established_side_exchange():
+    from sophon_harness.conversation_recovery import grounded_addressee_evidence
+
+    assert grounded_addressee_evidence("other_address", "Alex", "Alex, are you coming?")
+    assert not grounded_addressee_evidence("other_address", "Alex", "Are you coming?")
+    assert not grounded_addressee_evidence("ambient", "I have a plan", "I have a plan")
+    assert not grounded_addressee_evidence("side_exchange", "the earlier appointment", "Move the earlier appointment")
+    assert grounded_addressee_evidence("side_exchange", "the earlier appointment", "Move the earlier appointment",
+                                       room_context=True)
+
+
+def test_uncertain_native_draft_and_its_retry_receive_semantic_review():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        decisions = iter(["uncertain", "retry", "ignore"])
+        drafts = iter([NativeAssistantTurn("I will do that in person.", ()),
+                       NativeAssistantTurn("I'll take care of it.", ())])
+
+        def classify_conversation(self, messages, choices, *, cancelled, deliberate=False):
+            return next(self.decisions)
+
+        def complete_turn(self, messages, **options):
+            return next(self.drafts)
+
+    results = list(NativeTurnRuntime(Backplane()).run_committed_turn(
+        [{"role": "user", "content": ""}], media=SimpleNamespace(transcript_evidence="A spoken request."),
+        speak=False, conversation_disposition=True))
+    assert results == [NativeAssistantTurn("", (), "ignored")]
+
+
+def test_unsupported_silence_decision_preserves_an_isolated_addressed_statement():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        def classify_conversation(self, messages, choices, *, cancelled, deliberate=False):
+            return "ignore"
+
+        def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False):
+            return "ignore"
+
+        def classify_address_evidence(self, messages, *, media, cancelled):
+            return "ambiguous"
+
+        def complete_turn(self, messages, **options):
+            return NativeAssistantTurn("That sounds good to me.", ())
+
+    results = list(NativeTurnRuntime(Backplane()).run_committed_turn(
+        [{"role": "user", "content": ""}], media=SimpleNamespace(transcript_evidence="I made a new plan today."),
+        speak=False, conversation_disposition=True))
+    assert results == [NativeAssistantTurn("That sounds good to me.", ())]
+
+
 def test_only_sustained_periodic_tokens_trigger_monitor():
     assert repetition_period([3, 5, 7, 9] * 24) == 4
     assert repetition_period([3, 5, 7, 9] * 8) is None
