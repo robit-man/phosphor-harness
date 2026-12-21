@@ -67,3 +67,27 @@ def test_manual_personality_wins_over_explicit_feedback(tmp_path):
     assert "detailed" in prompt_suffix(tmp_path)
     assert "concise" not in prompt_suffix(tmp_path)
     assert learned_profile(tmp_path)["detail"]["quote"] == "Answer more concisely."
+
+
+def test_personality_spectrum_traits_and_native_cues(tmp_path):
+    from sophon_harness.personality import spectrum_traits, effective_personality, manual_profile
+
+    assert spectrum_traits(-100)["cruel"] == 100
+    assert spectrum_traits(100)["sultry"] == 100
+    assert 0 < spectrum_traits(50)["sultry"] < 100
+    save_personality(tmp_path, True, {"detail": "concise"}, 85,
+                     {"dry": 30, "terse": 80, "sultry": 90}, "Use playful double entendres.")
+    value, traits = effective_personality(manual_profile(tmp_path))
+    assert value == 85 and traits["dry"] == 30 and traits["terse"] == 80 and traits["sultry"] == 90
+    suffix = prompt_suffix(tmp_path, affect_available=True)
+    assert "sultry" in suffix and "suggestive" in suffix and "[affect=STYLE:GRADE]" in suffix
+    assert "concise" in suffix and "Use playful double entendres." in suffix
+    assert "[affect=STYLE:GRADE]" not in prompt_suffix(tmp_path, affect_available=False)
+    # Older callers changing a dropdown preserve all newer personality controls.
+    save_personality(tmp_path, True, {"tone": "dry"})
+    assert effective_personality(manual_profile(tmp_path)) == (value, traits)
+    assert manual_profile(tmp_path)["custom"] == "Use playful double entendres."
+
+
+def test_personality_defaults_do_not_change_unconfigured_native_prompt(tmp_path):
+    assert prompt_suffix(tmp_path, affect_available=True) == ""

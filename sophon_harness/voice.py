@@ -35,6 +35,7 @@ from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE, spoken_password
 from .tools import VOICE_TOOL_ROUNDS, PortalTools, active_tools
 from .voice_activity import publish_activity
 from .runtime_observatory import publish_runtime_event
+from .personality import prompt_suffix
 from .voice_sources import DEFAULT, VoiceSources
 
 RATE = 16_000
@@ -249,11 +250,12 @@ def respond_to_password(audio, pending, runtime, tools, language, sink):
             raise RuntimeError("speaker playback failed")
 
 
-def conduct_turn(audio, history, profile, runtime, embed, tools, *, sink=None, fixture=None):
+def conduct_turn(audio, history, profile, runtime, embed, tools, *, sink=None, fixture=None, preferences_root=None):
     start = time.monotonic()
     cancel = Event()
     media = embed(pcm16(audio), cancel)
-    messages = [{"role": "system", "content": profile["system_prompt"]}]
+    messages = [{"role": "system", "content": profile["system_prompt"] + prompt_suffix(
+        preferences_root, affect_available=os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1")}]
     prior_audio = []
     for earlier_audio, earlier_messages in history:
         prior_audio.append((len(messages), earlier_audio))
@@ -443,7 +445,7 @@ def run_voice(args, profile, backplane, embed, metadata):
                     pending, tools.password_request = tools.password_request, None
                     respond_to_password(audio, pending, runtime, tools, profile["language"], sink)
                     continue
-                conduct_turn(audio, history, profile, runtime, embed, tools, sink=sink)
+                conduct_turn(audio, history, profile, runtime, embed, tools, sink=sink, preferences_root=root)
             except (RuntimeError, OSError, ValueError, ValidationError) as error:
                 log(event="turn_failed", error_type=type(error).__name__)
                 continue

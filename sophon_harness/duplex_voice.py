@@ -176,9 +176,11 @@ class DuplexVoice:
             if transcript_logged or turn.committed_at is None or model_audio is None:
                 return
             transcript_logged = True
-            self.log(event="voice_transcript", generation=turn.generation,
-                     transcript=(model_audio.user_text or "")[:4096],
-                     acoustic_observation=model_audio.audio_observation[:2048])
+            details = {"character_count": len(model_audio.user_text or "")}
+            if self.log_voice_diagnostics:
+                details.update(transcript=(model_audio.user_text or "")[:4096],
+                               acoustic_observation=model_audio.audio_observation[:2048])
+            self.log(event="voice_transcript", generation=turn.generation, **details)
 
         def diagnostics(**fields):
             log_transcript()
@@ -212,7 +214,7 @@ class DuplexVoice:
             user = {"role": "user", "content": ""}
             model_audio = self.embed(turn.pcm, cancelled)
             try:
-                native_options = {}
+                native_options = {"activity_observer": lambda **fields: self.log(generation=turn.generation, **fields)}
                 if isinstance(self.runtime.backplane, OrnithBackplane):
                     native_options["tool_observer"] = lambda **fields: self.log(generation=turn.generation, **fields)
                 for event in self.tools.run_committed_turn(
@@ -227,12 +229,15 @@ class DuplexVoice:
                             speech = turn.reasoning_speech
                             if speech is not None and speech.thread.ident is not None:
                                 speech.thread.join(timeout=0.10)
-                            if self.log_voice_diagnostics and not event.calls:
+                            if not event.calls:
                                 log_transcript()
                                 ready = (round(time.monotonic() - turn.committed_at, 3)
                                          if turn.committed_at is not None else None)
+                                details = {"character_count": len(event.text)}
+                                if self.log_voice_diagnostics:
+                                    details["text"] = event.text[:4096]
                                 self.log(event="voice_reply_prepared", generation=turn.generation,
-                                         text=event.text[:4096], after_turn_commit_s=ready)
+                                         after_turn_commit_s=ready, **details)
                         if event.calls:
                             turn.launched_tools = True
                     yield event
@@ -241,12 +246,12 @@ class DuplexVoice:
                 raise
             finally:
                 turn.heard = model_audio.user_text or ""
-                if self.log_voice_diagnostics:
-                    log_transcript()
+                log_transcript()
 
     def _draft(self, through):
         self.number += 1
-        messages = [{"role": "system", "content": self.profile["system_prompt"] + prompt_suffix(self.preferences_root)}]
+        messages = [{"role": "system", "content": self.profile["system_prompt"] + prompt_suffix(
+            self.preferences_root, affect_available=os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1")}]
         for previous in self.history:
             messages.extend(previous)
         messages.append({"role": "user", "content": "", "voice_turn": self.number})
@@ -459,6 +464,8 @@ class DuplexVoice:
         elif isinstance(event, AcousticTurnDone):
             turn.ended = True
             turn.failed |= event.status != "ok"
+            self.log(event="voice_generation_finished", generation=turn.generation, status=event.status,
+                     received_pcm_bytes=turn.received)
 
     def play(self):
         turn = self.turn

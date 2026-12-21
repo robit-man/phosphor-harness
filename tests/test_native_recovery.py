@@ -198,7 +198,7 @@ def test_unaddressed_conversation_context_is_ephemeral_and_never_enters_main_pro
     from training_suite.sophon_runtime import NativeTurnRuntime
 
     class Backplane:
-        decisions = iter(["ignore", "ignore", "respond", "accept", "respond"])
+        decisions = iter(["ignore", "ignore", "respond", "respond"])
         observations = []
 
         def classify_conversation(self, messages, choices, *, cancelled, deliberate=False):
@@ -218,7 +218,7 @@ def test_unaddressed_conversation_context_is_ephemeral_and_never_enters_main_pro
     assert backplane.observations[2]["recent_unaddressed_room_speech"] == [
         "earlier unrelated conversation", "more side conversation",
     ]
-    assert backplane.observations[4]["recent_unaddressed_room_speech"] == []
+    assert backplane.observations[3]["recent_unaddressed_room_speech"] == []
 
 
 def test_semantic_recovery_cannot_dispatch_an_unrelated_action_after_copy():
@@ -259,7 +259,7 @@ def test_acoustic_confirmation_can_preserve_a_request_misclassified_from_recogni
 
         def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False):
             assert media.transcript_evidence
-            return "repeat"
+            return "repeat" if "repeat" in choices else "accept"
 
         def complete_turn(self, messages, **options):
             return NativeAssistantTurn("A spoken passage.", ())

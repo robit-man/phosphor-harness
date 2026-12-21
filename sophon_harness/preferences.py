@@ -7,8 +7,10 @@ import subprocess
 
 if __package__:
     from .control import SERVICE, read_json, systemctl, write_file
+    from .runtime_observatory import publish_runtime_event
 else:
     from control import SERVICE, read_json, systemctl, write_file
+    from runtime_observatory import publish_runtime_event
 
 
 RANGES = {"volume": (0, 100), "silence_ms": (100, 2000), "buffer_ms": (0, 2000),
@@ -53,6 +55,7 @@ def save_preferences(root, changes, *, restart=True):
         except (OSError, RuntimeError, subprocess.SubprocessError):
             write_file(path, json.dumps(previous) + "\n")
             raise
+    publish_runtime_event(root, {"event": "preferences_changed", "names": list(changes), "restart": restart})
 
 
 def voice_profile(root, profile):

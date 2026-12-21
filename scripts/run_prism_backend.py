@@ -8,6 +8,7 @@ import argparse
 import copy
 from functools import wraps
 import json
+import os
 import re
 from pathlib import Path
 import signal
@@ -257,11 +258,17 @@ def compact_live_prompt(instructions):
     )
 
 
-def compact_round_prompt(messages, visible_tools, audio_index):
+def compact_round_prompt(messages, visible_tools, audio_index, *, personality_root=None, affect_available=False):
     """Let the native model choose when its actual receipts satisfy the request."""
     from sophon_harness.tools import current_turn
     from sophon_harness.tool_workflows import receipt_progress
 
+    if personality_root is not None:
+        from sophon_harness.personality import prompt_suffix
+        suffix = prompt_suffix(personality_root, affect_available=affect_available)
+        if suffix:
+            system, *history = messages
+            messages = [{**system, "content": system["content"] + suffix}, *history]
     turn = current_turn(messages, audio_index)
     if not any(message.get("role") == "tool" for message in turn):
         return messages
@@ -280,7 +287,7 @@ def compact_round_prompt(messages, visible_tools, audio_index):
     return [{**system, "content": f"{system['content']}\n\n{guidance}"}, *history]
 
 
-def install_compact_voice_context():
+def install_compact_voice_context(profile=None):
     from functools import partial
     try:
         from sophon_harness import tools
@@ -291,7 +298,13 @@ def install_compact_voice_context():
 
     tools.active_tools = partial(tools.active_tools, initial_core=tools.PRISM_CORE_TOOLS)
     sophon_harness_session.phosphor_live_prompt = compact_live_prompt
-    sophon_harness_session.phosphor_round_prompt = compact_round_prompt
+    configured_root = os.environ.get("PHOSPHOR_PERSONALITY_ROOT")
+    package = Path(__file__).resolve().parent.parent
+    root = (Path(configured_root) if configured_root else package.parent.parent
+            if package.parent.name == "releases" else
+            Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "phosphor-harness")
+    sophon_harness_session.phosphor_round_prompt = partial(compact_round_prompt, personality_root=root,
+                                                           affect_available=bool((profile or {}).get("speech_affect")))
     sophon_harness_session.PhosphorConversation = with_acoustic_history(sophon_harness_session.PhosphorConversation)
 
 
@@ -311,7 +324,7 @@ def main():
         native = parser.parse_args(sys.argv[2:])
         profile = json.loads(Path(native.profile).read_text(encoding="utf-8"))
         if profile.get("phosphor_harness"):
-            install_compact_voice_context()
+            install_compact_voice_context(profile)
             if __package__:
                 from .prism_acoustic_reference import install_acoustic_reference
             else:

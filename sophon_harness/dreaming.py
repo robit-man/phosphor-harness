@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import re
 from threading import Lock
+from uuid import uuid4
 import time
 
 import httpx
@@ -14,6 +15,7 @@ import httpx
 from .control import read_json, write_file
 from .preferences import read_preferences
 from .personality import STYLE, SUBJECT, manual_profile, update_from_facts
+from .runtime_observatory import publish_runtime_event
 
 
 SUPPLIES = Path("/sys/class/power_supply")
@@ -50,6 +52,7 @@ class DreamPower:
         self.root, self.facts, self.clock = root, facts, clock
         self._lock, self._last_poll, self._facts = Lock(), float("-inf"), {}
         self.budget = budget_class(SUPPLIES, read=lambda _path: self.read_power(), clock=clock)
+        self._reported_policy = None
 
     def read_power(self):
         with self._lock:
@@ -66,16 +69,23 @@ class DreamPower:
         mode = read_preferences(self.root).get("dream_power", "plugged_in")
         facts = self.read_power()
         if mode == "off":
-            return mode, facts, "Dreaming paused"
-        if not facts["available"]:
-            return mode, facts, "Waiting for a battery reading"
-        if facts["external"]:
-            return mode, facts, "External power"
-        if mode != "adaptive":
-            return mode, facts, "Waiting for external power"
-        if facts["percentage"] < RESERVE:
-            return mode, facts, f"Battery reserve ({RESERVE}%)"
-        return mode, facts, "Battery-aware"
+            reason, status = "Dreaming paused", "paused"
+        elif not facts["available"]:
+            reason, status = "Waiting for a battery reading", "battery_unavailable"
+        elif facts["external"]:
+            reason, status = "External power", "external_power"
+        elif mode != "adaptive":
+            reason, status = "Waiting for external power", "waiting_for_external_power"
+        elif facts["percentage"] < RESERVE:
+            reason, status = f"Battery reserve ({RESERVE}%)", "battery_reserve"
+        else:
+            reason, status = "Battery-aware", "battery_aware"
+        state = (mode, status)
+        if state != self._reported_policy:
+            self._reported_policy = state
+            publish_runtime_event(self.root, {"event": "memory_power_policy", "policy": mode, "status": status,
+                                             "external_power": facts["external"], "battery_percent": facts.get("percentage")})
+        return mode, facts, reason
 
     def can_start(self):
         _, _, reason = self.policy()
@@ -91,7 +101,7 @@ class DreamPower:
     def snapshot(self):
         mode, facts, reason = self.policy()
         return {**self.budget.snapshot(), "mode": mode, "status": reason,
-                "external_power": facts["external"], "battery_percent": facts["percentage"] if facts["available"] else None}
+                "external_power": facts["external"], "battery_percent": facts.get("percentage") if facts["available"] else None}
 
 
 def term_vector(text):
@@ -124,14 +134,42 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
 
     budget = DreamPower(root, facts, IdlePowerBudget)
 
+    def emit(event, **fields):
+        publish_runtime_event(root, {"event": event, **fields})
+
     class LocalMemory(EpisodicMemoryService):
         def _encode_one(self, key, current):
-            encoded = super()._encode_one(key, current)
-            if encoded and key == "device-owner":
-                with current.lock:
-                    if not current.closed:
-                        update_from_facts(root, current.store.facts(limit=128))
-            return encoded
+            # The adapter's worker calls this even when a scope is empty.
+            # Publish a consolidation interval only for actual pending work.
+            with current.lock:
+                pending = not current.closed and bool(current.store.pending(limit=1))
+            if not pending:
+                return super()._encode_one(key, current)
+            activity_id = uuid4().hex
+            started = time.monotonic()
+            emit("memory_consolidation_started", activity_id=activity_id, phase="start")
+            status = "interrupted"
+            details = {}
+            try:
+                encoded = super()._encode_one(key, current)
+                status = "ok" if encoded else "interrupted"
+                if not encoded and self._last_error:
+                    status = "error"
+                    details["error_code"] = self._last_error
+                if encoded and key == "device-owner":
+                    with current.lock:
+                        if not current.closed:
+                            facts = current.store.facts(limit=128)
+                            update_from_facts(root, facts)
+                            emit("memory_personality_reviewed", facts=len(facts))
+                return encoded
+            except Exception as error:
+                status = "error"
+                details["error_type"] = type(error).__name__
+                raise
+            finally:
+                emit("memory_consolidation_finished", activity_id=activity_id, phase="end",
+                     status=status, elapsed_s=time.monotonic()-started, **details)
 
     def foreground_idle():
         if not (state / "voice.ready").is_file():
@@ -196,11 +234,24 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
             return await asyncio.wait_for(run(), timeout=45)
 
         marker = state / "dreaming.active"
+        activity_id = uuid4().hex
+        started = time.monotonic()
+        status = "interrupted"
+        detail = {}
+        emit("memory_encoding_started", activity_id=activity_id, phase="start")
         try:
             write_file(marker, "encoding\n")
-            return asyncio.run(bounded())
+            result = asyncio.run(bounded())
+            status = "ok" if result is not None else "interrupted"
+            return result
+        except Exception as error:
+            status = "error"
+            detail["error_type"] = type(error).__name__
+            raise
         finally:
             marker.unlink(missing_ok=True)
+            emit("memory_encoding_finished", activity_id=activity_id, phase="end",
+                 status=status, elapsed_s=time.monotonic()-started, **detail)
 
     memory = LocalMemory(
         state / "episodic-memory", owner_session=owner, generate=encode, embed=term_vector,

@@ -4,6 +4,7 @@ from collections import Counter, deque
 from pathlib import Path
 import json
 import math
+import re
 import subprocess
 import sys
 from threading import Thread
@@ -16,44 +17,58 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk, Gdk
 
 if __package__:
-    from .runtime_observatory import CHANNELS, cpu_counters, gpu_utilization, memory_available, read_events, time_position, TIME_WINDOWS, annotation_life, event_intervals, prism_backend_events
+    from .control import write_file
+    from .desktop_memory import request_memory
+    from .runtime_observatory import CHANNELS, cpu_counters, gpu_utilization, memory_available, read_events, time_position, TIME_WINDOWS, annotation_life, event_intervals, prism_backend_events, prism_speech_events, publish_runtime_event, event_packet, scope_color, DEFAULT_HUE
 else:
-    from runtime_observatory import CHANNELS, cpu_counters, gpu_utilization, memory_available, read_events, time_position, TIME_WINDOWS, annotation_life, event_intervals, prism_backend_events
+    from control import write_file
+    from desktop_memory import request_memory
+    from runtime_observatory import CHANNELS, cpu_counters, gpu_utilization, memory_available, read_events, time_position, TIME_WINDOWS, annotation_life, event_intervals, prism_backend_events, prism_speech_events, publish_runtime_event, event_packet, scope_color, DEFAULT_HUE
 
 
-AMBER = (1, .67, .13)
-HOT = (1, .89, .36)
-MUTED = (.59, .32, .10)
-EDGE = (.29, .14, .045)
-BLACK = (.009, .004, .004)
+BASE_PALETTE = ((1, .74, .24), (1, .93, .48), (.74, .45, .16), (.44, .24, .09), (.017, .010, .009))
+AMBER, HOT, MUTED, EDGE, BLACK = BASE_PALETTE
+HUE = DEFAULT_HUE
 FONT = "Departure Mono"
 CSS = b"""
 window.phosphor-observatory, .phosphor-observatory box, .phosphor-observatory grid,
 .phosphor-observatory scrolledwindow, .phosphor-observatory viewport, .phosphor-observatory list {
-  background: #020101; color: #ffaa20; font-family: 'Departure Mono', monospace;
+  background: #050302; color: #ffb63d; font-family: 'Departure Mono', monospace;
 }
-.phosphor-observatory headerbar { background: #090402; color: #ffaa20; border-bottom: 1px solid #79340c; }
-.phosphor-observatory headerbar .title { color: #ffaa20; }
-.phosphor-observatory label { color: #ffaa20; }
+.phosphor-observatory headerbar { background: #110906; color: #ffb63d; border-bottom: 1px solid #79340c; }
+.phosphor-observatory headerbar .title { color: #ffb63d; }
+.phosphor-observatory label { color: #ffb63d; text-shadow: 0 0 3px alpha(#ffb63d, .18); }
 .phosphor-observatory button, .phosphor-observatory combobox button {
-  color: #ffaa20; background: #090402; border: 1px solid #8d4512; border-radius: 3px; box-shadow: none; text-shadow: none;
+  color: #ffb63d; background: #110906; border: 1px solid #c07024; border-radius: 3px; box-shadow: 0 0 4px alpha(#ffb63d, .15); text-shadow: 0 0 3px alpha(#ffb63d, .18);
 }
-.phosphor-observatory button:checked, .phosphor-observatory button:hover { background: #321505; color: #ffe25b; }
+.phosphor-observatory button:checked, .phosphor-observatory button:hover { background: #321505; color: #ffe98a; }
 .phosphor-observatory button:focus, .phosphor-observatory combobox:focus,
 .phosphor-observatory flowboxchild:focus, .phosphor-observatory row:focus {
   outline-style: none; outline-width: 0; box-shadow: none;
 }
-.phosphor-observatory .scope-small { font-size: 10px; color: #c88f39; }
-.phosphor-observatory .scope-value { font-size: 15px; color: #ffe25b; }
-.phosphor-observatory .scope-card { border: 1px solid #79340c; border-radius: 3px; padding: 7px; background: #090402; }
-.phosphor-observatory .scope-packet { border: 1px solid #79340c; border-radius: 3px; padding: 8px; }
-.phosphor-observatory row { background: #090402; color: #ffaa20; border: 1px solid #422007; border-radius: 3px; }
-.phosphor-observatory row:selected { background: #301605; color: #ffe25b; }
+.phosphor-observatory .scope-small { font-size: 10px; color: #dfac5a; }
+.phosphor-observatory .scope-value { font-size: 15px; color: #ffe98a; }
+.phosphor-observatory .scope-card { border: 1px solid #a75c20; border-radius: 3px; padding: 7px; background: #110906; box-shadow: 0 0 5px alpha(#ffb63d, .17); }
+.phosphor-observatory .scope-packet { border: 1px solid #a75c20; border-radius: 3px; padding: 8px; box-shadow: 0 0 5px alpha(#ffb63d, .17); }
+.phosphor-observatory row { background: #110906; color: #ffb63d; border: 1px solid #744018; border-radius: 3px; box-shadow: 0 0 4px alpha(#ffb63d, .12); }
+.phosphor-observatory row:selected { background: #301605; color: #ffe98a; }
 .phosphor-observatory paned > separator, .phosphor-observatory paned > separator:hover,
 .phosphor-observatory paned > separator:active {
   background: transparent; background-image: none; border: none; box-shadow: none;
 }
 """
+
+
+def apply_scope_hue(hue):
+    global AMBER, HOT, MUTED, EDGE, BLACK, HUE
+    HUE = hue
+    AMBER, HOT, MUTED, EDGE, BLACK = (scope_color(rgb, hue) for rgb in BASE_PALETTE)
+
+    def recolor(match):
+        value = match.group()[1:]
+        rgb = tuple(int(value[index:index + 2], 16) / 255 for index in (0, 2, 4))
+        return "#" + "".join(f"{round(component * 255):02x}" for component in scope_color(rgb, hue))
+    return re.sub(r"#[0-9a-fA-F]{6}", recolor, CSS.decode()).encode()
 
 
 def read_json(path, default):
@@ -72,6 +87,10 @@ def unit_state(unit):
         return "unknown"
 
 
+_OBSERVED_UNITS = {}
+_OBSERVED_MEMORY = {}
+
+
 def snapshot(root):
     active = unit_state("phosphor.service")
     model = read_json(root / "selection.json", {}).get("model", "phosphor")
@@ -79,6 +98,16 @@ def snapshot(root):
     phase = read_json(root / "state/voice-activity.json", {}).get("phase", "waiting") if active == "active" else active
     managed = read_json(root / "state/managed-prism-backend.json", {}).get("service", "")
     backend = unit_state(managed) if managed == "phosphor-prism-backend.service" else active
+    units = {"phosphor.service": active, "phosphor-tray.service": unit_state("phosphor-tray.service"),
+             "phosphor-update.service": unit_state("phosphor-update.service")}
+    if managed == "phosphor-prism-backend.service":
+        units[managed] = backend
+        units["phosphor-prism-portal.service"] = unit_state("phosphor-prism-portal.service")
+    for unit, state in units.items():
+        key = (str(root), unit)
+        if _OBSERVED_UNITS.get(key) != state:
+            _OBSERVED_UNITS[key] = state
+            publish_runtime_event(root, {"event": "system_service_state", "unit": unit, "status": state})
     context = None
     if active == "active" and model == "phosphor":
         try:
@@ -86,9 +115,35 @@ def snapshot(root):
                 context = json.load(reply)["default_generation_settings"]["n_ctx"]
         except (OSError, ValueError, KeyError, TypeError):
             pass
-    events = read_events(root)
+    if active == "active" or backend == "active":
+        try:
+            memory = request_memory(root)
+            status = ("consolidating" if memory.get("encoding_active") else "enabled") if memory.get("enabled") else "disabled"
+            facts = {key: memory[key] for key in ("episodes", "facts", "pending", "active_facts", "vectors")
+                     if key in memory}
+            idle = memory.get("idle_power") or {}
+            state = {"status": status, "encoding_active": bool(memory.get("encoding_active")),
+                     "policy": idle.get("mode"), "battery_percent": idle.get("battery_percent"),
+                     "error_code": memory.get("last_encoding_error"), **facts}
+            if _OBSERVED_MEMORY.get(str(root)) != state:
+                _OBSERVED_MEMORY[str(root)] = state
+                publish_runtime_event(root, {"event": "memory_status_observed", **state})
+        except (OSError, ValueError, KeyError, TypeError):
+            # The portal can be starting or intentionally unavailable.
+            pass
+    events = read_events(root, include_journal=True)
+    marker = root / "state/dreaming.active"
+    if active == "active" and marker.is_file() and not any(
+            interval["channel"] == "MEMORY" and interval["end"] is None for interval in event_intervals(events)):
+        try:
+            stamp = marker.stat().st_mtime
+            events.append(event_packet({"event": "memory_encoding_started", "phase": "start",
+                                        "activity_id": f"memory-marker-{round(stamp * 1000000)}"}, stamp))
+        except OSError:
+            pass
     if model == "prism" and managed == "phosphor-prism-backend.service":
         events.extend(prism_backend_events(root))
+        events.extend(prism_speech_events(root))
         events.sort(key=lambda item: item["time"])
         context = next((event.get("prompt_tokens") for event in reversed(events)
                         if event.get("origin") == "prism_backend" and event.get("prompt_tokens") is not None), None)
@@ -97,19 +152,28 @@ def snapshot(root):
             "cpu": cpu_counters(), "gpu": gpu_utilization(), "memory": memory_available()}
 
 
-def text(ctx, x, y, value, size=12, color=AMBER):
-    ctx.set_source_rgb(*color)
+def text(ctx, x, y, value, size=12, color=None):
+    color = AMBER if color is None else color
     ctx.select_font_face(FONT)
     ctx.set_font_size(size)
     ctx.move_to(x, y)
-    ctx.show_text(value)
-
-
-def line(ctx, x1, y1, x2, y2, color=EDGE, width=1):
+    ctx.text_path(value)
+    ctx.set_source_rgba(*color, .13)
+    ctx.set_line_width(1.5)
+    ctx.stroke_preserve()
     ctx.set_source_rgb(*color)
-    ctx.set_line_width(width)
+    ctx.fill()
+
+
+def line(ctx, x1, y1, x2, y2, color=None, width=1):
+    color = EDGE if color is None else color
     ctx.move_to(x1, y1)
     ctx.line_to(x2, y2)
+    ctx.set_source_rgba(*color, .14)
+    ctx.set_line_width(width + 3)
+    ctx.stroke_preserve()
+    ctx.set_source_rgb(*color)
+    ctx.set_line_width(width)
     ctx.stroke()
 
 
@@ -170,10 +234,10 @@ def draw_interval(ctx, x0, x1, y, closed, opacity, birth=1):
 
     ctx.save()
     shape()
-    ctx.set_source_rgba(*AMBER, .13 * opacity)
+    ctx.set_source_rgba(*AMBER, .20 * opacity)
     ctx.fill_preserve()
     ctx.clip()
-    ctx.set_source_rgba(*AMBER, .48 * opacity)
+    ctx.set_source_rgba(*AMBER, .60 * opacity)
     ctx.set_line_width(.8)
     for offset in range(-math.ceil(height), math.ceil(width + height), 7):
         ctx.move_to(x0 + offset, bottom)
@@ -185,6 +249,11 @@ def draw_interval(ctx, x0, x1, y, closed, opacity, birth=1):
     # Active packets mate with the right rail through a sharp chamfer. A
     # recorded completion changes that leading edge to the normal flat border.
     shape()
+    ctx.set_source_rgba(*HOT, .15 * opacity)
+    ctx.set_line_width(4)
+    ctx.stroke_preserve()
+    ctx.set_source_rgba(*HOT, opacity)
+    ctx.set_line_width(1)
     ctx.stroke()
 
 
@@ -234,8 +303,14 @@ COMPACT_LABELS = {
 
 def description(packet):
     event = packet["event"].replace("_", " ").replace(".", " ")
-    fragments = [packet.get("stage") or packet.get("name") or ", ".join(packet.get("names", [])),
-                 packet.get("action"), packet.get("status"), packet.get("error_type")]
+    fragments = [packet.get("stage") or packet.get("name") or packet.get("unit") or ", ".join(packet.get("names", [])),
+                 packet.get("action"), packet.get("decision"), packet.get("status"), packet.get("error_type")]
+    if "pending" in packet:
+        fragments.append(f'{packet["pending"]} pending')
+    if "facts" in packet:
+        fragments.append(f'{packet["facts"]} facts')
+    if packet.get("occurrences", 1) > 1:
+        fragments.append(f'×{packet["occurrences"]}')
     if "elapsed_s" in packet:
         fragments.append(f'{packet["elapsed_s"]:.2f}s')
     if "after_turn_commit_s" in packet:
@@ -253,9 +328,11 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         self.set_resizable(True)
         self.fullscreen_active = False
         self.get_style_context().add_class("phosphor-observatory")
-        provider = Gtk.CssProvider()
-        provider.load_from_data(CSS)
-        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.provider = Gtk.CssProvider()
+        saved_hue = read_json(root / "observatory.json", {}).get("hue", DEFAULT_HUE)
+        self.hue = saved_hue if type(saved_hue) is int and 0 <= saved_hue < 360 else DEFAULT_HUE
+        self.provider.load_from_data(apply_scope_hue(self.hue))
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), self.provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.events = []
         self.resource_trace = deque(maxlen=90)
         self.previous_cpu = None
@@ -266,6 +343,8 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         self.closed = False
         self.filters = set(CHANNELS)
         self.last_render = None
+        self.packet_page = 0
+        self.packet_page_size = 70
         self.callouts = {}
         self.hover_point = None
         self.last_frame = time.monotonic()
@@ -318,6 +397,23 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         self.packets_button.set_tooltip_text("Expand or collapse recorded packet details")
         self.packets_button.connect("toggled", self.toggle_packets)
         controls.add(self.packets_button)
+        hue_button = Gtk.MenuButton(label="HUE")
+        hue_button.set_tooltip_text("Choose the Observatory hue")
+        hue_menu = Gtk.Popover.new(hue_button)
+        hue_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+        hue_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 359, 1)
+        hue_scale.set_size_request(220, -1)
+        hue_scale.set_digits(0)
+        hue_scale.set_value(self.hue)
+        hue_scale.connect("value-changed", self.change_hue)
+        hue_body.pack_start(hue_scale, True, True, 0)
+        reset_hue = Gtk.Button(label="DEFAULT PHOSPHOR")
+        reset_hue.connect("clicked", lambda *_: hue_scale.set_value(DEFAULT_HUE))
+        hue_body.pack_start(reset_hue, False, False, 0)
+        hue_menu.add(hue_body)
+        hue_body.show_all()
+        hue_button.set_popover(hue_menu)
+        controls.add(hue_button)
         self.connect("key-press-event", self.key_press)
         self.connect("window-state-event", self.window_state)
         root_box.pack_start(controls, False, False, 0)
@@ -334,8 +430,18 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         packet.set_no_show_all(True)
         packet.get_style_context().add_class("scope-packet")
         packet.set_size_request(190, -1)
+        packet_nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.packet_heading = Gtk.Label(label="PACKETS", xalign=0)
-        packet.pack_start(self.packet_heading, False, False, 0)
+        packet_nav.pack_start(self.packet_heading, True, True, 0)
+        self.newer_packets = Gtk.Button(label="‹")
+        self.newer_packets.set_tooltip_text("Newer packets")
+        self.newer_packets.connect("clicked", lambda *_: self.change_packet_page(-1))
+        packet_nav.pack_start(self.newer_packets, False, False, 0)
+        self.older_packets = Gtk.Button(label="›")
+        self.older_packets.set_tooltip_text("Older packets")
+        self.older_packets.connect("clicked", lambda *_: self.change_packet_page(1))
+        packet_nav.pack_start(self.older_packets, False, False, 0)
+        packet.pack_start(packet_nav, False, False, 0)
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self.packet_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
@@ -359,6 +465,16 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         self.timer = GLib.timeout_add_seconds(2, self.refresh)
         self.animation = GLib.timeout_add(40, self.animate)
         self.refresh()
+
+    def change_hue(self, scale):
+        self.hue = round(scale.get_value())
+        self.provider.load_from_data(apply_scope_hue(self.hue))
+        try:
+            write_file(self.root / "observatory.json", json.dumps({"hue": self.hue}) + "\n")
+        except OSError:
+            pass
+        self.scope.queue_draw()
+        self.resources.queue_draw()
 
     def show_observatory(self):
         if self.get_visible():
@@ -476,6 +592,9 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         if distance(selected) > 12:
             return False
         self.packets_button.set_active(True)
+        visible = self.visible_events()
+        self.packet_page = (len(visible) - 1 - visible.index(selected)) // self.packet_page_size
+        self.render_packets()
         for row in self.packet_list.get_children():
             if row.packet == selected:
                 self.packet_list.select_row(row)
@@ -564,11 +683,22 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
     def visible_events(self):
         return [event for event in self.events if event["time"] >= self.now - self.period and event["channel"] in self.filters]
 
+    def change_packet_page(self, direction):
+        self.packet_page += direction
+        self.render_packets()
+
     def render_packets(self):
         visible = self.visible_events()
-        self.packet_heading.set_text(f"PACKETS  {len(visible):03d}")
-        self.packets_button.set_label(f"PACKETS {len(visible):03d}")
-        recent = visible[-70:][::-1]
+        total = len(visible)
+        last_page = max(0, (total - 1) // self.packet_page_size)
+        self.packet_page = min(last_page, max(0, self.packet_page))
+        start = self.packet_page * self.packet_page_size
+        end = min(total, start + self.packet_page_size)
+        self.packet_heading.set_text(f"{start + 1 if total else 0}–{end} / {total}")
+        self.packets_button.set_label(f"PACKETS {total:03d}")
+        self.newer_packets.set_sensitive(self.packet_page > 0)
+        self.older_packets.set_sensitive(self.packet_page < last_page)
+        recent = visible[::-1][start:end]
         signature = tuple((event["time"], event["event"]) for event in recent)
         if signature == self.last_render:
             return
@@ -638,6 +768,7 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         cutoff = self.now - self.period
         motion = Gtk.Settings.get_default().get_property("gtk-enable-animations") and not self.paused
         intervals = event_intervals(self.events)
+        interval_ids = {block["packet"].get("activity_id") for block in intervals if block["packet"].get("activity_id")}
         for interval in intervals:
             channel = interval["channel"]
             end = interval["end"] if interval["end"] is not None else self.now
@@ -663,6 +794,8 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             x = left + (right - left) * time_position(age, self.period)
             y = top + lane * (CHANNELS.index(event["channel"]) + .5)
             opacity = max(.35, 1 - .4 * min(1, max(0, age) / 120))
+            if event.get("activity_id") in interval_ids and event.get("phase") in {"start", "end"}:
+                continue
             if event["event"] in {"voice_model_started", "voice_model_timing", "tool_dispatch", "tool_dispatch_end",
                                    "speech_detected", "client.speech_detected", "turn_committed", "input.committed",
                                    "turn_complete", "turn_ignored", "turn_failed", "barge_in", "response.done", "response.cancel",
@@ -670,6 +803,9 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
                                    "client.playback_aborted", "response.tool.call", "tool.result"}:
                 continue
             # Instantaneous receipts remain compact packets; streaming operations have their own interval above.
+            ctx.set_source_rgba(*AMBER, opacity * .18)
+            rounded_rectangle(ctx, x - 4, y - 7, 8, 14, 3)
+            ctx.fill()
             ctx.set_source_rgba(*AMBER, opacity)
             rounded_rectangle(ctx, x - 2, y - 5, 4, 10, 2)
             ctx.fill()
@@ -685,6 +821,27 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             hovered = min(hover_candidates, key=lambda item: item[0])[1]
             annotations = [item for item in annotations if item[5] != hovered[5]]
             annotations.insert(0, (hovered[0], hovered[1], hovered[2], hovered[3], True, hovered[5]))
+        # High-rate anonymous housekeeping packets remain visible and individually
+        # browsable; repeated nearby labels share one real packet count.
+        compacted = []
+        groups = {}
+        for item in sorted(annotations, key=lambda row: row[3]):
+            packet, x, y, age, active, identifier = item
+            if active or any(packet.get(key) for key in ("activity_id", "request_id", "call_id")):
+                compacted.append(item)
+                continue
+            key = (packet["channel"], packet["event"])
+            if key not in groups:
+                groups[key] = [item, 1]
+            else:
+                groups[key][1] += 1
+        for item, count in groups.values():
+            packet, x, y, age, active, identifier = item
+            if count > 1:
+                packet = {**packet, "occurrences": count}
+                identifier = (packet["channel"], packet["event"], "recent")
+            compacted.append((packet, x, y, age, active, identifier))
+        annotations = compacted
         elapsed = min(.12, max(.001, time.monotonic() - self.last_frame))
         self.last_frame = time.monotonic()
         step = 1 - math.exp(-elapsed / .125) if motion else 1
@@ -738,9 +895,10 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             edge = bx + box_width if anchor_x >= bx + box_width / 2 else bx
             middle = by + 9
             branch(ctx, anchor_x, anchor_y, edge, middle, opacity)
-            ctx.set_source_rgba(.06, .025, .012, opacity * .93)
+            ctx.set_source_rgba(*scope_color((.08, .038, .017), HUE), opacity * .96)
             rounded_rectangle(ctx, bx, by, box_width, 19); ctx.fill_preserve()
-            ctx.set_source_rgba(*AMBER, opacity); ctx.set_line_width(.7); ctx.stroke()
+            ctx.set_source_rgba(*AMBER, opacity * .16); ctx.set_line_width(3); ctx.stroke_preserve()
+            ctx.set_source_rgba(*AMBER, opacity); ctx.set_line_width(.8); ctx.stroke()
             ctx.select_font_face(FONT); ctx.set_font_size(9)
             visible_label = label
             if ctx.text_extents(visible_label).x_advance > box_width - 10:

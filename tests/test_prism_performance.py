@@ -192,3 +192,20 @@ def test_live_speech_progress_uses_existing_synthesis_deadline_controls(monkeypa
     assert managed.max_audio_bytes == worker.max_audio_bytes
     explicit = SophonSpeech("ws://127.0.0.1:18213/tts", refresh_on_pcm=False)
     assert not explicit.refresh_on_pcm and explicit.exclude_consumer_wait
+
+
+def test_managed_prism_reloads_personality_on_each_native_round(tmp_path):
+    from sophon_harness.personality import save_personality
+    from scripts.run_prism_backend import compact_round_prompt
+
+    base = [{"role": "system", "content": "Base voice instructions."}, {"role": "user", "content": ""}]
+    assert compact_round_prompt(base, [], 1, personality_root=tmp_path, affect_available=True) == base
+    save_personality(tmp_path, False, {}, -100)
+    first = compact_round_prompt(base, [], 1, personality_root=tmp_path, affect_available=True)
+    assert "Malevolent" in first[0]["content"] and "anger" in first[0]["content"]
+    assert first[0]["content"].startswith(base[0]["content"])
+    save_personality(tmp_path, False, {}, 100)
+    second = compact_round_prompt(base, [], 1, personality_root=tmp_path, affect_available=True)
+    assert "Horny" in second[0]["content"] and "sultry" in second[0]["content"]
+    assert base[0]["content"] == "Base voice instructions."
+    assert first[1:] == second[1:] == base[1:]

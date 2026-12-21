@@ -2,6 +2,10 @@
 
 import json
 import hashlib
+import colorsys
+import fcntl
+import math
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -9,14 +13,15 @@ from threading import Lock
 import time
 
 
-CHANNELS = ("INPUT", "HEARD", "INFERENCE", "TOOLS", "TASKS", "SAID", "VOICE")
+CHANNELS = ("INPUT", "HEARD", "INFERENCE", "TOOLS", "TASKS", "MEMORY", "SAID", "VOICE", "SYSTEM")
+DEFAULT_HUE = 37
 EVENT_CHANNEL = {
     "speech_detected": "INPUT", "draft_started": "INPUT", "draft_revised": "INPUT",
     "turn_committed": "INPUT", "input.committed": "INPUT", "voice_transcript": "HEARD",
     "voice_model_started": "INFERENCE", "voice_model_timing": "INFERENCE", "voice_model_request": "INFERENCE",
     "tool_call": "TOOLS", "tool_result": "TOOLS", "tool_dispatch": "TOOLS", "tool_dispatch_end": "TOOLS", "task_resumed": "TASKS",
     "interruption_disposition": "TASKS", "barge_in": "TASKS", "turn_failed": "TASKS",
-    "turn_complete": "TASKS", "turn_ignored": "TASKS", "voice_reply_prepared": "SAID", "first_generated_pcm": "SAID",
+    "turn_complete": "TASKS", "turn_ignored": "TASKS", "voice_reply_prepared": "SAID", "voice_generation_finished": "SAID", "first_generated_pcm": "SAID",
     "first_non_silent_pcm": "SAID", "progress_voice": "SAID", "voice_speech_failed": "SAID",
     "voice_ready": "VOICE", "listening": "VOICE", "microphone_reconnecting": "VOICE",
     "audio_route_followed": "VOICE", "wireless_output_preparing": "VOICE",
@@ -57,51 +62,91 @@ def annotation_life(age):
     return expansion * birth, alpha * birth
 
 
-MAX_BYTES = 512 * 1024
+MAX_BYTES = 2 * 1024 * 1024
 _EVENT_LOCK = Lock()
+
+
+def scope_color(rgb, hue=DEFAULT_HUE):
+    """Rotate the original phosphor palette, preserving saturation and lightness."""
+    original, lightness, saturation = colorsys.rgb_to_hls(*rgb)
+    return colorsys.hls_to_rgb((original + (hue - DEFAULT_HUE) / 360) % 1, lightness, saturation)
 
 
 def event_packet(fields, timestamp=None):
     event = fields.get("event")
-    if event not in EVENT_CHANNEL:
+    if not isinstance(event, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", event):
         return None
-    channel = EVENT_CHANNEL[event]
+    channel = EVENT_CHANNEL.get(event)
+    if channel is None:
+        prefix = event.replace(".", "_")
+        if prefix.startswith(("memory_", "episodic_", "dreaming_", "personality_")):
+            channel = "MEMORY"
+        elif prefix.startswith(("voice_model_", "conversation_assessment_", "backend_decode_", "backend_model_")):
+            channel = "INFERENCE"
+        elif prefix.startswith(("tool_", "portal_tool_", "response_tool_", "backend_tool_")):
+            channel = "TOOLS"
+        elif prefix.startswith(("task_", "interruption_", "backend_task_")):
+            channel = "TASKS"
+        elif prefix.startswith(("speech_", "voice_reply_", "synthesis_", "backend_speech_")):
+            channel = "SAID"
+        elif prefix.startswith(("microphone_", "voice_", "audio_", "wireless_", "client_playback_", "reasoning_audio_")):
+            channel = "VOICE"
+        elif prefix.startswith(("input_", "client_speech_", "backend_input_")):
+            channel = "INPUT"
+        else:
+            channel = "SYSTEM"
     if event in {"voice_model_started", "voice_model_timing"}:
-        if fields.get("stage") in {"multimodal", "acoustic_evidence", "encode"}:
+        if fields.get("stage") in {"multimodal", "acoustic_evidence", "encode", "recognition"}:
             channel = "HEARD"
         elif fields.get("stage") == "interruption_disposition":
             channel = "TASKS"
     packet = {"time": time.time() if timestamp is None else timestamp,
               "event": event, "channel": channel}
-    for key in ("generation", "elapsed_s", "after_turn_commit_s", "prompt_tokens", "completion_tokens",
-                "http_status", "prior_receipts", "completed_receipts", "retained_turns", "speaker_stream",
-                "received_pcm_bytes", "submitted_pcm_bytes"):
-        value = fields.get(key)
-        if type(value) in (int, float, bool):
+    # Preserve measured scalar activity and bounded machine identifiers. Raw
+    # spoken content, model reasoning, credentials and tool payloads stay in
+    # their actual authorized stores; activity packets describe the work.
+    counts = {"generation", "episodes", "facts", "pending", "events", "entities", "vectors",
+              "active_facts", "cpu_embeddings", "external_power", "battery_percent", "speaker_stream", "encoding_active",
+              "seq", "before_seq", "through_seq", "spectrum", "mean", "dry", "terse", "cruel", "sultry", "expressive", "restart",
+              "prior_receipts", "completed_receipts", "retained_turns", "acoustic", "draft_review", "http_status"}
+    for key, value in fields.items():
+        if (key not in packet and type(value) in (int, float, bool)
+                and isinstance(key, str) and len(key) <= 64 and key.isidentifier()
+                and (key in counts or key.endswith(("_s", "_ms", "_count", "_bytes", "_tokens", "_percent", "_seconds")))
+                and (not isinstance(value, float) or math.isfinite(value))):
             packet[key] = value
-    for key in ("stage", "action", "name", "status", "error_type", "error_code", "phase", "request_id", "call_id"):
+    for key in ("stage", "action", "name", "status", "error_type", "error_code", "phase", "request_id", "call_id",
+                "activity_id", "decision", "reason", "unit", "version", "origin", "policy", "model",
+                "cause", "failed_action", "retry_mode", "failure_id"):
         value = fields.get(key)
-        if isinstance(value, str) and len(value) <= 90 and all(c.isalnum() or c in "_-." for c in value):
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value):
             packet[key] = value
     if isinstance(fields.get("names"), list):
-        packet["names"] = [name for name in fields["names"][:12]
-                           if isinstance(name, str) and len(name) <= 90 and name.isidentifier()]
+        packet["names"] = [name for name in fields["names"][:32]
+                           if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name)]
     return packet
 
 
 def publish_runtime_event(root, fields):
     if root is None or (packet := event_packet(fields)) is None:
         return
-    path = root / "state/runtime-observatory.jsonl"
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with _EVENT_LOCK:
-        if path.exists() and path.stat().st_size >= MAX_BYTES:
-            path.replace(path.with_suffix(".previous"))
-        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as stream:
-            stream.write(json.dumps(packet, separators=(",", ":")) + "\n")
+    path = Path(root) / "state/runtime-observatory.jsonl"
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Voice, portal memory, desktop controls and the updater may write
+        # concurrently. File locking also makes rotation safe across processes.
+        with _EVENT_LOCK, os.fdopen(os.open(path.with_suffix(".lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            if path.exists() and path.stat().st_size >= MAX_BYTES:
+                path.replace(path.with_suffix(".previous"))
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as stream:
+                stream.write(json.dumps(packet, separators=(",", ":")) + "\n")
+    except OSError:
+        # Observation must not interrupt actual inference, playback or storage.
+        return
 
 
-def read_events(root, seconds=900):
+def read_events(root, seconds=900, *, include_journal=False):
     cutoff = time.time() - seconds
     events = []
     path = root / "state/runtime-observatory.jsonl"
@@ -111,30 +156,55 @@ def read_events(root, seconds=900):
                 for line in stream:
                     try:
                         packet = json.loads(line)
-                        if packet["time"] >= cutoff and packet["channel"] in CHANNELS:
+                        if packet["channel"] in CHANNELS:
                             events.append(packet)
                     except (ValueError, KeyError, TypeError):
                         continue
         except FileNotFoundError:
             pass
-    if not events:
-        # Existing installations may have only systemd journal events until the updated voice service loads.
+    if include_journal or not events:
+        # Import actual structured events and unit transitions from all harness
+        # services, including processes that predate the packet writer.
+        def identity(packet):
+            return tuple(packet.get(key) for key in ("event", "generation", "request_id", "call_id",
+                                                     "activity_id", "name", "stage", "status", "unit"))
+        observed = {}
+        for packet in events:
+            observed.setdefault(identity(packet), []).append(packet["time"])
         try:
-            journal = subprocess.run(["journalctl", "--user", "--no-pager", "-u", "phosphor.service",
-                                      "--since", f"{seconds} seconds ago", "-n", "400", "-o", "json"],
-                                     capture_output=True, text=True, timeout=2, check=False)
+            command = ["journalctl", "--user", "--no-pager"]
+            for unit in ("phosphor.service", "phosphor-tray.service", "phosphor-update.service",
+                         "phosphor-prism-backend.service", "phosphor-prism-portal.service"):
+                command.extend(("-u", unit))
+            command.extend(("--since", f"{seconds} seconds ago", "-n", "1200", "-o", "json"))
+            journal = subprocess.run(command, capture_output=True, text=True, timeout=2, check=False)
             for line in journal.stdout.splitlines():
                 try:
                     row = json.loads(line)
-                    fields = json.loads(row["MESSAGE"])
+                    try:
+                        fields = json.loads(row["MESSAGE"])
+                    except (ValueError, TypeError):
+                        if not row.get("JOB_TYPE") or not row.get("JOB_RESULT"):
+                            continue
+                        fields = {"event": "system_unit_job", "unit": row.get("USER_UNIT") or row.get("UNIT"),
+                                  "action": row["JOB_TYPE"], "status": row["JOB_RESULT"]}
+                    if not isinstance(fields, dict):
+                        continue
                     packet = event_packet(fields, int(row["__REALTIME_TIMESTAMP"]) / 1_000_000)
-                    if packet is not None:
+                    if packet is not None and not any(abs(packet["time"] - stamp) < .25
+                                                      for stamp in observed.get(identity(packet), ())):
                         events.append(packet)
+                        observed.setdefault(identity(packet), []).append(packet["time"])
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue
         except (OSError, subprocess.SubprocessError):
             pass
-    return sorted(events, key=lambda event: event["time"])[-1600:]
+    events.sort(key=lambda event: event["time"])
+    # Active intervals may begin before the selected time window. Retain their
+    # actual start packet whenever they overlap it so the chart remains open.
+    starts = {(item["channel"], item["start"]) for item in event_intervals(events)
+              if item["start"] < cutoff and (item["end"] is None or item["end"] >= cutoff)}
+    return [event for event in events if event["time"] >= cutoff or (event["channel"], event["time"]) in starts]
 
 
 def prism_backend_events(root, seconds=900):
@@ -150,6 +220,7 @@ def prism_backend_events(root, seconds=900):
     cutoff = time.time() - seconds
     packets = []
     phases = {}
+    recognition = None
 
     def emit(event, row, stage, phase, timestamp, key, **extra):
         if not isinstance(timestamp, int):
@@ -169,11 +240,24 @@ def prism_backend_events(root, seconds=900):
             row = json.loads(line)
         except (ValueError, UnicodeError):
             continue
-        if not isinstance(row, dict) or row.get("type") not in {"trace.turn.timing", "trace.turn.decode"}:
+        if not isinstance(row, dict):
+            continue
+        if row.get("type") == "trace.acoustic.reference":
+            recognition = row
+            continue
+        if row.get("type") not in {"trace.turn.timing", "trace.turn.decode"}:
             continue
         session = hashlib.sha256(str(row.get("session", "")).encode()).hexdigest()[:12]
         base = f"prism-{session}-{row.get('generation')}"
         if row["type"] == "trace.turn.decode":
+            if row.get("activity_event"):
+                timestamp = row.get("monotonic_ns")
+                if isinstance(timestamp, int):
+                    packet = event_packet({**row, "event": row["activity_event"], "origin": "prism_backend"},
+                                          offset + timestamp / 1e9)
+                    if packet is not None and cutoff <= packet["time"] <= time.time() + 1:
+                        packets.append(packet)
+                continue
             for name, begin_key, end_key in (("prefill", "prefill_started_ns", "first_token_ns"),
                                              ("decode", "first_token_ns", "decode_finished_ns")):
                 begin, end = row.get(begin_key), row.get(end_key)
@@ -188,12 +272,20 @@ def prism_backend_events(root, seconds=900):
             continue
         phase = row.get("phase")
         timestamp = row.get("monotonic_ns")
+        if phase == "encode_end" and recognition is not None:
+            duration = recognition.get("elapsed_s")
+            if isinstance(duration, (int, float)) and isinstance(timestamp, int) and duration >= 0:
+                key = f"{base}-recognition"
+                emit("voice_model_started", row, "recognition", "start", timestamp - round(duration * 1e9), key)
+                emit("voice_model_timing", row, "recognition", "end", timestamp, key,
+                     elapsed_s=duration, status="ok" if recognition.get("available") else "unavailable")
+            recognition = None
         if phase in {"encode_start", "model_start"}:
             name = "encode" if phase == "encode_start" else "native"
             key = f"{base}-{name}"
             phases[key] = timestamp
             emit("voice_model_started", row, name, "start", timestamp, key)
-        elif phase in {"encode_end", "first_reply", "worker_done", "worker_error", "interrupted"}:
+        elif phase in {"encode_end", "first_reply", "worker_done", "worker_error", "interrupted", "connection_closed"}:
             for name in ("encode",) if phase == "encode_end" else ("native", "encode"):
                 key = f"{base}-{name}"
                 begin = phases.pop(key, None)
@@ -202,7 +294,70 @@ def prism_backend_events(root, seconds=900):
                          elapsed_s=round((timestamp - begin) / 1e9, 3))
         elif phase == "first_nonzero_pcm":
             emit("first_generated_pcm", row, "native_speech", "end", timestamp, f"{base}-pcm")
+        if phase not in {"encode_start", "encode_end", "model_start", "first_nonzero_pcm"} and isinstance(phase, str):
+            lane = "input" if phase in {"staged", "committed"} else "speech" if phase == "first_public_text" else "task"
+            emit(f"backend_{lane}_{phase}", row, phase, "observed", timestamp, f"{base}-{phase}")
+    transcript = root / "prism-managed-backend/transcript/transcript.jsonl"
+    try:
+        with transcript.open("rb") as stream:
+            stream.seek(max(0, transcript.stat().st_size - MAX_BYTES))
+            lines = stream.read(MAX_BYTES).splitlines()
+        traced = [packet["time"] for packet in packets if packet["event"] == "conversation_assessment_finished"]
+        for line in lines:
+            try:
+                row = json.loads(line)
+                if row.get("kind") != "conversation_assessment":
+                    continue
+                finished, elapsed = float(row["t"]), float(row["elapsed_s"])
+                if finished < cutoff or any(abs(finished - stamp) < .4 for stamp in traced):
+                    continue
+                activity_id = f"assessment-{round(finished*1000000)}"
+                common = {"activity_id": activity_id, "origin": "prism_backend",
+                          "stage": "conversation_review" if row.get("draft_review") else "conversation_intent",
+                          "acoustic": bool(row.get("acoustic"))}
+                packets.append(event_packet({"event": "conversation_assessment_started", "phase": "start", **common},
+                                            finished - elapsed))
+                packets.append(event_packet({"event": "conversation_assessment_finished", "phase": "end", **common,
+                                             "decision": row.get("decision") or "unresolved", "elapsed_s": elapsed}, finished))
+            except (ValueError, TypeError, KeyError, UnicodeError):
+                continue
+    except OSError:
+        pass
     return sorted(packets, key=lambda packet: packet["time"])
+
+
+def prism_speech_events(root, seconds=900):
+    """Retain each actual native synthesis segment and its measured PCM clock."""
+    path = root / "prism-managed-backend/speech-trace.jsonl"
+    try:
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size - MAX_BYTES))
+            rows = stream.read(MAX_BYTES).splitlines()
+    except OSError:
+        return []
+    cutoff = time.time() - seconds
+    offset = time.time() - time.monotonic()
+    packets = []
+    for line in rows:
+        try:
+            row = json.loads(line)
+            finished = float(row["t"])
+            stats = row.get("stats") or {}
+            if finished < cutoff:
+                continue
+            activity_id = "synthesis-" + str(round(finished * 1_000_000))
+            started = offset + float(stats["t0"]) if "t0" in stats else finished
+            started = min(finished, max(cutoff, started))
+            shared = {"activity_id": activity_id, "origin": "prism_backend",
+                      "audio_seconds": stats.get("sec"), "first_pcm_s": stats.get("t_first_audio"),
+                      "frame_count": stats.get("nf_mel1")}
+            packets.append(event_packet({"event": "synthesis_started", "phase": "start", **shared}, started))
+            packets.append(event_packet({"event": "synthesis_finished", "phase": "end", **shared,
+                                         "status": "cancelled" if row.get("cancelled") else "ok",
+                                         "elapsed_s": max(0, finished - started)}, finished))
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            continue
+    return packets
 
 
 def event_intervals(events):
@@ -228,6 +383,13 @@ def event_intervals(events):
     for packet in events:
         event = packet["event"]
         generation = packet.get("generation")
+        if packet.get("activity_id") and packet.get("phase") in {"start", "end"}:
+            key = ("activity", packet["channel"], packet["activity_id"])
+            if packet["phase"] == "start":
+                begin(key, packet)
+            else:
+                end(key, packet)
+            continue
         if event in {"speech_detected", "client.speech_detected"}:
             begin(("capture",), packet)
         elif event in {"turn_committed", "input.committed"}:
@@ -243,18 +405,24 @@ def event_intervals(events):
             begin(("tool", packet.get("call_id", packet.get("name")), generation), packet)
         elif event in {"tool_dispatch_end", "tool.result"}:
             end(("tool", packet.get("call_id", packet.get("name")), generation), packet)
+        elif event in {"voice_reply_prepared", "response.text.final"}:
+            begin(("synthesis", generation), packet, "SAID")
         elif event in {"first_non_silent_pcm", "client.playback_opened"}:
             begin(("playback", generation), packet, "SAID")
         elif event in {"client.playback_drained", "client.playback_aborted"}:
             end(("playback", generation), packet)
+        elif event == "voice_generation_finished":
+            end(("synthesis", generation), packet)
         elif event in {"turn_complete", "turn_ignored", "turn_failed", "barge_in", "response.done", "response.cancel"}:
             end(("task", generation), packet)
+            end(("synthesis", generation), packet)
             if event != "response.done" or packet.get("status") != "ok":
                 end(("playback", generation), packet)
         elif event == "listening":
             # A freshly opened microphone marks the end of any abandoned prior session.
             for key in list(active):
-                end(key, packet)
+                if key[0] != "activity":
+                    end(key, packet)
     return intervals
 
 

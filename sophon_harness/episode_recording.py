@@ -3,6 +3,7 @@
 import json
 from queue import Empty, Full, Queue
 from threading import Event, Thread
+import time
 from uuid import uuid4
 
 import httpx
@@ -41,8 +42,11 @@ class EpisodeRecorder:
         if not transcript.strip():
             return
         try:
-            self.pending.put_nowait({"id": str(uuid4()), "transcript": transcript[:16_384], "reply": reply[:18_000],
+            episode_id = str(uuid4())
+            self.pending.put_nowait({"id": episode_id, "transcript": transcript[:16_384], "reply": reply[:18_000],
                                      "tools": receipts[:32]})
+            self.log(event="episodic_memory_queued", activity_id=episode_id, pending=self.pending.qsize(),
+                     completed_receipts=len(receipts))
         except Full:
             self.log(event="episodic_memory_write_failed", error_type="QueueFull")
 
@@ -52,8 +56,15 @@ class EpisodeRecorder:
                 episode = self.pending.get(timeout=0.25)
             except Empty:
                 continue
+            started = time.monotonic()
+            self.log(event="episodic_memory_write_started", activity_id=episode["id"], phase="start",
+                     pending=self.pending.qsize())
             try:
                 if self.tools.remember_episode(episode).get("recorded") is not True:
                     raise ValueError("the episode store did not confirm the write")
             except (httpx.HTTPError, RuntimeError, ValueError) as error:
-                self.log(event="episodic_memory_write_failed", error_type=type(error).__name__)
+                self.log(event="episodic_memory_write_failed", activity_id=episode["id"], phase="end",
+                         status="error", error_type=type(error).__name__, elapsed_s=time.monotonic()-started)
+            else:
+                self.log(event="episodic_memory_write_completed", activity_id=episode["id"], phase="end",
+                         status="ok", elapsed_s=time.monotonic()-started)

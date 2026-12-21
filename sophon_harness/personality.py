@@ -4,40 +4,151 @@ import json
 
 if __package__:
     from .control import read_json, write_file
+    from .runtime_observatory import publish_runtime_event
 else:
     from control import read_json, write_file
+    from runtime_observatory import publish_runtime_event
 
 
 STYLE = {
-    "tone": ("neutral", "warm", "direct", "playful"),
+    "tone": ("neutral", "warm", "direct", "playful", "dry", "sardonic", "mean", "cruel", "sly", "teasing", "sultry", "suggestive"),
     "detail": ("concise", "balanced", "detailed"),
     "formality": ("casual", "neutral", "formal"),
 }
 SUBJECT = "Phosphor response style"
 
 
+TRAITS = ("mean", "dry", "terse", "cruel", "sultry", "expressive")
+SPECTRUM = (
+    (-100, "Malevolent", (95, 75, 70, 100, 0, 85)),
+    (-70, "Caustic", (85, 80, 70, 65, 0, 70)),
+    (-35, "Deadpan", (30, 95, 80, 15, 0, 35)),
+    (0, "Neutral", (0, 0, 0, 0, 0, 40)),
+    (35, "Playful", (0, 10, 10, 0, 30, 65)),
+    (70, "Sultry", (5, 0, 20, 0, 80, 75)),
+    (100, "Horny", (0, 0, 25, 0, 100, 95)),
+)
+DESCRIPTIONS = {
+    "Malevolent": "Dark, calculating, caustic, quietly intimidating, sharp-edged wit.",
+    "Caustic": "Brutally frank, biting, sardonic, readily uses pointed verbal barbs.",
+    "Deadpan": "Dry, restrained, clipped, quietly ironic and understated.",
+    "Neutral": "Natural, direct conversational presence, adapting to the speaker's mood.",
+    "Playful": "Mischievous, teasing, lively, responsive to humor.",
+    "Sultry": "Unhurried, intimate, low-key, suggestive and deliberately expressive.",
+    "Horny": "Boldly flirtatious, desirous, provocative, suggestive and playful, with a sensual speaking style.",
+}
+
+
+def spectrum_traits(value):
+    if type(value) is not int or not -100 <= value <= 100:
+        raise ValueError("Personality spectrum must be between -100 and 100.")
+    for (left, _, low), (right, _, high) in zip(SPECTRUM, SPECTRUM[1:]):
+        if left <= value <= right:
+            position = (value - left) / (right - left)
+            return {trait: round(a + position * (b - a))
+                    for trait, a, b in zip(TRAITS, low, high)}
+    return dict(zip(TRAITS, SPECTRUM[-1][2]))
+
+
+def spectrum_name(value):
+    return min(SPECTRUM, key=lambda anchor: abs(anchor[0] - value))[1]
+
+
 def manual_profile(root):
-    return read_json(root / "personality.json", {"learn": True, "overrides": {}})
+    profile = read_json(root / "personality.json", {"learn": True, "overrides": {}})
+    return profile if isinstance(profile, dict) else {"learn": True, "overrides": {}}
 
 
 def learned_profile(root):
     return read_json(root / "state/personality-learned.json", {})
 
 
-def save_personality(root, learn, overrides):
-    if type(learn) is not bool or any(key not in STYLE or value not in STYLE[key]
+def effective_personality(profile):
+    value = profile.get("spectrum", 0)
+    if type(value) is not int or not -100 <= value <= 100:
+        value = 0
+    traits = spectrum_traits(value)
+    overrides = profile.get("traits", {})
+    if not isinstance(overrides, dict):
+        overrides = {}
+    for key, level in overrides.items():
+        if key in TRAITS and type(level) is int and 0 <= level <= 100:
+            traits[key] = level
+    return value, traits
+
+
+def save_personality(root, learn, overrides, spectrum=None, traits=None, custom=None):
+    if type(learn) is not bool or not isinstance(overrides, dict) or any(key not in STYLE or value not in STYLE[key]
                                      for key, value in overrides.items()):
         raise ValueError("Choose a supported preference for each response style.")
-    write_file(root / "personality.json", json.dumps({"learn": learn, "overrides": overrides}) + "\n")
+    previous = manual_profile(root)
+    if spectrum is None:
+        spectrum = previous.get("spectrum", 0)
+    spectrum_traits(spectrum)
+    if traits is None:
+        traits = previous.get("traits", {})
+    if not isinstance(traits, dict) or any(key not in TRAITS or type(value) is not int or not 0 <= value <= 100
+                                          for key, value in traits.items()):
+        raise ValueError("Personality traits must be between 0 and 100.")
+    if custom is None:
+        custom = previous.get("custom", "")
+    if not isinstance(custom, str) or len(custom) > 2000:
+        raise ValueError("Additional personality direction is limited to 2,000 characters.")
+    write_file(root / "personality.json", json.dumps({
+        "learn": learn, "overrides": overrides, "spectrum": spectrum, "traits": traits, "custom": custom.strip(),
+    }) + "\n")
+    publish_runtime_event(root, {"event": "personality_changed", "status": "saved", "spectrum": spectrum,
+                                 **traits})
 
 
-def prompt_suffix(root):
+def prompt_suffix(root, *, affect_available=False):
     if root is None:
         return ""
+    profile = manual_profile(root)
     values = {key: item.get("value") for key, item in learned_profile(root).items()}
-    values.update(manual_profile(root).get("overrides", {}))
+    values.update(profile.get("overrides", {}))
     active = [f"{key} is {values.get(key)}" for key, choices in STYLE.items() if values.get(key) in choices]
-    return "\n\nResponse style preferences: " + "; ".join(active) + "." if active else ""
+    spectrum, traits = effective_personality(profile)
+    custom = profile.get("custom", "")
+    if not active and spectrum == 0 and traits == spectrum_traits(0) and not custom:
+        return ""
+    name = spectrum_name(spectrum)
+    lines = ["Personality and vocal delivery preferences.",
+             f"Selected personality: {name} ({spectrum} on a -100 to +100 spectrum). {DESCRIPTIONS[name]}"]
+    if active:
+        lines.append("Response style preferences. " + ", ".join(active) + ".")
+    lines.append("Trait intensity, from 0 to 100: " + ", ".join(f"{key} {value}" for key, value in traits.items()) + ".")
+    lines.append(
+        "Express these preferences consistently through your vocabulary, conversational attitude, "
+        "sentence length, humor, phrasing, and spoken cadence. Higher mean and cruel settings favor "
+        "sharply cutting, dark, caustic banter when appropriate; high dry favors deadpan restraint, "
+        "high terse favors short direct remarks, and high sultry favors intimate, seductive, playful speech. "
+        "Blend the traits naturally at their specified intensity. Give the manually selected spectrum and traits "
+        "priority over learned style preferences. Preserve actual facts, requested task "
+        "outcomes and user authorization, and adapt to explicit requests about wording or delivery."
+    )
+    if isinstance(custom, str) and custom.strip():
+        lines.append("Additional operator-selected personality direction. " + custom.strip()[:2000])
+    if affect_available:
+        cues = []
+        if traits["mean"] or traits["cruel"]:
+            cues.append("anger, restraint, or sly delivery for a cutting or dark attitude")
+        if traits["dry"] or traits["terse"]:
+            cues.append("restraint or cadence for dry, clipped timing")
+        if traits["sultry"]:
+            cues.append("sultry, intimate, suggestive, teasing, breath, or whisper for sensual delivery")
+        if spectrum > 0:
+            cues.append("sly, joy, teasing, or speech_laugh for playful exchange")
+        if not cues:
+            cues.append("the affect appropriate to the actual exchange")
+        strength = "frequently choose strong delivery for expressive moments" if traits["expressive"] >= 75 else "use light or strong selectively according to the moment"
+        lines.append(
+            "Let your selected personality influence the natural spoken affect automatically. Consider "
+            + ", ".join(cues) + f". Also {strength}. Use one supported leading [affect=STYLE:GRADE] cue when warranted, "
+            "with natural point cues and vocal rhythm appropriate to the words. Explicit current requests for a particular "
+            "delivery take priority. Keep voice-control markup silent."
+        )
+    return "\n\n" + "\n".join(lines)
 
 
 def update_from_facts(root, facts):
@@ -68,3 +179,5 @@ def update_from_facts(root, facts):
                               "event_id": source["event_id"], "at": source["occurred_at"]}
     if learned != previous:
         write_file(root / "state/personality-learned.json", json.dumps(learned) + "\n")
+        publish_runtime_event(root, {"event": "memory_personality_learned",
+                                     "names": [key for key in learned if learned.get(key) != previous.get(key)]})

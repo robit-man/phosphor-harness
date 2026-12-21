@@ -17,8 +17,13 @@ def test_runtime_scope_records_measured_timing_without_private_content(tmp_path)
     assert (tmp_path / "state/runtime-observatory.jsonl").stat().st_mode & 0o077 == 0
 
 
-def test_unrecognized_event_type_is_not_a_fake_activity_packet():
-    assert event_packet({"event": "untracked"}) is None
+def test_new_runtime_activity_is_retained_without_private_payload():
+    packet = event_packet({"event": "new_runtime_operation", "elapsed_s": 1.25,
+                           "status": "ok", "transcript": "private"})
+    assert packet["channel"] == "SYSTEM"
+    assert packet["elapsed_s"] == 1.25
+    assert "transcript" not in packet
+    assert event_packet({"event": None}) is None
 
 
 def test_scope_compresses_old_time_and_retires_recent_callouts():
@@ -76,3 +81,49 @@ def test_speech_failure_packet_exposes_measured_pcm_and_error_category():
     assert packet["channel"] == "SAID"
     assert packet["error_type"] == "SophonSpeechError"
     assert packet["received_pcm_bytes"] == packet["submitted_pcm_bytes"] == 2880000
+
+
+def test_memory_scope_records_real_consolidation_start_and_completion(tmp_path):
+    from sophon_harness.runtime_observatory import event_intervals
+
+    publish_runtime_event(tmp_path, {"event": "memory_consolidation_started", "activity_id": "encode-one", "phase": "start"})
+    events = read_events(tmp_path)
+    assert events[0]["channel"] == "MEMORY"
+    assert event_intervals(events)[0]["end"] is None
+    publish_runtime_event(tmp_path, {"event": "memory_consolidation_finished", "activity_id": "encode-one",
+                                    "phase": "end", "status": "ok", "facts": 4})
+    interval, = event_intervals(read_events(tmp_path))
+    assert interval["end"] >= interval["start"]
+    assert interval["packet"]["facts"] == 4
+
+
+def test_observatory_hue_keeps_default_and_rotates_all_colored_surfaces():
+    import colorsys
+    import pytest
+    from sophon_harness.runtime_observatory import scope_color, DEFAULT_HUE
+
+    base = (1, .74, .24)
+    assert scope_color(base, DEFAULT_HUE) == pytest.approx(base)
+    rotated = scope_color(base, (DEFAULT_HUE + 120) % 360)
+    orig_h, orig_l, orig_s = colorsys.rgb_to_hls(*base)
+    hue, lightness, saturation = colorsys.rgb_to_hls(*rotated)
+    assert hue == pytest.approx((orig_h + 1/3) % 1)
+    assert (lightness, saturation) == pytest.approx((orig_l, orig_s))
+
+
+def test_prism_speech_worker_packets_use_observed_clocks_without_spoken_text(tmp_path):
+    import time
+    import json
+    from sophon_harness.runtime_observatory import prism_speech_events, event_intervals
+    folder = tmp_path / "prism-managed-backend"
+    folder.mkdir()
+    (folder / "speech-trace.jsonl").write_text(json.dumps({
+        "t": time.time(), "rx": ["private words"], "cancelled": False,
+        "stats": {"t0": time.monotonic() - 1, "sec": 4.3, "t_first_audio": .15, "nf_mel1": 8},
+    }) + "\n")
+    events = prism_speech_events(tmp_path)
+    assert len(events) == 2
+    assert all("rx" not in event and event["channel"] == "SAID" for event in events)
+    interval, = event_intervals(events)
+    assert interval["packet"]["audio_seconds"] == 4.3
+    assert interval["end"] > interval["start"]

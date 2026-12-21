@@ -14,7 +14,7 @@ For a persistent CLI, run `npm install -g phosphor-harness` and then `phosphor`.
 
 The animated block icon opens service status, recent logs, pause, resume, restart, and separate controls for login startup and automatic updates. Gray resting blocks show that voice is paused. Green shows listening or hearing speech, amber shows starting or thinking, blue shows playback, purple shows memory consolidation, and a red cross shows a service failure. The tray starts with the desktop session through `phosphor-tray.service`, recovers automatically when its process crashes, and can also be opened with `npx --yes phosphor-harness tray`. Updates restore a missing indicator in an active graphical session. The updater checks npm every 15 minutes for a newer stable release. It retries temporary HTTP 404s for new release tarballs and defers to the next check if the package is still unavailable or another setup is running. Disable **Automatic updates** to stop these checks, or use **Check for updates now** whenever you want to update manually. Updating preserves the selected model, installer overrides, and the service's login and pause settings. An update restarts an enabled service whose previous process failed, while an intentionally stopped service stays paused.
 
-**Observatory…** opens the native runtime window from the tray. The application launcher and `phosphor observatory` open the same single-instance window. Resize it, press F11 for fullscreen, or expand packets for measured event detail. The scope follows actual local service and Prism events. The native mapping event is recorded in the launcher log to diagnose desktop display failures.
+**Observatory…** opens the native runtime window from the tray. The application launcher and `phosphor observatory` open the same single-instance window. Resize it, press F11 for fullscreen, or expand and page through packets for measured event detail. The HUE control persists your selected hue, with luminous yellow-orange phosphor as the default. The scope includes memory encoding and consolidation, inference decisions, tool execution, playback, updater and system activity, with a general event lane for additional runtime events. The scope follows actual local service and Prism events. The native mapping event is recorded in the launcher log to diagnose desktop display failures.
 
 **Audio settings** lets you choose a microphone and speaker, follow the system defaults, adjust Phosphor’s volume, check the microphone level, and test the speaker. **Test voice** follows a live turn from speech detection to the selected speaker stream. **Conversation settings** covers spoken interruptions, turn-ending silence, echo cancellation, playback buffering, and optional spoken thinking for local Phosphor. **Reasoning** sets how much Prism thinks before it answers: Auto keeps the server's level and lets the model decide, while Off, Low, High and Extra high override it from the next turn, without a restart. **Model details** shows the local GPU and its automatic memory profile or tests the authenticated Prism connection.
 
@@ -402,6 +402,15 @@ before speech or external action. These controls apply to the native acoustic
 and Ornith paths. In recorded-input qualification, fixture PCM and silence
 drive the real capture clock; physical microphone speech cannot accidentally
 mix with frozen input. The normal microphone path is restored after testing.
+
+The Personality dialog provides a continuous spectrum from malevolent and caustic
+through deadpan, neutral, playful and sultry to intensely flirtatious delivery.
+The mean, dry, terse, cruel, sultry and expressive traits can be independently
+adjusted, and additional personality direction can be saved. The selected
+personality is a dedicated prompt suffix refreshed at each native turn on local
+Phosphor and managed Prism. It guides the model's wording, cadence and selection
+of the supported native affect controls. The user's explicit delivery request
+takes precedence.
 
 The live harness has no aggregate utterance duration cap. The pinned speech
 engine chains successive native generation sessions within one PCM stream. Its

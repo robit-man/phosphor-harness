@@ -9,7 +9,7 @@ from gi.repository import GLib, Gtk
 from control import SERVICE, read_json, settings, systemctl
 from desktop_audio import active_audio, audio_devices, gpu_devices, input_level, test_speaker, voice_check
 from desktop_memory import request_memory
-from personality import STYLE, learned_profile, manual_profile, save_personality
+from personality import STYLE, TRAITS, learned_profile, manual_profile, save_personality, effective_personality, spectrum_traits, spectrum_name
 from preferences import POWER_MODES, read_preferences, save_preferences
 from speak_thinking import read_setting, write_setting
 
@@ -393,8 +393,54 @@ class DesktopDialogs:
     def personality_settings(self):
         profile = manual_profile(self.root)
         learned = learned_profile(self.root)
+        value, traits = effective_personality(profile)
         handle = SettingsDialog("Personality")
-        handle.add("These settings guide Phosphor’s response style. The base prompt stays fixed.")
+        handle.window.set_default_size(620, 680)
+        handle.window.set_resizable(True)
+        content = handle.window.get_content_area()
+        content.remove(handle.grid)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        scroll.add(handle.grid)
+        content.pack_start(scroll, True, True, 0)
+        handle.add("Personality shapes the model’s conversational style and native affect cues.")
+        spectrum = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -100, 100, 1)
+        spectrum.set_hexpand(True)
+        spectrum.set_size_request(350, -1)
+        spectrum.set_digits(0)
+        spectrum.set_value(value)
+        for position, label in ((-100, "Evil"), (-50, "Dry"), (0, "Neutral"), (50, "Teasing"), (100, "Horny")):
+            spectrum.add_mark(position, Gtk.PositionType.BOTTOM, label)
+        handle.add("Personality spectrum", spectrum)
+        selected = handle.add(f"Selected · {spectrum_name(value)}")
+        controls = {}
+        for trait in TRAITS:
+            slider = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+            slider.set_hexpand(True)
+            slider.set_digits(0)
+            slider.set_value(traits[trait])
+            handle.add(trait.capitalize(), slider)
+            controls[trait] = slider
+
+        def spectrum_changed(scale):
+            current = round(scale.get_value())
+            selected.set_text(f"Selected · {spectrum_name(current)}")
+            for name, level in spectrum_traits(current).items():
+                controls[name].set_value(level)
+
+        spectrum.connect("value-changed", spectrum_changed)
+        reset = Gtk.Button(label="Reset traits to spectrum")
+        reset.connect("clicked", lambda *_: spectrum_changed(spectrum))
+        handle.add("Fine tuning", reset)
+        custom = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        custom.set_size_request(300, 86)
+        custom.get_buffer().set_text(profile.get("custom", ""))
+        custom_scroll = Gtk.ScrolledWindow()
+        custom_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        custom_scroll.add(custom)
+        custom_scroll.set_min_content_height(90)
+        handle.add("Additional personality direction", custom_scroll)
         learn = toggle(profile.get("learn", True))
         handle.add("Learn from explicit feedback during dreaming", learn)
         widgets = {}
@@ -406,6 +452,13 @@ class DesktopDialogs:
             handle.add(key.capitalize(), widgets[key])
             if current.get("quote"):
                 handle.add(f'Learned from “{current["quote"]}”')
-        handle.show(lambda: self.apply(save_personality, self.root, learn.get_active(), {
-            key: widget.get_active_id() for key, widget in widgets.items() if widget.get_active_id()
-        }))
+
+        def save():
+            buffer = custom.get_buffer()
+            text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
+            self.apply(save_personality, self.root, learn.get_active(),
+                       {key: widget.get_active_id() for key, widget in widgets.items() if widget.get_active_id()},
+                       round(spectrum.get_value()), {key: round(widget.get_value()) for key, widget in controls.items()},
+                       text)
+
+        handle.show(save)

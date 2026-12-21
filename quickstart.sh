@@ -47,6 +47,7 @@ case "${1:-}" in
         # The server requires its own native model environment and the original
         # authenticated acoustic profile. Do not select a device or bypass the broker.
         export PYTHONPATH="$sources/fine_tuning_suite:$code${PYTHONPATH:+:$PYTHONPATH}"
+        export PHOSPHOR_PERSONALITY_ROOT="$root"
         exec "$native_python" "$code/scripts/run_prism_backend.py" --speech-language-guidance --performance-profile "${performance_profile:-balanced}" "$@" ;;
     benchmark)
         shift

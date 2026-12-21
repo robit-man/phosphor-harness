@@ -12,14 +12,17 @@ import sys
 import tarfile
 import time
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 if __package__:
     from .control import read_json
+    from .runtime_observatory import publish_runtime_event
 else:
     from control import read_json
+    from runtime_observatory import publish_runtime_event
 
 REGISTRY = "registry.npmjs.org"
 PACKAGE = "phosphor-harness"
@@ -181,12 +184,28 @@ def update_harness(root, current):
 
 def update(root):
     current = read_json(root / "installed.json")
+    started = time.monotonic()
+    activity_id = uuid4().hex
+    def event(name, **fields):
+        publish_runtime_event(root, {"event": name, "activity_id": activity_id, **fields})
+
+    event("update_check_started", phase="start", version=current.get("version"))
+    status = "error"
+    error_type = None
     try:
-        updated = update_harness(root, current)
-    except OSError:
-        refresh_weights(root, current)
+        try:
+            updated = update_harness(root, current)
+        except OSError:
+            refresh_weights(root, current)
+            raise
+        refresh_weights(root, read_json(root / "installed.json") if updated else current)
+        status = "updated" if updated else "checked"
+    except Exception as error:
+        error_type = type(error).__name__
         raise
-    refresh_weights(root, read_json(root / "installed.json") if updated else current)
+    finally:
+        event("update_check_finished", phase="end", status=status, error_type=error_type,
+              elapsed_s=time.monotonic()-started)
 
 
 if __name__ == "__main__":

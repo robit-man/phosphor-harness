@@ -1275,7 +1275,7 @@ class OrnithBackplane:
 
     structured_conversation_intent = True
 
-    def classify_conversation(self, messages, choices, *, cancelled, deliberate=False, room_context=False, action_review=False):
+    def classify_conversation(self, messages, choices, *, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False):
         # Identify the addressee before deciding whether the speaker's request
         # or the proposed response calls for this model's participation.
         if cancelled.is_set():
@@ -1289,7 +1289,9 @@ class OrnithBackplane:
             "does not establish who is addressed. An addressed request for Phosphor does not need its name. "
             "Independently classify whether the speaker actually invites Phosphor to participate. "
             "Use 'invited' for a genuine invitation, 'no_invitation' for speech that doesn't invite participation, "
-            "or 'uncertain' if the evidence is ambiguous. "
+            "or 'uncertain' if the evidence is ambiguous. For evidence_kind, distinguish explicitly addressing "
+            "another person, continuation of an established side exchange, unrelated ambient speech, an ongoing "
+            "addressed interaction, or genuinely uncertain evidence. A missing addressee alone is uncertain. "
         )
         field = "adequacy" if review else "intent"
         decisions = ["fulfills_request", "needs_revision"] if review else ["conversation", "requested_words"]
@@ -1302,25 +1304,31 @@ class OrnithBackplane:
             "addressee_evidence": {"type": "string"},
             "addressee": {"type": "string", "enum": ["phosphor", "elsewhere", "uncertain"]},
             "invitation": {"type": "string", "enum": ["invited", "no_invitation", "uncertain"]},
+            "evidence_kind": {"type": "string", "enum": ["other_address", "side_exchange", "ambient", "engaged", "uncertain"]},
             field: {"type": "string", "enum": decisions},
-        }, "required": ["addressee_evidence", "addressee", "invitation", field]}
-        message = self._chat(messages, max_tokens=192,
+        }, "required": ["addressee_evidence", "addressee", "invitation", "evidence_kind", field]}
+        message = self._chat(messages, max_tokens=224,
                              chat_template_kwargs={"enable_thinking": True}, reasoning_budget_tokens=64,
                              response_format={"type": "json_schema", "json_schema": {
                                  "name": "conversation_intent", "strict": True, "schema": schema,
                              }})
         decision = _arguments(message.get("content"))
-        if decision["addressee"] == "elsewhere" or ((room_context or review) and decision["invitation"] == "no_invitation"):
+        evidence = decision["evidence_kind"]
+        unrelated = evidence in {"other_address", "side_exchange"} or (evidence == "ambient" and not engaged_context)
+        if (decision["addressee"] == "elsewhere" and unrelated) or (
+                room_context and decision["invitation"] == "no_invitation" and unrelated):
+            return "ignore"
+        if review and decision["invitation"] == "no_invitation" and unrelated:
             return "ignore"
         if review:
             if action_review and decision["addressee"] != "phosphor" and decision["invitation"] != "invited":
                 return "ignore" if room_context else "retry"
             return "accept" if decision["adequacy"] == "fulfills_request" else "retry"
-        if decision["addressee"] == "uncertain":
+        if decision["addressee"] != "phosphor":
             return "uncertain"
         return "repeat" if decision["intent"] == "requested_words" else "respond"
 
-    def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False, room_context=False, action_review=False):
+    def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False):
         if not media.admission_pcm or cancelled.is_set():
             return None
         system, user = messages
@@ -1328,7 +1336,7 @@ class OrnithBackplane:
             " Listen to the original attached audio to resolve recognition uncertainty and who is addressed."
         )}, {**user, "content": [_audio_part(media.admission_pcm), {"type": "text", "text": user["content"]}]}]
         return self.classify_conversation(prompt, choices, cancelled=cancelled, deliberate=deliberate,
-                                         room_context=room_context, action_review=action_review)
+                                         room_context=room_context, action_review=action_review, engaged_context=engaged_context)
 
     def complete_turn(self, messages, *, media=None, tools=None, audio_index=None, max_new_tokens, cancelled):
         if cancelled.is_set():

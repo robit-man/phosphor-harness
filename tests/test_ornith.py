@@ -1104,17 +1104,17 @@ def test_native_intent_uses_addressee_independently_of_the_speech_act():
 
     backplane = OrnithBackplane.__new__(OrnithBackplane)
     responses = iter([
-        {"addressee_evidence": "Addresses another person.", "addressee": "elsewhere", "invitation": "no_invitation", "intent": "requested_words"},
-        {"addressee_evidence": "Unambiguous request to the participant.", "addressee": "phosphor", "invitation": "invited",
+        {"addressee_evidence": "Addresses another person.", "addressee": "elsewhere", "invitation": "no_invitation", "evidence_kind": "other_address", "intent": "requested_words"},
+        {"addressee_evidence": "Unambiguous request to the participant.", "addressee": "phosphor", "invitation": "invited", "evidence_kind": "engaged",
          "intent": "requested_words"},
-        {"addressee_evidence": "Question without enough address evidence.", "addressee": "uncertain", "invitation": "uncertain",
+        {"addressee_evidence": "Question without enough address evidence.", "addressee": "uncertain", "invitation": "uncertain", "evidence_kind": "uncertain",
          "intent": "conversation"},
-        {"addressee_evidence": "Addresses another person.", "addressee": "elsewhere", "invitation": "no_invitation",
+        {"addressee_evidence": "Addresses another person.", "addressee": "elsewhere", "invitation": "no_invitation", "evidence_kind": "other_address",
          "adequacy": "fulfills_request"},
         {"addressee_evidence": "No evidence of new address.", "addressee": "uncertain",
-         "invitation": "uncertain", "adequacy": "fulfills_request"},
+         "invitation": "uncertain", "evidence_kind": "uncertain", "adequacy": "fulfills_request"},
         {"addressee_evidence": "Directly asks Phosphor to inspect.", "addressee": "phosphor",
-         "invitation": "invited", "adequacy": "fulfills_request"},
+         "invitation": "invited", "evidence_kind": "engaged", "adequacy": "fulfills_request"},
     ])
 
     def chat(messages, **options):

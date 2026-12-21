@@ -105,7 +105,9 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
         content = message.get("content")
         if message.get("role") in {"user", "assistant"} and isinstance(content, str) and content.strip():
             recent.append({"role": message["role"], "content": content[-500:]})
+    engaged = any(message["role"] == "assistant" for message in recent) and not recent_room_speech
     data = {"latest_room_speech": caller, "recent_conversation": recent[-4:],
+            "ongoing_addressed_conversation": engaged,
             "recent_unaddressed_room_speech": list(recent_room_speech)}
     if draft is None:
         system = (
@@ -114,6 +116,9 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
             "consider whether the same conversation continues. Remain an observer until the speaker actually invites "
             "your participation. Merely saying you or changing subjects does not establish an invitation. "
             "A direct question, request, or clear conversational shift toward you is sufficient; no wake word is required. "
+            "A recent addressed exchange establishes an ongoing conversation. A first-person statement or change of "
+            "topic may continue it, and a follow-up request may refer to a prior topic. Ignore such speech only if there "
+            "is positive evidence that the speaker has shifted to another addressee or unrelated room exchange. "
             "A statement in conversational interaction may invite acknowledgment. Do not infer that speech is elsewhere "
             "merely because it lacks a name or question. A named other addressee is evidence of speech directed elsewhere. "
             "Choose IGNORE for speech directed to others or ongoing unrelated room talk. Choose REPEAT for a request "
@@ -133,6 +138,7 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
             "draft echoes speech, answers the wrong turn, or proposes work that does not advance an "
             "addressed request. Do not infer new tasks from unrelated human dialogue. "
             "Accept a device action only when the evidence establishes an invitation for Phosphor to act. "
+            "A draft should not promise a personal or physical action that Phosphor cannot actually perform. "
             "An ongoing side conversation can contain requests between people without asking you to do anything."
         )
         choices = ("ignore", "accept", "retry")
