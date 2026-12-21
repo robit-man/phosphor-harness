@@ -7,6 +7,7 @@ expert placement, voice, token file, tools, or allocator limits.
 import argparse
 import copy
 import json
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -181,6 +182,14 @@ def canonicalize_delivery(text, *, allow_affect, styles, grades):
     return remaining
 
 
+def plain_spoken_formatting(text):
+    """Preserve the words while removing display-only emphasis and list markup."""
+    text = re.sub(r"</?(?:strong|em|b|i|u|mark)>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?m)^[ \t]*(?:[-*+] |#{1,6} )(?=\S)", "", text)
+    text = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text)
+    return text
+
+
 def install_delivery_normalizer():
     """Keep the pinned Talker's strict validator after protocol normalization."""
     try:
@@ -194,7 +203,7 @@ def install_delivery_normalizer():
     def prepare_delivery(self, text, language):
         normalized = canonicalize_delivery(text, allow_affect=self.allow_affect and language == "en",
                                            styles=STYLES, grades=GRADES)
-        return prepare(self, normalized, language)
+        return prepare(self, plain_spoken_formatting(normalized), language)
 
     SophonSpeech._prepare_text = prepare_delivery
 

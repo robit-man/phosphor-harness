@@ -157,3 +157,10 @@ def test_delivery_protocol_uses_one_valid_affect_and_preserves_spoken_words():
     assert normalize(f"[affect=joy:light] [affect=sadness:light] {words}") == f"[affect=joy:light] {words}"
     assert normalize(words) == words
     assert normalize("Read [affect=joy:light] from the instructions.") == "Read [affect=joy:light] from the instructions."
+
+
+def test_spoken_formatting_preserves_words_and_native_affect_control():
+    from scripts.run_prism_backend import plain_spoken_formatting
+
+    text = '[affect=joy:light] A **warm** welcome.\n- <strong>One</strong> good thing.\n- Two good things.'
+    assert plain_spoken_formatting(text) == '[affect=joy:light] A warm welcome.\nOne good thing.\nTwo good things.'
