@@ -354,14 +354,17 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         self.footer = Gtk.Label(label="Reading local runtime…", xalign=0)
         self.footer.get_style_context().add_class("scope-small")
         root_box.pack_start(self.footer, False, False, 0)
+        self.connect("map-event", self.on_native_map)
         self.connect("destroy", self.on_close)
         self.timer = GLib.timeout_add_seconds(2, self.refresh)
         self.animation = GLib.timeout_add(40, self.animate)
         self.refresh()
 
     def show_observatory(self):
-        self.show_all()
-        self.deiconify()
+        if self.get_visible():
+            self.deiconify()
+        else:
+            self.show_all()
         timestamp = Gtk.get_current_event_time()
         # Status notifier activation arrives over D-Bus without a GTK input event.
         # Obtain an X server timestamp so X11 window managers can honor activation.
@@ -374,6 +377,10 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             except (ImportError, ValueError):
                 pass
         self.present_with_time(timestamp)
+
+    def on_native_map(self, _window, _event):
+        print("Phosphor Observatory native window mapped", flush=True)
+        return False
 
     def on_close(self, _window):
         self.closed = True
