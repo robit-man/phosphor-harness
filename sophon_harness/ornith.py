@@ -62,7 +62,8 @@ _VOICE_GUIDANCE = (
 )
 _ACTION_GUIDANCE = (
     "Use Bash or device tools when they help. Adapt to tool results, verify requested changes and respect permissions. "
-    "Reply directly when no tool is needed."
+    "Answer ordinary factual or conversational questions directly when your knowledge is sufficient. "
+    "Use tools for requested actions, current or local information, and facts that need evidence."
 )
 _SCREEN_OBSERVATION = "_phosphor_screen_observation"
 _DESKTOP_QUERIES = frozenset({"media_status", "window_status", "application_status", "capabilities", "audio_info",
