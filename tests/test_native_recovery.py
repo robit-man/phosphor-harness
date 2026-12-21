@@ -443,7 +443,7 @@ def test_live_disposition_is_native_and_committed_without_dispatch(draft, intent
 
         def complete_turn(self, messages, **options):
             assert intent != "ignore"
-            assert any(tool["function"]["name"] == "conversation_disposition" for tool in options["tools"])
+            assert all(tool["function"]["name"] != "conversation_disposition" for tool in options["tools"])
             return NativeAssistantTurn(draft, ())
 
     media = SimpleNamespace(transcript_evidence="There are two chairs. Please repeat the calendar date.")
@@ -454,25 +454,56 @@ def test_live_disposition_is_native_and_committed_without_dispatch(draft, intent
     assert result == [NativeAssistantTurn(expected, (), disposition)]
 
 
-def test_explicit_repeat_control_still_requires_model_semantic_review():
+def test_confirmed_request_to_repeat_keeps_native_repeat_control_available():
     from types import SimpleNamespace
     from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
     from training_suite.sophon_runtime import NativeTurnRuntime
 
     class Backplane:
-        def classify_conversation(self, messages, choices, *, cancelled, deliberate=False):
-            return "respond" if "respond" in choices else "ignore"
+        def classify_conversation(self, messages, choices, **options):
+            return "repeat" if "repeat" in choices else "accept"
 
         def complete_turn(self, messages, **options):
+            assert any(tool["function"]["name"] == "conversation_disposition" for tool in options["tools"])
             return NativeAssistantTurn("", (NativeToolCall("control", "conversation_disposition", {
-                "action": "repeat", "text": "Several large containers",
+                "action": "repeat", "text": "The moon has risen.",
             }),))
 
-    assert list(NativeTurnRuntime(Backplane()).run_committed_turn(
+    result = list(NativeTurnRuntime(Backplane()).run_committed_turn(
+        [{"role": "user", "content": ""}],
+        media=SimpleNamespace(transcript_evidence="Say exactly: the moon has risen."),
+        speak=False, conversation_disposition=True,
+    ))
+    assert result == [NativeAssistantTurn("The moon has risen.", (), "intentional_repeat")]
+
+
+def test_unoffered_repeat_control_retries_as_an_ordinary_addressed_reply():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        attempts = 0
+
+        def classify_conversation(self, messages, choices, *, cancelled, deliberate=False):
+            return "respond" if "respond" in choices else "accept"
+
+        def complete_turn(self, messages, **options):
+            self.attempts += 1
+            assert all(tool["function"]["name"] != "conversation_disposition" for tool in options["tools"])
+            if self.attempts == 1:
+                return NativeAssistantTurn("", (NativeToolCall("control", "conversation_disposition", {
+                    "action": "repeat", "text": "Several large containers",
+                }),))
+            return NativeAssistantTurn("Will they all fit on the pallet?", ())
+
+    model = Backplane()
+    assert list(NativeTurnRuntime(model).run_committed_turn(
         [{"role": "user", "content": ""}],
         media=SimpleNamespace(transcript_evidence="We have several large containers to ship."),
         speak=False, conversation_disposition=True,
-    )) == [NativeAssistantTurn("", (), "ignored")]
+    )) == [NativeAssistantTurn("Will they all fit on the pallet?", ())]
+    assert model.attempts == 2
 
 
 def test_missing_text_recognition_uses_audio_to_review_unconfirmed_repetition():
@@ -488,7 +519,7 @@ def test_missing_text_recognition_uses_audio_to_review_unconfirmed_repetition():
             if "respond" in choices:
                 return "respond"
             self.reviews += 1
-            return "retry" if self.reviews == 1 else "accept"
+            return "accept"
 
         def complete_turn(self, messages, **options):
             self.attempts += 1
@@ -503,7 +534,7 @@ def test_missing_text_recognition_uses_audio_to_review_unconfirmed_repetition():
         [{"role": "user", "content": ""}], media=SimpleNamespace(), speak=False, conversation_disposition=True,
     ))
     assert result == [NativeAssistantTurn("It formed in the outer solar system.", ())]
-    assert model.attempts == 2 and model.reviews == 2
+    assert model.attempts == 2 and model.reviews == 1
 
 
 def test_repeated_copied_drafts_never_get_released():
