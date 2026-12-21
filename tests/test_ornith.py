@@ -65,6 +65,29 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(requests[0]["max_tokens"], 384)
         self.assertTrue(requests[0]["cache_prompt"])
 
+    def test_invalid_spoken_draft_retries_with_the_native_tool_menu(self):
+        requests = []
+        responses = iter([
+            completion(content="<unsupported>"),
+            completion(finish="tool_calls", calls=[{"id": "read", "type": "function", "function": {
+                "name": "shell", "arguments": '{"command":"uname -m"}',
+            }}]),
+        ])
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return next(responses)
+
+        tools = [{"type": "function", "function": {"name": "shell", "parameters": {
+            "type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"],
+        }}}]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model._structured_generation([{"role": "user", "content": "What architecture is this machine?"}],
+                                                tools, 160, Event(), live_voice=True)
+        self.assertEqual(turn.calls[0].name, "shell")
+        self.assertEqual([payload["tools"] for payload in requests], [tools, tools])
+        self.assertEqual([payload["tool_choice"] for payload in requests], ["auto", "auto"])
+
     def test_accumulated_reply_uses_model_native_retry_without_cached_prompt(self):
         requests = []
         drafts = iter(["[clear]It is on the shelf. What color is the notebook?", "The notebook is blue."])

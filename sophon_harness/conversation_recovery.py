@@ -141,7 +141,8 @@ def resolve_disposition(turn):
     raise NativeAssistantFormatError("invalid conversation disposition arguments")
 
 
-def intent_messages(history, audio_index, caller, draft=None, *, recent_room_speech=(), structured=False, task_speech=False):
+def intent_messages(history, audio_index, caller, draft=None, *, recent_room_speech=(), structured=False, task_speech=False,
+                    available_tools=()):
     """Ask the native backbone to assess intent using only relevant conversational evidence."""
     recent = []
     for message in history[:audio_index]:
@@ -188,6 +189,8 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
                 data["speaking_preferences"] = base[base.index(marker):].split("\n\n", 1)[0]
     else:
         data["proposed_response"] = draft
+        if available_tools:
+            data["available_tool_interfaces"] = list(available_tools)
         receipts = [message for message in history[audio_index + 1:] if message.get("role") == "tool"]
         if receipts:
             data["current_task_receipts"] = [{"name": message.get("name"), "receipt": message.get("content", "")[:1200]}
@@ -207,6 +210,15 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
             "A draft should not promise a personal or physical action that Phosphor cannot actually perform. "
             "An ongoing side conversation can contain requests between people without asking you to do anything."
         )
+        if available_tools:
+            system += (
+                " The available_tool_interfaces are the actual capabilities of this computer for the current request. "
+                "Judge completion against the request, these capabilities, and observed results. A response that "
+                "claims inability, missing access, or an unavailable capability without corresponding evidence "
+                "needs revision if any available interface could investigate or make progress. An unsupported claim "
+                "that requested work is complete also needs revision. A verified blocker, relevant clarification, or "
+                "direct conversational answer that requires no external evidence can be adequate."
+            )
         choices = ("ignore", "accept", "retry")
     if not structured and not (task_speech and draft is None):
         system += " Return exactly one decision word: " + ", ".join(choice.upper() for choice in choices) + "."

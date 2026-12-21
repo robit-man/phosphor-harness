@@ -113,6 +113,50 @@ def test_direct_conversation_does_not_offer_progress_as_a_second_speech_path():
     assert [event.text for event in events if isinstance(event, NativeAssistantTurn)] == ["The morning has been quiet."]
 
 
+def test_unverified_inability_is_reviewed_before_speech_and_tools_remain_available():
+    import json
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+    from training_suite.sophon_runtime import NativeToolResult, NativeTurnRuntime
+
+    read = NativeToolCall('read', 'inspect', {})
+    receipts = []
+    prompts = []
+
+    class Backplane:
+        review_capability_completion = True
+        drafts = iter([NativeAssistantTurn('I cannot inspect the device.', ()),
+                       NativeAssistantTurn('', (read,)), NativeAssistantTurn('The device is ready.', ())])
+
+        def classify_conversation(self, messages, choices, **options):
+            if 'respond' in choices:
+                return 'respond'
+            evidence = json.loads(messages[-1]['content'])
+            assert 'inspect' in evidence['available_tool_interfaces']
+            if not receipts and not evidence['proposed_response']['actions']:
+                assert evidence['proposed_response']['speech'] == 'I cannot inspect the device.'
+                return 'retry'
+            return 'accept'
+
+        def complete_turn(self, messages, **options):
+            assert any(tool['function']['name'] == 'inspect' for tool in options['tools'])
+            prompts.append(messages[0]['content'])
+            return next(self.drafts)
+
+    def dispatch(call, cancelled):
+        receipts.append(call)
+        return NativeToolResult(call, 'ok', {'ready': True})
+
+    tool = {'type': 'function', 'function': {'name': 'inspect', 'parameters': {'type': 'object'}}}
+    events = list(NativeTurnRuntime(Backplane()).run_committed_turn(
+        [{'role': 'system', 'content': 'Talk naturally.'}, {'role': 'user', 'content': ''}],
+        media=SimpleNamespace(transcript_evidence='Is the device ready?'),
+        tools=[tool], dispatch=dispatch, speak=False, conversation_disposition=True))
+    assert receipts == [read]
+    assert [event.text for event in events if isinstance(event, NativeAssistantTurn)] == ['', 'The device is ready.']
+    assert 'actual tool interfaces' in prompts[1]
+
+
 def test_native_public_style_review_preserves_answer_and_requested_words():
     import json
     from types import SimpleNamespace

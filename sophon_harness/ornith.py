@@ -62,10 +62,12 @@ _VOICE_GUIDANCE = (
     + NATURAL_CONVERSATION_GUIDANCE
 )
 _ACTION_GUIDANCE = (
-    "Use Bash or device tools when they help. Adapt to tool results, verify requested changes and respect permissions. "
-    "Match the scope of each observation to the request before reaching a conclusion. "
-    "Answer ordinary factual or conversational questions directly when your knowledge is sufficient. "
-    "Use tools for requested actions, current or local information, and facts that need evidence."
+    "You operate this computer through the actual native tool interfaces provided with each request. "
+    "Use Bash, direct tools, and tool_search to investigate and complete authorized work. Combine their capabilities "
+    "creatively when the method is unclear. If a tool fails, inspect its receipt and try a permitted alternative when "
+    "it can make progress. Verify requested effects. Establish limitations from current observations and actual errors, "
+    "not assumptions about what a language model can access. Answer ordinary conversation and known facts directly "
+    "when sufficient; obtain evidence for current, local, or uncertain information. Respect permissions."
 )
 _SCREEN_OBSERVATION = "_phosphor_screen_observation"
 _DESKTOP_QUERIES = frozenset({"media_status", "window_status", "application_status", "capabilities", "audio_info",
@@ -1196,6 +1198,12 @@ class OrnithBackplane:
                 if cancelled.is_set():
                     return None
                 turn = validate_visible_turn(self._decode(message, tools))
+                if not turn.calls:
+                    if not turn.text.strip():
+                        raise ValueError("the native generation returned neither speech nor a tool call")
+                    if live_voice:
+                        # Repair invalid public speech while the native tool schemas are still available.
+                        turn = _spoken_turn(turn)
                 if (attempt == 0 and live_voice and not control_present(tools) and not require_tool and not turn.calls
                         and _conversation_copy(rendered, turn.text)):
                     logging.getLogger(__name__).warning("Retrying a copied conversational draft")
@@ -1250,6 +1258,7 @@ class OrnithBackplane:
                     str(error) if task_progress is not None else type(error).__name__,
                 )
                 if attempt == 0:
+                    options["cache_prompt"] = False
                     if isinstance(error, OrnithTokenLimit) or tools and task_progress is None:
                         wide = file_work or following_receipt or "workspace_file" in schemas
                         limit = 1536 if "shell" in schemas else 1024 if wide else 512
@@ -1285,6 +1294,7 @@ class OrnithBackplane:
             self._perceive(media)
 
     structured_conversation_intent = True
+    review_capability_completion = True
 
     def classify_conversation(self, messages, choices, *, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False):
         # Identify the addressee before deciding whether the speaker's request
