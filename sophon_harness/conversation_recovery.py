@@ -5,6 +5,14 @@ import json
 from training_suite.sophon_speech import MARKUP
 
 
+NATURAL_CONVERSATION_GUIDANCE = (
+    "Speak as a conversational participant with your own selected personality. Finish a thought naturally when it is complete. "
+    "Avoid service-desk mannerisms, stock offers to help, generic closing questions, and assistant sign-offs, "
+    "including 'How can I help you today?'. "
+    "Ask a specific follow-up only when it arises naturally from the conversation or resolves a substantive uncertainty."
+)
+
+
 def _words(value):
     if not isinstance(value, str):
         return []
@@ -39,6 +47,14 @@ def copied_previous_reply(reply, previous):
     if len(draft) < 4 or len(earlier) < 4:
         return False
     return SequenceMatcher(None, earlier, draft, autojunk=False).ratio() >= 0.88
+
+
+def repeated_reply_span(reply):
+    """Find substantial adjacent duplicated speech, independent of its wording."""
+    words = _words(reply)
+    return any(words[start:start + size] == words[start + size:start + 2 * size]
+               for size in range(6, min(64, len(words) // 2) + 1)
+               for start in range(len(words) - 2 * size + 1))
 
 
 def grounded_addressee_evidence(kind, quote, caller, *, room_context=False):
@@ -110,7 +126,7 @@ def resolve_disposition(turn):
     raise NativeAssistantFormatError("invalid conversation disposition arguments")
 
 
-def intent_messages(history, audio_index, caller, draft=None, *, recent_room_speech=(), structured=False):
+def intent_messages(history, audio_index, caller, draft=None, *, recent_room_speech=(), structured=False, task_speech=False):
     """Ask the native backbone to assess intent using only relevant conversational evidence."""
     recent = []
     for message in history[:audio_index]:
@@ -138,6 +154,19 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
             "statement, or follow-up. Choose UNCERTAIN when the addressee is genuinely unclear."
         )
         choices = ("ignore", "repeat", "respond", "uncertain")
+        if task_speech:
+            choices += ("task",)
+            system += (" Choose TASK when the addressed caller asks you to investigate or perform work that will take time. "
+                       "For substantive work a brief acknowledgment is usually natural. Choose your own public words "
+                       "about the work you intend to start; the caller will hear them while you continue the actual task. Leave it empty for "
+                       "quick tasks or when acknowledgment would be unnatural. Use RESPOND for a direct answer. "
+                       "Match the current speaking preferences and avoid claims of completed work.")
+            if not structured:
+                system += " Return TASK alone or TASK | followed by the optional spoken words. For other decisions return only the decision word."
+            base = history[0].get("content", "")
+            marker = "Personality and vocal delivery preferences."
+            if isinstance(base, str) and marker in base:
+                data["speaking_preferences"] = base[base.index(marker):].split("\n\n", 1)[0]
     else:
         data["proposed_response"] = draft
         receipts = [message for message in history[audio_index + 1:] if message.get("role") == "tool"]
@@ -153,14 +182,14 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
             "A brief relevant acknowledgment or progress update may accompany an ongoing addressed task. "
             "A repeated answer is acceptable if it answers a question asked again. Current task receipts "
             "are evidence for this request; earlier conversational replies can be wrong or irrelevant. Choose RETRY when the "
-            "draft echoes speech, answers the wrong turn, or proposes work that does not advance an "
+            "draft echoes speech, repeats its own passage without request, answers the wrong turn, or proposes work that does not advance an "
             "addressed request. Do not infer new tasks from unrelated human dialogue. "
             "Accept a device action only when the evidence establishes an invitation for Phosphor to act. "
             "A draft should not promise a personal or physical action that Phosphor cannot actually perform. "
             "An ongoing side conversation can contain requests between people without asking you to do anything."
         )
         choices = ("ignore", "accept", "retry")
-    if not structured:
+    if not structured and not (task_speech and draft is None):
         system += " Return exactly one decision word: " + ", ".join(choice.upper() for choice in choices) + "."
     return [{"role": "system", "content": system}, {
         "role": "user", "content": json.dumps(data, ensure_ascii=False),

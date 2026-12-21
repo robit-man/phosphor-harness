@@ -280,7 +280,7 @@ def conduct_turn(audio, history, profile, runtime, embed, tools, *, sink=None, f
                 transcript.append(event.as_message())
                 if event.calls:
                     log(event="tool_call", names=[call.name for call in event.calls], fixture=fixture)
-                else:
+                elif event.disposition != "progress":
                     reply = event.text
             elif isinstance(event, NativeToolResult):
                 if event.call.name == "terminal_session" and event.status == "ok" and isinstance(event.data, dict):

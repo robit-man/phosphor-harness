@@ -420,10 +420,16 @@ the playback buffer while the tools continue. The model sees elapsed time and
 actual tool receipt counts since its previous public speech, so it can choose
 when a meaningful update is appropriate. The optional `conversation_update`
 native function exposes the same public speech channel to a tool-oriented model,
-including before it has chosen its next device action. The runtime keeps the latest acoustic
+including before it has chosen its next device action. The native admission decision can also
+include an optional public acknowledgment for an addressed task, rendered after the input commit
+and before the main task decoding starts. The model chooses its words and whether they are warranted.
+The runtime keeps the latest acoustic
 recognition hypothesis alongside the original audio and reviews copied or
 unchanged failed-call drafts against the current task. Duplicate historical
 failure receipts are compacted without removing verified successful effects.
+
+The default conversational prompt asks every personality to end thoughts naturally,
+with specific follow-ups where appropriate, and avoid stock customer-service sign-offs.
 
 The live harness has no aggregate utterance duration cap. The pinned speech
 engine chains successive native generation sessions within one PCM stream. Its

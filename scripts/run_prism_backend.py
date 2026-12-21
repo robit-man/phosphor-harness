@@ -242,6 +242,7 @@ LEGACY_PRISM_DEFAULT = (
 
 
 def compact_live_prompt(instructions):
+    from sophon_harness.conversation_recovery import NATURAL_CONVERSATION_GUIDANCE
     # Migrate only the previously generated default, preserving custom instructions
     # and the separate voice-expression and language controls.
     if instructions.startswith(LEGACY_PRISM_DEFAULT):
@@ -257,7 +258,7 @@ def compact_live_prompt(instructions):
         "Discover further interfaces only when necessary. Keep local inspections within the requested scope. Inspect real results and adapt the approach on failure. "
         "Once the requested outcome is known or verified, speak the result immediately. Extra checks must resolve "
         "a specific remaining requirement. Keep uncertainty explicit and avoid unrelated work. "
-        "Keep private reasoning and tool protocol out of speech.\n\n" + instructions
+        "Keep private reasoning and tool protocol out of speech. " + NATURAL_CONVERSATION_GUIDANCE + "\n\n" + instructions
     )
 
 

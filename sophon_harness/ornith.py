@@ -31,7 +31,7 @@ from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
-from .conversation_recovery import accumulated_reply, copied_caller_reply, control_present, grounded_addressee_evidence
+from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, copied_caller_reply, control_present, grounded_addressee_evidence
 from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, compact_active_turn, estimated_prompt_tokens,
                                  fit_tool_menu, operator_request, recent_tool_names)
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
@@ -58,7 +58,8 @@ _VOICE_GUIDANCE = (
     "sentences are usually enough. Elaborate when the speaker asks for detail. Use earlier turns for continuity "
     "when they are relevant to the latest request. Earlier tasks are history until the speaker asks to continue one. "
     "Use the newest caller words and actual receipts for the active task. Keep setup instructions private. "
-    "Use get_current_time for the current date, time or zone and preserve its verified weekday."
+    "Use get_current_time for the current date, time or zone and preserve its verified weekday. "
+    + NATURAL_CONVERSATION_GUIDANCE
 )
 _ACTION_GUIDANCE = (
     "Use Bash or device tools when they help. Adapt to tool results, verify requested changes and respect permissions. "
@@ -1299,6 +1300,12 @@ class OrnithBackplane:
         )
         field = "adequacy" if review else "intent"
         decisions = ["fulfills_request", "needs_revision"] if review else ["conversation", "requested_words"]
+        task_speech = not review and "task" in choices
+        if task_speech:
+            decisions.append("task")
+            instructions += (" For an addressed task that will require work, choose task. Optionally place a short, "
+                             "natural public acknowledgment in acknowledgment, using the current speaking preferences. "
+                             "An empty acknowledgment is valid. The work will continue immediately afterward. ")
         instructions += (
             "Judge whether the proposed response fulfills the actual request." if review
             else "Identify whether the addressed speaker requests rendering of supplied words or ordinary conversation."
@@ -1311,6 +1318,9 @@ class OrnithBackplane:
             "evidence_kind": {"type": "string", "enum": ["other_address", "side_exchange", "ambient", "engaged", "uncertain"]},
             field: {"type": "string", "enum": decisions},
         }, "required": ["addressee_evidence", "addressee", "invitation", "evidence_kind", field]}
+        if task_speech:
+            schema["properties"]["acknowledgment"] = {"type": "string"}
+            schema["required"].append("acknowledgment")
         message = self._chat(messages, max_tokens=224,
                              chat_template_kwargs={"enable_thinking": True}, reasoning_budget_tokens=64,
                              response_format={"type": "json_schema", "json_schema": {
@@ -1333,6 +1343,8 @@ class OrnithBackplane:
             return "accept" if decision["adequacy"] == "fulfills_request" else "retry"
         if decision["addressee"] != "phosphor":
             return "uncertain"
+        if task_speech and decision["intent"] == "task":
+            return "task", decision.get("acknowledgment", "")
         return "repeat" if decision["intent"] == "requested_words" else "respond"
 
     def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False):

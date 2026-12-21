@@ -878,7 +878,7 @@ class PortalTools:
         for event in runtime.run_committed_turn(
             messages, tools=definitions, dispatch=dispatch, **options,
         ):
-            if isinstance(event, NativeAssistantTurn) and event.text and not event.calls:
+            if isinstance(event, NativeAssistantTurn) and event.text and not event.calls and event.disposition != "progress":
                 settled = True
             yield event
         if settled and (cancelled is None or not cancelled.is_set()):

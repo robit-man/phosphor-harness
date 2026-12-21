@@ -88,6 +88,57 @@ def test_model_selected_public_update_is_spoken_and_never_dispatched_to_device()
     assert dispatched == [inspect_call]
 
 
+def test_model_selected_task_acknowledgment_is_heard_before_main_tool_generation():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+    from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone, NativeToolResult, NativeTurnRuntime
+
+    call = NativeToolCall('read', 'inspect', {})
+    main_started = Event()
+    dispatched = []
+
+    class Backplane:
+        drafts = iter([NativeAssistantTurn('', (call,)), NativeAssistantTurn('The file is present.', ())])
+
+        def classify_conversation(self, messages, choices, **options):
+            return ('task', 'Let me have a look.') if 'task' in choices else 'accept'
+
+        def complete_turn(self, messages, **options):
+            main_started.set()
+            assert 'You have already said this acknowledgment aloud' in messages[0]['content'] or messages[-1]['role'] == 'tool'
+            return next(self.drafts)
+
+    class Speech:
+        def frames(self, text, language, *, cancelled):
+            yield b'\x01\x00'
+
+    def dispatch(selected, cancelled):
+        dispatched.append(selected)
+        return NativeToolResult(selected, 'ok', {'found': True})
+
+    tool = {'type': 'function', 'function': {'name': 'inspect', 'parameters': {'type': 'object'}}}
+    events = NativeTurnRuntime(Backplane(), Speech()).run_committed_turn([{'role': 'user', 'content': ''}],
+        media=SimpleNamespace(transcript_evidence='Check whether the file is present.'), tools=[tool], dispatch=dispatch,
+        conversation_disposition=True)
+    assert next(events) == NativeAssistantTurn('Let me have a look.', (), disposition='progress')
+    assert isinstance(next(events), NativeSpeechFrame)
+    assert isinstance(next(events), NativeSpeechSegmentDone)
+    assert not main_started.is_set() and not dispatched
+    assert list(events)[-2] == NativeAssistantTurn('The file is present.', ())
+    assert dispatched == [call]
+
+
+def test_qwen_admission_returns_only_model_selected_public_words_for_task():
+    from training_suite.models.qwen4_audio_backplane import Qwen4AudioBackplane
+
+    model = Qwen4AudioBackplane.__new__(Qwen4AudioBackplane)
+    outputs = iter(["TASK | I'll see what is running.", "TASK", "RESPOND"])
+    model._conversation_assessment = lambda *_, **__: next(outputs)
+    choices = ("respond", "task", "ignore")
+    for expected in (("task", "I'll see what is running."), ("task", ""), "respond"):
+        assert model.classify_conversation([], choices, cancelled=Event()) == expected
+
+
 def test_nonretryable_failure_requires_a_changed_native_call():
     from types import SimpleNamespace
     from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
@@ -127,6 +178,13 @@ def test_addressee_evidence_requires_a_grounded_quote_and_established_side_excha
     assert not grounded_addressee_evidence("side_exchange", "the earlier appointment", "Move the earlier appointment")
     assert grounded_addressee_evidence("side_exchange", "the earlier appointment", "Move the earlier appointment",
                                        room_context=True)
+
+
+def test_repeated_passage_detection_is_language_content_independent():
+    from sophon_harness.conversation_recovery import repeated_reply_span
+
+    assert repeated_reply_span("The garden looks different in the morning. The garden looks different in the morning.")
+    assert not repeated_reply_span("The garden looks different in the morning. The evening light changes its colors.")
 
 
 def test_qwen_native_addressee_proof_uses_current_audio_and_grounded_text():

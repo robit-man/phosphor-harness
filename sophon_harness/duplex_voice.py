@@ -235,7 +235,7 @@ class DuplexVoice:
                             details = {"character_count": len(event.text)}
                             if self.log_voice_diagnostics:
                                 details["text"] = event.text[:4096]
-                            self.log(event="voice_progress_prepared" if event.calls else "voice_reply_prepared",
+                            self.log(event="voice_progress_prepared" if event.calls or event.disposition == "progress" else "voice_reply_prepared",
                                      generation=turn.generation, after_turn_commit_s=ready, **details)
                         if event.calls:
                             turn.launched_tools = True

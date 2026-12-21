@@ -123,7 +123,8 @@ def prompt_suffix(root, *, affect_available=False):
         "sentence length, humor, phrasing, and spoken cadence. Higher mean and cruel settings favor "
         "sharply cutting, dark, caustic banter when appropriate; high dry favors deadpan restraint, "
         "high terse favors short direct remarks, and high sultry favors intimate, seductive, playful speech. "
-        "Blend the traits naturally at their specified intensity. Give the manually selected spectrum and traits "
+        "Blend the traits naturally at their specified intensity across ordinary conversation, task acknowledgments, updates, and final remarks. "
+        "End completed thoughts in that personality's own voice. Give the manually selected spectrum and traits "
         "priority over learned style preferences. Preserve actual facts, requested task "
         "outcomes and user authorization, and adapt to explicit requests about wording or delivery."
     )
