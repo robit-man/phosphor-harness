@@ -31,7 +31,7 @@ from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
-from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, copied_caller_reply, control_present, grounded_addressee_evidence
+from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, contains_prompt_echo, copied_caller_reply, control_present, grounded_addressee_evidence
 from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, compact_active_turn, estimated_prompt_tokens,
                                  fit_tool_menu, operator_request, recent_tool_names)
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
@@ -878,6 +878,10 @@ class OrnithBackplane:
             evidence = {"valid": False}
         if not evidence["valid"]:
             evidence = self._recover_acoustic_evidence(audio, reason="malformed")
+        elif contains_prompt_echo(evidence["speech_transcript"], MEDIA_SYSTEM_PROMPT, MEDIA_INSTRUCTION):
+            # The transcript is evidence, not a channel for the decoder's own
+            # instructions. Re-read the waveform using the independent format.
+            evidence = self._recover_acoustic_evidence(audio, reason="copied perception instructions")
         elif retry_empty and pcm and not evidence["speech_transcript"]:
             recovered = self._recover_acoustic_evidence(audio, reason="empty transcript")
             if recovered["valid"] and recovered["speech_transcript"]:
@@ -891,11 +895,13 @@ class OrnithBackplane:
     def _recover_acoustic_evidence(self, audio, *, reason):
         logging.getLogger(__name__).info("Retrying acoustic evidence with constrained output (%s)", reason)
         properties = {"speech_transcript": {"type": "string"}, "audio_observation": {"type": "string"}}
+        guidance = ("Transcribe only audible speech verbatim. Preserve commands and questions. "
+                    "Leave the transcript empty when no words are intelligible. Describe non-speech sounds separately.")
+        request = "Return the observed audio as JSON."
         try:
             message = self._chat([
-                {"role": "system", "content": "Transcribe only audible speech verbatim. Preserve commands and questions. "
-                 "Leave the transcript empty when no words are intelligible. Describe only non-speech sounds separately."},
-                {"role": "user", "content": [audio, {"type": "text", "text": "Return the observed audio as JSON."}]},
+                {"role": "system", "content": guidance},
+                {"role": "user", "content": [audio, {"type": "text", "text": request}]},
             ], max_tokens=256, repeat_penalty=1.1, cache_prompt=False, response_format={
                 "type": "json_schema", "json_schema": {"name": "acoustic_evidence", "strict": True, "schema": {
                     "type": "object", "additionalProperties": False, "properties": properties,
@@ -906,6 +912,8 @@ class OrnithBackplane:
         except ValueError:
             return {"valid": False}
         if set(result) != set(properties) or any(not isinstance(value, str) for value in result.values()):
+            return {"valid": False}
+        if contains_prompt_echo(result["speech_transcript"], guidance, request):
             return {"valid": False}
         return parse_tagged_audio_evidence("".join(f"<{name}>{result[name]}</{name}>" for name in properties))
 

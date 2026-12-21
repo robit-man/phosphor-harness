@@ -24,6 +24,15 @@ def _words(value):
     return "".join(char if char.isalnum() else " " for char in clean).split()
 
 
+def contains_prompt_echo(text, *instructions):
+    """Identify extended verbatim instruction fragments in a generated observation."""
+    words = _words(text)
+    return any(
+        SequenceMatcher(None, words, _words(prompt), autojunk=False).find_longest_match().size >= 10
+        for prompt in instructions
+    )
+
+
 def copied_caller_reply(reply, caller):
     """Detect a draft largely composed of the caller's words."""
     request, draft = _words(caller), _words(reply)

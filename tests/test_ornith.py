@@ -622,6 +622,21 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(requests[1]["response_format"]["type"], "json_schema")
         self.assertTrue(all("tools" not in request and not request["cache_prompt"] for request in requests))
 
+    def test_transcript_that_copies_perception_instructions_is_recognized_again(self):
+        import re
+        from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION
+
+        leaked = re.sub(r"<[^>]+>", " ", MEDIA_INSTRUCTION)
+        replies = iter([
+            completion(content=f"<speech_transcript>Do you hear the rain? {leaked}</speech_transcript>"
+                               "<audio_observation></audio_observation>"),
+            completion(content='{"speech_transcript":"Do you hear the rain?","audio_observation":""}'),
+        ])
+        with OrnithBackplane("http://127.0.0.1", "ornith",
+                             transport=httpx.MockTransport(lambda request: next(replies))) as model:
+            evidence = model._recognize(b"\x01\x00")
+        self.assertEqual(evidence["speech_transcript"], "Do you hear the rain?")
+
     def test_empty_transcript_can_recover_with_acoustic_only_retry(self):
         requests = []
         responses = iter([

@@ -22,6 +22,8 @@ class AcousticReference:
         self.python = python
         self.language = language
         self.process = None
+        self.ready = False
+        self.started = 0.0
         self.lock = Lock()
         atexit.register(self.close)
 
@@ -35,20 +37,32 @@ class AcousticReference:
         except (ValueError, OSError):
             return None
 
-    def start(self):
+    def start(self, wait=30):
         if self.process is not None and self.process.poll() is None:
-            return True
-        try:
-            environment = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
-            for key in ("PYTHONPATH", "PYTHONNOUSERSITE", "VIRTUAL_ENV"):
-                environment.pop(key, None)
-            self.process = subprocess.Popen(
-                [self.python, str(Path(__file__).resolve()), "--worker", str(self.model), "--language", self.language],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=environment,
-            )
-            ready = self._read(5)
-            if isinstance(ready, dict) and ready.get("ready") is True:
+            if self.ready:
                 return True
+            if time.monotonic() - self.started > 90:
+                self.close()
+        else:
+            self.close()
+        try:
+            if self.process is None:
+                environment = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+                for key in ("PYTHONPATH", "PYTHONNOUSERSITE", "VIRTUAL_ENV"):
+                    environment.pop(key, None)
+                self.process = subprocess.Popen(
+                    [self.python, str(Path(__file__).resolve()), "--worker", str(self.model), "--language", self.language],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=environment,
+                )
+                self.started = time.monotonic()
+            ready = self._read(wait)
+            if isinstance(ready, dict) and ready.get("ready") is True:
+                self.ready = True
+                return True
+            # A cold CPU recognizer can take longer than the startup wait on
+            # a busy machine. Leave the worker loading and check it next turn.
+            if self.process.poll() is None:
+                return False
         except OSError:
             pass
         self.close()
@@ -56,6 +70,7 @@ class AcousticReference:
 
     def close(self):
         process, self.process = self.process, None
+        self.ready = False
         if process is None:
             return
         if process.poll() is None:
@@ -74,7 +89,7 @@ class AcousticReference:
         if cancelled.is_set() or not self.lock.acquire(blocking=False):
             return None
         try:
-            if not self.start():
+            if not self.start(wait=0.2):
                 return None
             with TemporaryDirectory(prefix="phosphor-acoustic-reference-") as temporary:
                 path = Path(temporary) / "input.pcm"
@@ -83,7 +98,8 @@ class AcousticReference:
                 assert process is not None and process.stdin is not None
                 process.stdin.write((json.dumps({"pcm": str(path)}) + "\n").encode())
                 process.stdin.flush()
-                reply = self._read(4)
+                seconds = len(pcm) / 32000
+                reply = self._read(max(4, min(30, 2 + seconds)))
                 if not isinstance(reply, dict):
                     self.close()
                     return None
@@ -137,8 +153,7 @@ def install_acoustic_reference(profile):
 
     reference = AcousticReference(model, os.environ.get("PHOSPHOR_PRISM_REFERENCE_PYTHON", "/usr/bin/python3"), language)
     if not reference.start():
-        print("Prism: optional CPU acoustic reference unavailable; using native audio.", file=sys.stderr, flush=True)
-        return
+        print("Prism: CPU acoustic reference is not ready; will retry on later turns.", file=sys.stderr, flush=True)
     original_load = sophon_native_server.load_acoustic_stack
 
     def load_with_reference(*args, **kwargs):
@@ -153,8 +168,8 @@ def install_acoustic_reference(profile):
             if text and not cancelled.is_set():
                 media.transcript_evidence = text
                 media.user_text = text
-                print(json.dumps({"type": "trace.acoustic.reference", "elapsed_s": round(time.monotonic()-started, 3),
-                                  "available": True}), flush=True)
+            print(json.dumps({"type": "trace.acoustic.reference", "elapsed_s": round(time.monotonic()-started, 3),
+                              "available": bool(text), "worker_ready": reference.ready}), flush=True)
             return media
 
         return backplane, embed_with_reference, {**metadata, "acoustic_reference": "cpu"}
