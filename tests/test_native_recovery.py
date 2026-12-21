@@ -50,6 +50,44 @@ def test_native_task_progress_drains_before_tool_result_and_context_tracks_wait(
     assert [event.text for event in rest if isinstance(event, NativeAssistantTurn)] == ['', 'Both files have been inspected.']
 
 
+def test_model_selected_public_update_is_spoken_and_never_dispatched_to_device():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+    from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone, NativeToolResult, NativeTurnRuntime
+
+    update = NativeToolCall('voice', 'conversation_update', {'text': 'I will check the actual state.'})
+    inspect_call = NativeToolCall('read', 'inspect', {})
+    dispatched = []
+
+    class Backplane:
+        drafts = iter([NativeAssistantTurn('', (update, inspect_call)), NativeAssistantTurn('The state is ready.', ())])
+
+        def classify_conversation(self, messages, choices, **options):
+            return 'respond' if 'respond' in choices else 'accept'
+
+        def complete_turn(self, messages, **options):
+            assert any(tool['function']['name'] == 'conversation_update' for tool in options['tools'])
+            return next(self.drafts)
+
+    class Speech:
+        def frames(self, text, language, *, cancelled):
+            yield b'\x01\x00'
+
+    def dispatch(call, cancelled):
+        dispatched.append(call)
+        return NativeToolResult(call, 'ok', {'ready': True})
+
+    tool = {'type': 'function', 'function': {'name': 'inspect', 'parameters': {'type': 'object'}}}
+    events = list(NativeTurnRuntime(Backplane(), Speech()).run_committed_turn([{'role': 'user', 'content': ''}],
+        media=SimpleNamespace(transcript_evidence='Inspect the state.'), tools=[tool], dispatch=dispatch,
+        conversation_disposition=True))
+    assert events[0].text == update.arguments['text']
+    assert isinstance(events[1], NativeSpeechFrame)
+    assert isinstance(events[2], NativeSpeechSegmentDone)
+    assert events[3] == NativeToolResult(update, 'ok', {'speech_rendered': True})
+    assert dispatched == [inspect_call]
+
+
 def test_nonretryable_failure_requires_a_changed_native_call():
     from types import SimpleNamespace
     from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall

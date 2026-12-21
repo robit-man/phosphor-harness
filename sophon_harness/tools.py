@@ -142,6 +142,9 @@ def requested_tools(definitions, request_text):
 def active_tools(definitions, messages, audio_index, *, explicitly_requested=(), initial_core=CORE_TOOLS):
     """Retain exact typed schemas revealed during the current committed turn."""
     chosen = set(initial_core)
+    # The live runtime supplies this optional public speech channel only for
+    # addressed voice sessions. Keep it available across tool discovery rounds.
+    chosen.add("conversation_update")
     chosen.update(explicitly_requested)
     unavailable = set()
     for message in current_turn(messages, audio_index):

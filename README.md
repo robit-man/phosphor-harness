@@ -418,7 +418,9 @@ speech alongside its own tool calls. The runtime dispatches the calls while the
 selected Talker renders the public words. Finished progress segments release
 the playback buffer while the tools continue. The model sees elapsed time and
 actual tool receipt counts since its previous public speech, so it can choose
-when a meaningful update is appropriate. The runtime keeps the latest acoustic
+when a meaningful update is appropriate. The optional `conversation_update`
+native function exposes the same public speech channel to a tool-oriented model,
+including before it has chosen its next device action. The runtime keeps the latest acoustic
 recognition hypothesis alongside the original audio and reviews copied or
 unchanged failed-call drafts against the current task. Duplicate historical
 failure receipts are compacted without removing verified successful effects.

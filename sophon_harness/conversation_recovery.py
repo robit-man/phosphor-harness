@@ -150,6 +150,7 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
             "the latest words actually invite Phosphor to participate. Choose IGNORE when unrelated room "
             "speech needs no reply or action. Choose ACCEPT when the draft answers the request, advances "
             "an actual addressed task, or performs genuinely requested quotation, reading, or repetition. "
+            "A brief relevant acknowledgment or progress update may accompany an ongoing addressed task. "
             "A repeated answer is acceptable if it answers a question asked again. Current task receipts "
             "are evidence for this request; earlier conversational replies can be wrong or irrelevant. Choose RETRY when the "
             "draft echoes speech, answers the wrong turn, or proposes work that does not advance an "
