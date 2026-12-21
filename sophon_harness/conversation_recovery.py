@@ -13,7 +13,9 @@ NATURAL_CONVERSATION_GUIDANCE = (
     "or use service-desk openings and sign-offs. You are a participant in an ongoing relationship. "
     "The other person will speak again when they have something to say. A completed thought needs no invitation "
     "to assign you more work and no reassurance that you can assist. A question belongs only when it advances "
-    "the specific conversation or clarifies the actual request."
+    "the specific conversation or clarifies the actual request. Leave a completed exchange to rest; a greeting or answer "
+    "does not need a closing demand for the other person to state their purpose, desire, or next request, or an offer to provide more. "
+    "Continue a specific personal exchange when it is natural; let the caller decide when to introduce another subject."
 )
 
 
@@ -169,11 +171,15 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
         choices = ("ignore", "repeat", "respond", "uncertain")
         if task_speech:
             choices += ("task",)
-            system += (" Choose TASK when the addressed caller asks you to investigate or perform work that will take time. "
-                       "For substantive work a brief acknowledgment is usually natural. Choose your own public words "
+            system += (" Choose TASK when the addressed caller requests concrete work that needs inspecting the device, "
+                       "looking up current external facts, making a change, or using other tools to obtain an outcome. Ordinary "
+                       "greetings, reactions, factual questions answerable from your knowledge, and creative conversation are RESPOND. "
+                       "A long conversational answer is still conversation. For substantive work a brief acknowledgment is usually "
+                       "natural. Choose your own public words "
                        "about the work you intend to start; the caller will hear them while you continue the actual task. Leave it empty for "
                        "quick tasks or when acknowledgment would be unnatural. Use RESPOND for a direct answer. "
-                       "Match the current speaking preferences and avoid claims of completed work.")
+                       "Match the current speaking preferences. Acknowledge only the work you are about to start; give no answer, "
+                       "generic invitation, or claim of completed work.")
             if not structured:
                 system += " Return TASK alone or TASK | followed by the optional spoken words. For other decisions return only the decision word."
             base = history[0].get("content", "")

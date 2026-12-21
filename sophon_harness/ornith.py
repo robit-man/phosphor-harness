@@ -1312,9 +1312,10 @@ class OrnithBackplane:
         task_speech = not review and "task" in choices
         if task_speech:
             decisions.append("task")
-            instructions += (" For an addressed task that will require work, choose task. Optionally place a short, "
-                             "natural public acknowledgment in acknowledgment, using the current speaking preferences. "
-                             "An empty acknowledgment is valid. The work will continue immediately afterward. ")
+            instructions += (" Choose task only for concrete work requiring actual tools or investigation. A greeting, "
+                             "conversation, known factual answer, or creative answer is conversation. Optionally place a short, "
+                             "natural acknowledgment of the work about to begin in acknowledgment. Leave it empty when "
+                             "unnecessary. Do not answer the request or invite another task in the acknowledgment. ")
         instructions += (
             "Judge whether the proposed response fulfills the actual request." if review
             else "Identify whether the addressed speaker requests rendering of supplied words or ordinary conversation."
@@ -1379,7 +1380,7 @@ class OrnithBackplane:
         system, user = messages
         prompt = [{**system, "content": system["content"] + " Return the speech act as JSON."}, user]
         schema = {"type": "object", "additionalProperties": False, "properties": {
-            "act": {"type": "string", "enum": ["solicit_work", "conversational"]},
+            "act": {"type": "string", "enum": ["solicit_work", "new_agenda", "conversational"]},
         }, "required": ["act"]}
         message = self._chat(prompt, max_tokens=max_new_tokens,
                              chat_template_kwargs={"enable_thinking": False}, temperature=0.0,

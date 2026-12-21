@@ -134,7 +134,7 @@ def test_native_public_style_review_preserves_answer_and_requested_words():
             self.reviews += 1
             closing = json.loads(messages[-1]['content'])['closing_sentence']
             assert closing == ('What can I do for you?' if self.reviews == 1 else 'The result is ready.')
-            return 'solicit_work' if self.reviews == 1 else 'conversational'
+            return 'new_agenda' if self.reviews == 1 else 'conversational'
 
     for intent, expected, reviews in [('respond', 'The result is ready.', 2),
                                      ('repeat', 'The result is ready. What can I do for you?', 0)]:
