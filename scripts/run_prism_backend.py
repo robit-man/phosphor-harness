@@ -146,8 +146,62 @@ def run_with_language_guidance(profile_path, performance, native_args, runner=la
         alternate.unlink(missing_ok=True)
 
 
+def canonicalize_delivery(text, *, allow_affect, styles, grades):
+    """Translate leading affect metadata into the pinned speech protocol.
+
+    Models can emit delivery directives using either the bracket control or a
+    span wrapper, like other speech controls. Preserve every speakable part.
+    Unknown or unsupported affect metadata yields neutral speech.
+    """
+    if not isinstance(text, str):
+        return text
+    remaining = text.lstrip()
+    if not remaining.startswith(("[affect=", "<affect=")):
+        return text
+    selected = None
+    wrapped = False
+    while remaining.startswith(("[affect=", "<affect=")):
+        xml = remaining[0] == "<"
+        end = remaining.find(">" if xml else "]", len("<affect="), 80)
+        if end < 0:
+            break
+        directive = remaining[len("<affect="):end]
+        style, separator, grade = directive.partition(":")
+        if selected is None and separator and style in styles and grade in grades:
+            selected = (style, grade)
+        wrapped |= xml
+        remaining = remaining[end + 1:].lstrip()
+    # A closing span is metadata only when an opening affect wrapper occurred.
+    if wrapped and remaining.rstrip().endswith("</affect>"):
+        remaining = remaining.rstrip()[:-len("</affect>")].rstrip()
+    if not remaining.strip():
+        return text
+    if selected is not None and allow_affect:
+        return f"[affect={selected[0]}:{selected[1]}] {remaining}"
+    return remaining
+
+
+def install_delivery_normalizer():
+    """Keep the pinned Talker's strict validator after protocol normalization."""
+    try:
+        from training_suite.sophon_affect import STYLES, GRADES
+        from training_suite.sophon_speech import SophonSpeech
+    except ImportError:
+        # Pre-affect native servers have no equivalent delivery protocol.
+        return
+    prepare = SophonSpeech._prepare_text
+
+    def prepare_delivery(self, text, language):
+        normalized = canonicalize_delivery(text, allow_affect=self.allow_affect and language == "en",
+                                           styles=STYLES, grades=GRADES)
+        return prepare(self, normalized, language)
+
+    SophonSpeech._prepare_text = prepare_delivery
+
+
 def main():
     if sys.argv[1:2] == ["--_native"]:
+        install_delivery_normalizer()
         from training_suite.sophon_native_server import add_arguments, run_cli
         parser = argparse.ArgumentParser(description="Pinned Prism acoustic server")
         add_arguments(parser)

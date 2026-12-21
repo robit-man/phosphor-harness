@@ -139,3 +139,21 @@ def test_configured_speech_language_guidance_does_not_change_profile_or_other_fi
     assert run_with_language_guidance(path, "balanced", ["--port", "19695"], runner) == 0
     assert not calls[0].exists()
     assert json.loads(path.read_text()) == profile
+
+
+def test_delivery_protocol_uses_one_valid_affect_and_preserves_spoken_words():
+    from scripts.run_prism_backend import canonicalize_delivery
+
+    def normalize(text, enabled=True):
+        return canonicalize_delivery(text, allow_affect=enabled,
+                                     styles={"joy", "fear", "sadness"}, grades={"light", "strong"})
+
+    words = "The rain has stopped. <strong>Open the window.</strong>"
+    assert normalize(f"<affect=joy:light>{words}</affect>") == f"[affect=joy:light] {words}"
+    assert normalize(f"[affect=fear:strong] {words}") == f"[affect=fear:strong] {words}"
+    assert normalize(f"[affect=fear:strong] {words}", enabled=False) == words
+    assert normalize(f"<affect=unknown:strong>{words}</affect>") == words
+    assert normalize(f"[affect=joy:extreme] {words}") == words
+    assert normalize(f"[affect=joy:light] [affect=sadness:light] {words}") == f"[affect=joy:light] {words}"
+    assert normalize(words) == words
+    assert normalize("Read [affect=joy:light] from the instructions.") == "Read [affect=joy:light] from the instructions."
