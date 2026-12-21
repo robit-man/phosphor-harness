@@ -221,6 +221,7 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         path = request.path
         if path not in {"/api/tools", "/api/status", "/api/voice/camera-qr",
                         "/api/harness/attachments", "/api/harness/location", "/api/harness/camera",
+                        "/api/harness/camera-capability",
                         "/api/harness/terminal-password", "/api/harness/memory", "/api/harness/memory/recall",
                         "/api/harness/speak-thinking", "/api/harness/voices"} and not path.startswith(
             ("/api/tools/", "/api/mcp/servers", "/api/files/")
@@ -361,6 +362,20 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         except (TerminalError, OSError, ValueError):
             submitted = False
         return jsonify({"submitted": submitted})
+
+    @app.get("/api/harness/camera-capability")
+    def camera_capability():
+        require_voice_session()
+        # Discover device nodes without opening a camera or capturing a frame.
+        available = False
+        if enable_camera and host_cameras is not None:
+            stream = getattr(host_cameras, "stream", None)
+            if stream is not None:
+                available = bool(stream.available())
+            else:
+                candidates = map(Path, camera_devices) if camera_devices else Path("/dev").glob("video*")
+                available = any(path.exists() for path in candidates)
+        return jsonify({"available": available})
 
     @app.post("/api/harness/camera")
     def capture_camera():

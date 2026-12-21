@@ -64,10 +64,10 @@ def validated_prism(url, token_file, silence_ms=512, prebuffer_ms=0):
     return {"url": url, "token_file": str(path), "silence_ms": silence_ms, "prebuffer_ms": prebuffer_ms}
 
 
-def systemctl(*args):
+def systemctl(*args, timeout=30):
     result = subprocess.run(
         ["systemctl", "--user", "--no-pager", *args],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=timeout,
     )
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "The service command failed.")
@@ -202,6 +202,12 @@ Categories=Utility;
         installed["sources"] = str(sources)
     write_file(root / "installed.json", json.dumps(installed) + "\n")
     if previous_version and previous_version != version:
+        managed = read_json(root / "state/managed-prism-backend.json", {})
+        if managed.get("portal_service") == "phosphor-prism-portal.service":
+            systemctl("try-restart", "phosphor-prism-portal.service")
+        if (managed.get("runtime_managed") is True
+                and managed.get("service") == "phosphor-prism-backend.service"):
+            systemctl("try-restart", "phosphor-prism-backend.service", timeout=120)
         if __package__:
             from .tray_reload import reload_running_trays
         else:

@@ -1,0 +1,170 @@
+"""Optional CPU speech-recognition evidence for the native acoustic turn."""
+from __future__ import annotations
+
+import argparse
+import atexit
+import json
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Lock
+import time
+
+
+class AcousticReference:
+    """Keep the optional recognizer isolated from the native CUDA environment."""
+
+    def __init__(self, model: Path, python: str, language: str):
+        self.model = model
+        self.python = python
+        self.language = language
+        self.process = None
+        self.lock = Lock()
+        atexit.register(self.close)
+
+    def _read(self, timeout):
+        if self.process is None or self.process.stdout is None:
+            return None
+        if not select.select([self.process.stdout], [], [], timeout)[0]:
+            return None
+        try:
+            return json.loads(self.process.stdout.readline())
+        except (ValueError, OSError):
+            return None
+
+    def start(self):
+        if self.process is not None and self.process.poll() is None:
+            return True
+        try:
+            environment = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+            for key in ("PYTHONPATH", "PYTHONNOUSERSITE", "VIRTUAL_ENV"):
+                environment.pop(key, None)
+            self.process = subprocess.Popen(
+                [self.python, str(Path(__file__).resolve()), "--worker", str(self.model), "--language", self.language],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=environment,
+            )
+            ready = self._read(5)
+            if isinstance(ready, dict) and ready.get("ready") is True:
+                return True
+        except OSError:
+            pass
+        self.close()
+        return False
+
+    def close(self):
+        process, self.process = self.process, None
+        if process is None:
+            return
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if process.stdin is not None:
+            process.stdin.close()
+        if process.stdout is not None:
+            process.stdout.close()
+
+    def recognize(self, pcm, cancelled):
+        if cancelled.is_set() or not self.lock.acquire(blocking=False):
+            return None
+        try:
+            if not self.start():
+                return None
+            with TemporaryDirectory(prefix="phosphor-acoustic-reference-") as temporary:
+                path = Path(temporary) / "input.pcm"
+                path.write_bytes(pcm)
+                process = self.process
+                assert process is not None and process.stdin is not None
+                process.stdin.write((json.dumps({"pcm": str(path)}) + "\n").encode())
+                process.stdin.flush()
+                reply = self._read(4)
+                if not isinstance(reply, dict):
+                    self.close()
+                    return None
+                text = reply.get("text")
+                if cancelled.is_set() or not isinstance(text, str) or not text.strip():
+                    return None
+                return text.strip()[:4096]
+        except (OSError, ValueError):
+            self.close()
+            return None
+        finally:
+            self.lock.release()
+
+
+def worker(model, language):
+    import numpy as np
+    from faster_whisper import WhisperModel
+
+    recognizer = WhisperModel(str(model), device="cpu", compute_type="int8", cpu_threads=4,
+                              local_files_only=True)
+    print(json.dumps({"ready": True}), flush=True)
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+            path = Path(request["pcm"])
+            raw = path.read_bytes()
+            if not raw or len(raw) % 2 or len(raw) > 2 * 1024 * 1024:
+                raise ValueError("invalid acoustic input")
+            audio = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
+            segments, _ = recognizer.transcribe(audio, language=language, beam_size=1,
+                                                vad_filter=False, condition_on_previous_text=False)
+            segments = list(segments)
+            # Do not promote an uncertain or speech-free hypothesis into evidence.
+            words = [segment.text.strip() for segment in segments
+                     if segment.avg_logprob >= -1.2 and segment.no_speech_prob <= .6]
+            print(json.dumps({"text": " ".join(words)}, ensure_ascii=False), flush=True)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            print(json.dumps({"error": type(error).__name__}), flush=True)
+
+
+def install_acoustic_reference(profile):
+    model_path = os.environ.get("PHOSPHOR_PRISM_REFERENCE_MODEL")
+    if not model_path:
+        return
+    model = Path(model_path)
+    language = profile.get("language", "en")
+    if not model.is_dir() or language not in {"en", "ja", "zh"}:
+        print("Prism: acoustic reference model or language unavailable; using native audio.", file=sys.stderr, flush=True)
+        return
+    from training_suite import sophon_native_server
+
+    reference = AcousticReference(model, os.environ.get("PHOSPHOR_PRISM_REFERENCE_PYTHON", "/usr/bin/python3"), language)
+    if not reference.start():
+        print("Prism: optional CPU acoustic reference unavailable; using native audio.", file=sys.stderr, flush=True)
+        return
+    original_load = sophon_native_server.load_acoustic_stack
+
+    def load_with_reference(*args, **kwargs):
+        backplane, embed, metadata = original_load(*args, **kwargs)
+
+        def embed_with_reference(pcm, cancelled):
+            media = embed(pcm, cancelled)
+            if media is None or cancelled.is_set():
+                return media
+            started = time.monotonic()
+            text = reference.recognize(pcm, cancelled)
+            if text and not cancelled.is_set():
+                media.transcript_evidence = text
+                media.user_text = text
+                print(json.dumps({"type": "trace.acoustic.reference", "elapsed_s": round(time.monotonic()-started, 3),
+                                  "available": True}), flush=True)
+            return media
+
+        return backplane, embed_with_reference, {**metadata, "acoustic_reference": "cpu"}
+
+    sophon_native_server.load_acoustic_stack = load_with_reference
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--language", required=True)
+    args = parser.parse_args()
+    worker(args.worker, args.language)

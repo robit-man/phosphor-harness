@@ -199,13 +199,47 @@ def install_delivery_normalizer():
     SophonSpeech._prepare_text = prepare_delivery
 
 
+def compact_live_prompt(instructions):
+    return (
+        "Participate naturally in the live conversation. The current audio is the speaker's latest request. "
+        "Use earlier turns for continuity. Answer ordinary questions directly in one short sentence or two; expand when the request needs detail. "
+        "For work or current facts, "
+        "choose the relevant tools, discover typed capabilities as needed, and use actual results to verify progress. "
+        "When a route fails, inspect the reported cause and select a relevant alternative. "
+        "When recognition evidence accompanies the same audio, consider it alongside the original sound. "
+        "Use current visual evidence only for requests about the physical scene. Speak the answer naturally and "
+        "concisely, keeping private reasoning and tool protocol out of speech.\n\n" + instructions
+    )
+
+
+def install_compact_voice_context():
+    from functools import partial
+    try:
+        from sophon_harness import tools
+        from training_suite import sophon_harness_session
+    except ImportError:
+        return
+
+    tools.active_tools = partial(tools.active_tools, initial_core=tools.PRISM_CORE_TOOLS)
+    sophon_harness_session.phosphor_live_prompt = compact_live_prompt
+
+
 def main():
     if sys.argv[1:2] == ["--_native"]:
         install_delivery_normalizer()
         from training_suite.sophon_native_server import add_arguments, run_cli
         parser = argparse.ArgumentParser(description="Pinned Prism acoustic server")
         add_arguments(parser)
-        run_cli(parser.parse_args(sys.argv[2:]))
+        native = parser.parse_args(sys.argv[2:])
+        profile = json.loads(Path(native.profile).read_text(encoding="utf-8"))
+        if profile.get("phosphor_harness"):
+            install_compact_voice_context()
+            if __package__:
+                from .prism_acoustic_reference import install_acoustic_reference
+            else:
+                from prism_acoustic_reference import install_acoustic_reference
+            install_acoustic_reference(profile)
+        run_cli(native)
         return 0
 
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)

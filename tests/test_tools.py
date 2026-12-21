@@ -297,3 +297,29 @@ class ToolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_unavailable_camera_receipt_removes_the_capability_for_current_turn():
+    from sophon_harness.tools import PortalTools, active_tools
+
+    tools = object.__new__(PortalTools)
+    tools._definitions = {"request_camera_view": definition("request_camera_view"), "shell": definition("shell")}
+    receipt = tools.failure_receipt("request_camera_view", {"ok": False, "error": "camera_unavailable"})
+    assert receipt["capability_unavailable"] is True
+    messages = [{"role": "user", "content": "A request"}, {"role": "tool", "name": "request_camera_view",
+                 "content": json.dumps({"status": "error", "data": receipt})}]
+    catalog = list(tools._definitions.values())
+    assert active_tools(catalog, messages, None) == [definition("shell")]
+    assert active_tools(catalog, [{"role": "user", "content": "A new turn"}], None) == catalog
+
+
+def test_compact_prism_menu_keeps_native_discovery_and_revealed_capabilities():
+    from sophon_harness.tools import PRISM_CORE_TOOLS, active_tools
+
+    catalog = [definition(name) for name in ("shell", "tool_search", "computer", "workspace_file")]
+    initial = active_tools(catalog, [], None, initial_core=PRISM_CORE_TOOLS)
+    assert [tool["function"]["name"] for tool in initial] == ["shell", "tool_search", "computer"]
+    receipt = {"role": "tool", "name": "tool_search", "content": json.dumps({"status": "ok", "data": {
+        "allowlisted_only": True, "available_tools": ["workspace_file"]}})}
+    assert active_tools(catalog, [{"role": "user", "content": "Task"}, receipt], None,
+                        initial_core=PRISM_CORE_TOOLS) == catalog

@@ -40,6 +40,12 @@ CORE_TOOLS = (
     "browser_interact", "scan_bluetooth_devices", FOLLOW_LINK,
     THINKING_TOOL, "computer", "desktop_controls", "workspace_file", "file_locations", TURN_AUDIO_OBSERVATION,
 )
+# Native Prism has expensive audio-prefill and host expert decode. Keep the common
+# direct capabilities visible; the typed discovery gateway exposes the full catalog.
+PRISM_CORE_TOOLS = (
+    "shell", "tool_search", "get_current_time", "get_user_location", "safe_math_eval",
+    "web_search", "web_fetch", "browser_interact", "computer", "request_camera_view",
+)
 # None leaves native tool use unbounded: a turn ends when the model answers or is cancelled.
 VOICE_TOOL_ROUNDS = None
 FILE_TOOL_ROUNDS = None
@@ -131,9 +137,9 @@ def requested_tools(definitions, request_text):
     return names
 
 
-def active_tools(definitions, messages, audio_index, *, explicitly_requested=()):
+def active_tools(definitions, messages, audio_index, *, explicitly_requested=(), initial_core=CORE_TOOLS):
     """Retain exact typed schemas revealed during the current committed turn."""
-    chosen = set(CORE_TOOLS)
+    chosen = set(initial_core)
     chosen.update(explicitly_requested)
     unavailable = set()
     for message in current_turn(messages, audio_index):
@@ -149,6 +155,8 @@ def active_tools(definitions, messages, audio_index, *, explicitly_requested=())
         if isinstance(data, dict):
             if message.get("name") == "tool_search" and data.get("allowlisted_only") is True:
                 chosen.update(name for name in data.get("available_tools", []) if isinstance(name, str))
+            if envelope.get("status") == "error" and data.get("capability_unavailable") is True:
+                unavailable.add(message.get("name"))
             if envelope.get("status") == "error" and data.get("retry_mode") == "change_capability":
                 chosen.update(name for name in data.get("alternative_tools", []) if isinstance(name, str))
                 if message.get("name") in _FOREGROUND_TOOLS and data.get("error") == _FOREGROUND_UNAVAILABLE:
@@ -349,7 +357,10 @@ class PortalTools:
                     "Run a Bash command on this device. Compose installed commands and read their output. "
                     "A receipt includes the working directory, exit status, stdout, and stderr. "
                     "With mutate_filesystem, include mutation_paths for the files or directories you expect to change. "
-                    "Use a read-only command for inspection or verification."
+                    "Use a concise read-only command for inspection or verification. For availability checks, "
+                    "inspect existing executable or package metadata. Commands that download or install packages "
+                    "establish a new capability and require a corresponding request, so avoid them for inventory alone. "
+                    "Use the result to close the request or choose the next genuinely necessary check."
                 )}}
             tools[name] = definition
         if "tool_search" not in tools:
@@ -491,6 +502,14 @@ class PortalTools:
         except (httpx.HTTPError, ValueError):
             return False
         return value.get("submitted") is True
+
+    def camera_available(self):
+        try:
+            value = self._request("GET", "/api/harness/camera-capability", timeout=2).get("available")
+            return value if isinstance(value, bool) else None
+        except (httpx.HTTPError, ValueError):
+            # An earlier portal may lack capability reporting.
+            return None
 
     def _camera_result(self, call, observe, question, cancelled):
         from training_suite.sophon_runtime import NativeToolResult
@@ -647,6 +666,10 @@ class PortalTools:
         if result.get("ok") is not False and not result.get("error"):
             return None
         error = result.get("error")
+        if name == "request_camera_view" and error in {
+            "camera_disabled", "camera_unavailable", "camera_requires_visual_session",
+        }:
+            result["capability_unavailable"] = True
         alternatives = result.get("alternative_tools")
         if not isinstance(alternatives, list):
             alternatives = []
@@ -719,7 +742,25 @@ class PortalTools:
         observe = getattr(runtime.backplane, "observe_camera", None)
         media = options.get("media")
         cancelled = options.get("cancelled")
+        evidence = getattr(media, "transcript_evidence", None)
+        if isinstance(evidence, str) and evidence.strip() and messages[-1].get("role") == "user":
+            *history, user = messages
+            if isinstance(user.get("content"), str):
+                # The real projected audio remains attached to this message.
+                # Label the machine transcription as supporting evidence, not a second user instruction.
+                reference = json.dumps(evidence.strip(), ensure_ascii=False)
+                messages = [*history, {**user, "content": (
+                    f"{user['content']}\nSpeech recognition hypothesis for this audio (may be imperfect): {reference}"
+                ).strip()}]
         definitions = self.definitions
+        camera_exposed = any(item["function"]["name"] == "request_camera_view" for item in definitions)
+        camera_unavailable = camera_exposed and (observe is None or self.camera_available() is False)
+        if camera_unavailable:
+            definitions = [item for item in definitions if item["function"]["name"] != "request_camera_view"]
+            if messages and messages[0].get("role") == "system":
+                system, *history = messages
+                capability = "There is no available physical camera for this voice turn. Screen tools remain available when exposed."
+                messages = [{**system, "content": f"{system['content']}\n\n{capability}"}, *history]
         if hasattr(media, "audio_observation"):
             definitions = [*definitions, TURN_AUDIO_TOOL]
         browser_learning = BrowserLearningTurn(self._browser, self.skills)
@@ -777,6 +818,9 @@ class PortalTools:
                 return self._camera_result(call, observe, lambda: request, cancelled)
             result = self.dispatch(call, cancelled, learning=browser_learning)
             if result.status == "ok" and isinstance(result.data, dict):
+                if camera_unavailable and call.name == "tool_search" and isinstance(result.data.get("available_tools"), list):
+                    names = [name for name in result.data["available_tools"] if name != "request_camera_view"]
+                    result = NativeToolResult(call, result.status, {**result.data, "available_tools": names})
                 remember_observed_urls(call.name, result.data)
             return result
 

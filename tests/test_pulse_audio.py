@@ -106,3 +106,28 @@ def test_wireless_playback_has_reserve_without_changing_wired_latency():
 
     assert playback_latency_ms("bluez_output.12_34_56_78_90_00.1") == 160
     assert playback_latency_ms("alsa_output.pci.analog-stereo") == 40
+
+
+def test_wireless_preparation_sends_only_pcm_silence_and_closes_on_cancel():
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+    from sophon_harness.pulse_audio import prepare_wireless_output
+
+    async def check():
+        process = Mock()
+        process.returncode = None
+        process.stdin.drain = AsyncMock()
+        process.wait = AsyncMock(return_value=0)
+        reports = []
+        with patch("sophon_harness.pulse_audio.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)) as launch:
+            task = asyncio.create_task(prepare_wireless_output("bluez_output.test.1", lambda event, **_: reports.append(event)))
+            await asyncio.sleep(.02)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert reports == ["wireless_output_preparing"]
+        assert "--device=bluez_output.test.1" in launch.call_args.args
+        process.stdin.write.assert_called_with(bytes(4800))
+        process.kill.assert_called_once()
+        process.wait.assert_awaited_once()
+
+    asyncio.run(check())

@@ -285,7 +285,11 @@ Set `"episodic_memory": true` in the duplex profile and run the local tool porta
 
 With duplex enabled, ask the model to enable or disable spoken reasoning. The model calls `speak-thinking` to save the setting across restarts. When enabled, the harness sends plain text from the local model's structured reasoning stream to the same Talker and configured voice. Reasoning plays at normal pitch and tempo, with gain reduced by 12 dB. Set `reasoning_prebuffer_ms` to tune the 1,200 ms startup and recovery buffer. Spoken reasoning is off by default. A ready reply or spoken interruption cancels its Talker session and discards queued audio. Final replies use the configured normal voice and rate.
 
-The Prism route uses the backend reasoning setting when its installed acoustic client predates per-turn reasoning controls. Clients supporting per-turn controls receive the selected setting at each speech stop.
+The Prism route uses the backend reasoning setting when its installed acoustic client predates per-turn reasoning controls. Clients supporting per-turn controls receive the selected setting at each speech stop. The managed voice server uses a compact initial tool catalog and exposes additional typed capabilities through discovery. A camera capability is advertised only when the local portal and current native backplane can use it. Wireless playback prepares the selected Bluetooth transport with silence during committed inference before the untouched speech PCM arrives.
+
+A locally managed Prism backend and tool portal can identify their user units in `state/managed-prism-backend.json` with `service`, `portal_service` and `runtime_managed: true`. Launch them from the installed `current` release and its pinned source directory so package updates refresh the actual running services.
+
+A managed Prism server can optionally receive CPU recognition evidence for the same original acoustic input. Set `PHOSPHOR_PRISM_REFERENCE_MODEL` to an installed faster-whisper model directory and, if needed, set `PHOSPHOR_PRISM_REFERENCE_PYTHON` to the Python interpreter that has faster-whisper installed. The native audio projection remains available to the model. Recognition failures fall back to the native acoustic path.
 
 Set `"log_voice_diagnostics": true` in a duplex profile to log the committed transcript, acoustic observation, tool names sent to the model, tool-choice mode, and final reply text. The events carry a shared generation number. The diagnostic events exclude terminal password turns and live reasoning text.
 

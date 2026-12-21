@@ -1,5 +1,6 @@
 """Find and maintain the harness's own PulseAudio routes."""
 
+import asyncio
 from contextlib import ExitStack, contextmanager, suppress
 import json
 import os
@@ -94,6 +95,37 @@ def playback_latency_ms(sink):
     # A2DP scheduling can introduce tens of milliseconds of jitter even while
     # the native producer is keeping up. Give wireless playback a small reserve.
     return 160 if sink.startswith("bluez_output.") else 40
+
+
+async def prepare_wireless_output(sink, report, *, sample_rate=24000):
+    """Keep the selected A2DP transport awake during a committed voice turn."""
+    process = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "pacat", "--playback", "--raw", f"--rate={sample_rate}", "--format=s16le",
+            "--channels=1", f"--latency-msec={playback_latency_ms(sink)}",
+            "--client-name=Phosphor wireless preparation", f"--device={sink}",
+            stdin=asyncio.subprocess.PIPE,
+        )
+        # Prepare the physical transport while inference is already underway.
+        # The speaker's real speech stream remains unmodified and drains separately.
+        report("wireless_output_preparing")
+        silence = bytes(sample_rate * 2 // 10)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time()
+        while process.returncode is None:
+            process.stdin.write(silence)
+            await asyncio.wait_for(process.stdin.drain(), timeout=2)
+            deadline = max(deadline + .1, loop.time())
+            await asyncio.sleep(max(0, deadline - loop.time()))
+    except (OSError, TimeoutError) as error:
+        report("wireless_output_prepare_failed", error_type=type(error).__name__)
+    finally:
+        if process is not None:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+            await process.wait()
 
 
 def restore_capture(pid, name, sources=None):

@@ -305,7 +305,7 @@ mkdir -p "$code/sophon_harness" "$code/scripts" "$state"
 cp "$here"/sophon_harness/*.py "$here/sophon_harness/observatory-icon.png" "$code/sophon_harness/"
 mkdir -p "$code/sophon_harness/voice_presets"
 cp "$here"/sophon_harness/voice_presets/*.safetensors "$code/sophon_harness/voice_presets/"
-cp "$here/scripts/supervise_service.sh" "$here/scripts/run_service.sh" "$here/scripts/context_size.py" "$here/scripts/performance_profile.py" "$here/scripts/benchmark_backplane.py" "$here/scripts/run_prism_backend.py" \
+cp "$here/scripts/supervise_service.sh" "$here/scripts/run_service.sh" "$here/scripts/context_size.py" "$here/scripts/performance_profile.py" "$here/scripts/benchmark_backplane.py" "$here/scripts/run_prism_backend.py" "$here/scripts/prism_acoustic_reference.py" \
     "$here/scripts/fetch_phosphor.py" "$here/scripts/jetson_runtime.py" "$here/scripts/phosphor-weights.sha256" "$code/scripts/"
 cp "$here/ornith-profile.example.json" "$code/"
 profile=$(realpath "${profile:-$code/ornith-profile.example.json}")
@@ -459,6 +459,30 @@ fi
 if [[ -z "$llama" ]]; then
     vendor_dir=$sources/llama_cpp
     build_dir=$vendor_dir/build
+    if [[ "$upgrade" == yes && -r "$root/service.env" ]]; then
+        # A change to an unrelated source pin need not rebuild an identical
+        # llama.cpp checkout. Reuse the previously installed verified binary.
+        previous_llama=$(bash -c 'source "$1"; printf "%s" "$llama"' bash "$root/service.env")
+        previous_build=${previous_llama%/bin/llama-server}
+        previous_vendor=${previous_build%/*}
+        if [[ "$previous_vendor" == "$root"/sources*/llama_cpp && "$previous_vendor" != "$vendor_dir" && "$previous_llama" == "$previous_vendor"/build*/bin/llama-server && -x "$previous_llama" ]] &&
+                [[ "$(git -C "$previous_vendor" rev-parse HEAD 2>/dev/null)" == "$(git -C "$vendor_dir" rev-parse HEAD)" ]] &&
+                git -C "$previous_vendor" apply --reverse --check "$here/scripts/llama-headless-ui.patch" 2>/dev/null; then
+            reuse_build=yes
+            if (( ${#jetson_args[@]} )); then
+                previous_projector_sum=$(sha256sum "$here/scripts/llama-cpu-projector-mmap.patch")
+                if [[ ! -f "$previous_build/.phosphor-projector-${previous_projector_sum%% *}" ]] ||
+                        ! CUDA_VISIBLE_DEVICES="$gpu" timeout --kill-after=3 15 "$previous_llama" --list-devices 2>&1 | grep '^  *CUDA0:' >/dev/null; then
+                    reuse_build=no
+                fi
+            fi
+            if [[ "$reuse_build" == yes ]]; then
+                vendor_dir=$previous_vendor
+                build_dir=$previous_build
+                printf 'Reusing verified llama.cpp build from %s\n' "$build_dir"
+            fi
+        fi
+    fi
     if (( ${#jetson_args[@]} )) && [[ -x "$build_dir/bin/llama-server" ]] &&
             ! CUDA_VISIBLE_DEVICES="$gpu" timeout --kill-after=3 15 "$build_dir/bin/llama-server" --list-devices 2>&1 | grep '^  *CUDA0:' >/dev/null; then
         build_dir=$vendor_dir/build-jetson-${jetson_sm/./}-$jetson_driver

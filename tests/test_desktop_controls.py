@@ -345,3 +345,25 @@ def test_failed_managed_weight_restart_is_retried_on_next_update(tmp_path, monke
         update.refresh_weights(tmp_path, {"args": []})
     assert pending.exists()
     assert commands[-2] == ["systemctl", "--user", "reset-failed", update.SERVICE]
+
+
+def test_managed_prism_runtime_is_refreshed_on_package_update(tmp_path, monkeypatch):
+    from sophon_harness import tray_reload
+
+    commands = []
+    monkeypatch.setattr(control, "systemctl", lambda *args, **_kwargs: commands.append(args))
+    monkeypatch.setattr(tray_reload, "reload_running_trays", lambda root: None)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "managed-prism-backend.json").write_text(json.dumps({
+        "portal_service": "phosphor-prism-portal.service", "service": "phosphor-prism-backend.service",
+        "runtime_managed": True,
+    }))
+    code = tmp_path / "release"
+    code.mkdir()
+    control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.61", [])
+    control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.62", [])
+    assert commands == [("try-restart", "phosphor-prism-portal.service"),
+                        ("try-restart", "phosphor-prism-backend.service")]
+    control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.62", [])
+    assert len(commands) == 2

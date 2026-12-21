@@ -17,7 +17,7 @@ from training_suite.sophon_vad import SileroSpeechProbability, SophonVoiceBounda
 from .control import settings, validated_prism
 from .preferences import read_preferences
 from .reasoning import read_reasoning
-from .pulse_audio import AudioRouteChanged, echo_cancel, playback_latency_ms, prefer_high_fidelity_output, select_devices
+from .pulse_audio import AudioRouteChanged, echo_cancel, playback_latency_ms, prefer_high_fidelity_output, prepare_wireless_output, select_devices
 from .voice_activity import publish_activity
 from .runtime_observatory import publish_runtime_event
 
@@ -75,6 +75,26 @@ async def listen_route(args, config, token, prefs, route):
         devices = {"route": route, "microphone": microphone, "speaker": speaker}
         # Echo cancellation is bound to the device pair; a change reconnects that route.
         follow_in_place = not use_aec
+        preparation = None
+        preparations = set()
+
+        def stop_preparation():
+            nonlocal preparation
+            if preparation is not None:
+                preparation.cancel()
+                preparation = None
+
+        def start_preparation():
+            nonlocal preparation
+            stop_preparation()
+            physical_sink = devices["route"][1]
+            if physical_sink.startswith("bluez_output."):
+                preparation = asyncio.create_task(prepare_wireless_output(
+                    physical_sink, lambda event, **fields: log_event(args.root, event, **fields),
+                    sample_rate=SAMPLE_RATE,
+                ))
+                preparations.add(preparation)
+                preparation.add_done_callback(preparations.discard)
 
         async def capture():
             loop = asyncio.get_running_loop()
@@ -117,6 +137,8 @@ async def listen_route(args, config, token, prefs, route):
                     await stop_process(recorder)
                 if changed != devices["route"]:
                     devices.update(route=changed, microphone=changed[0], speaker=changed[1])
+                    if reply_active:
+                        start_preparation()
                     log_event(args.root, "audio_route_followed", source=changed[0], sink=changed[1])
 
         async def player():
@@ -133,12 +155,14 @@ async def listen_route(args, config, token, prefs, route):
             kind = event["type"]
             if kind == "input.committed":
                 reply_active, pcm_started = True, False
+                start_preparation()
             elif kind == "client.first_pcm_received":
                 pcm_started = True
             elif kind in {"response.cancel", "client.playback_drained", "client.playback_aborted"} or (
                 kind == "response.done" and (event.get("status") != "ok" or not pcm_started)
             ):
                 reply_active = False
+                stop_preparation()
                 if kind == "response.done":
                     log_event(args.root, "turn_failed")
             if kind in {"response.tool.call", "tool.result", "response.text.final"}:
@@ -153,11 +177,16 @@ async def listen_route(args, config, token, prefs, route):
         options = reasoning_options(args.root, run_live)
         if not options:
             log_event(args.root, "prism_reasoning_unavailable", reason="The installed Prism client uses the backend reasoning setting.")
-        async with aclosing(capture()) as frames:
-            await run_live(config["url"], frames, boundaries, player,
-                           lambda text: print(text, flush=True), report_event,
-                           token=token, prebuffer_ms=prefs.get("buffer_ms", config["prebuffer_ms"]),
-                           **trace_options(run_live), **options)
+        try:
+            async with aclosing(capture()) as frames:
+                await run_live(config["url"], frames, boundaries, player,
+                               lambda text: print(text, flush=True), report_event,
+                               token=token, prebuffer_ms=prefs.get("buffer_ms", config["prebuffer_ms"]),
+                               **trace_options(run_live), **options)
+        finally:
+            for task in list(preparations):
+                task.cancel()
+            await asyncio.gather(*preparations, return_exceptions=True)
 
 
 async def listen(args, config, token):
