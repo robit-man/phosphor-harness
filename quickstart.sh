@@ -459,7 +459,7 @@ fi
 if [[ -z "$llama" ]]; then
     vendor_dir=$sources/llama_cpp
     build_dir=$vendor_dir/build
-    if [[ "$upgrade" == yes && -r "$root/service.env" ]]; then
+    if [[ -r "$root/service.env" ]]; then
         # A change to an unrelated source pin need not rebuild an identical
         # llama.cpp checkout. Reuse the previously installed verified binary.
         previous_llama=$(bash -c 'source "$1"; printf "%s" "$llama"' bash "$root/service.env")
