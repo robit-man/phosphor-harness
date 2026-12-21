@@ -90,6 +90,12 @@ def prefer_high_fidelity_output(source, sink):
         return source, sink
 
 
+def playback_latency_ms(sink):
+    # A2DP scheduling can introduce tens of milliseconds of jitter even while
+    # the native producer is keeping up. Give wireless playback a small reserve.
+    return 160 if sink.startswith("bluez_output.") else 40
+
+
 def restore_capture(pid, name, sources=None):
     if sources is None:
         sources = _inventory("sources")

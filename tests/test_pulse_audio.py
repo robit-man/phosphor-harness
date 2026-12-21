@@ -99,3 +99,10 @@ def test_independent_microphone_prefers_available_bluetooth_playback_profile():
         inventory["source-outputs"] = [{"source": 5, "corked": False}]
         prefer_high_fidelity_output("alsa_input.usb", "bluez_output.AA_BB.1")
         command.assert_not_called()
+
+
+def test_wireless_playback_has_reserve_without_changing_wired_latency():
+    from sophon_harness.pulse_audio import playback_latency_ms
+
+    assert playback_latency_ms("bluez_output.12_34_56_78_90_00.1") == 160
+    assert playback_latency_ms("alsa_output.pci.analog-stereo") == 40

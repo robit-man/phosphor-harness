@@ -17,7 +17,7 @@ from training_suite.sophon_vad import SileroSpeechProbability, SophonVoiceBounda
 from .control import settings, validated_prism
 from .preferences import read_preferences
 from .reasoning import read_reasoning
-from .pulse_audio import AudioRouteChanged, echo_cancel, prefer_high_fidelity_output, select_devices
+from .pulse_audio import AudioRouteChanged, echo_cancel, playback_latency_ms, prefer_high_fidelity_output, select_devices
 from .voice_activity import publish_activity
 from .runtime_observatory import publish_runtime_event
 
@@ -124,7 +124,7 @@ async def listen_route(args, config, token, prefs, route):
             level = [f"--volume={round(volume * 65536 / 100)}"] if volume is not None else []
             return await asyncio.create_subprocess_exec(
                 "pacat", "--playback", "--raw", f"--rate={SAMPLE_RATE}", "--format=s16le",
-                "--channels=1", "--latency-msec=40", "--client-name=Phosphor Prism speech",
+                "--channels=1", f"--latency-msec={playback_latency_ms(devices['route'][1])}", "--client-name=Phosphor Prism speech",
                 f"--device={devices['speaker']}", *level, stdin=asyncio.subprocess.PIPE,
             )
 
