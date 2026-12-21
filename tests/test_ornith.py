@@ -88,6 +88,87 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual([payload["tools"] for payload in requests], [tools, tools])
         self.assertEqual([payload["tool_choice"] for payload in requests], ["auto", "auto"])
 
+    def test_malformed_public_affect_recovers_with_separate_typed_delivery(self):
+        import os
+        from unittest.mock import patch
+
+        requests = []
+        drafts = iter([completion(content="[affect=STYLE:GRADE]Hello."),
+                       completion(content="[breath] [affect=unknown:strong]Hello."),
+                       completion(content=json.dumps({"decision": "speak", "reply": "Good to see you.", "delivery": "joy:light"}))])
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return next(drafts)
+        tools = [{"type": "function", "function": {"name": "shell", "parameters": {"type": "object"}}}]
+        with patch.dict(os.environ, {"PHOSPHOR_AFFECT_AVAILABLE": "1"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+                turn = model._structured_generation([{"role": "user", "content": "Hello there."}], tools,
+                                                    160, Event(), live_voice=True)
+        self.assertEqual(turn.text, "[affect=joy:light] Good to see you.")
+        self.assertEqual(turn.calls, ())
+        self.assertTrue(all(requests[i]["tools"] == tools for i in (0, 1)))
+        self.assertEqual(requests[2]["response_format"]["json_schema"]["name"], "public_speech_repair")
+        self.assertNotIn("tools", requests[2])
+
+    def test_speech_format_recovery_can_request_the_native_tool_menu(self):
+        requests = []
+        drafts = iter([completion(content="[invented]Look."), completion(content="[other]Look."),
+                       completion(content=json.dumps({"decision": "tools", "reply": "", "delivery": "none"})),
+                       completion(finish="tool_calls", calls=[{"id": "read", "type": "function", "function": {
+                           "name": "shell", "arguments": '{"command":"uname -m"}'}}])])
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return next(drafts)
+        tools = [{"type": "function", "function": {"name": "shell", "parameters": {"type": "object",
+                  "properties": {"command": {"type": "string"}}, "required": ["command"]}}}]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model._structured_generation([{"role": "user", "content": "Check this machine architecture."}], tools,
+                                                160, Event(), live_voice=True)
+        self.assertEqual(turn.calls[0].arguments, {"command": "uname -m"})
+        self.assertEqual(requests[3]["tools"], tools)
+
+    def test_admitted_conversation_has_typed_speech_or_model_selected_native_tools(self):
+        from sophon_harness.conversation_recovery import intent_messages
+
+        tools = [{"type": "function", "function": {"name": "shell", "parameters": {"type": "object",
+                  "properties": {"command": {"type": "string"}}, "required": ["command"]}}}]
+        disposition = {"addressee_evidence": "", "addressee": "phosphor", "invitation": "invited",
+                       "evidence_kind": "engaged", "intent": "conversation", "acknowledgment": ""}
+        for decision in ("speak", "tools"):
+            with self.subTest(decision=decision):
+                requests = []
+                drafts = iter([completion(content=json.dumps(disposition)),
+                               completion(content=json.dumps({"decision": decision,
+                                                             "reply": "Good to see you." if decision == "speak" else "",
+                                                             "delivery": "none"})),
+                               completion(finish="tool_calls", calls=[{"id": "read", "type": "function", "function": {
+                                   "name": "shell", "arguments": '{"command":"uname -m"}'}}])])
+                def handler(request):
+                    requests.append(json.loads(request.content))
+                    return next(drafts)
+                history = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": ""}]
+                caller = "Good morning."
+                prompt, choices = intent_messages(history, 1, caller, structured=True, task_speech=True)
+                with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+                    assert model.classify_conversation(prompt, choices, cancelled=Event()) == "respond"
+                    turn = model.complete_turn(history, media=AudioTurn(b"", user_text=caller), tools=tools,
+                                               audio_index=1, max_new_tokens=160, cancelled=Event())
+                assert requests[1]["response_format"]["json_schema"]["name"] == "public_speech"
+                assert "tools" not in requests[1]
+                if decision == "speak":
+                    assert turn.text == "Good to see you." and not turn.calls
+                    assert len(requests) == 2
+                else:
+                    assert turn.calls[0].name == "shell"
+                    assert requests[2]["tools"] == tools
+
+    def test_copied_caller_prefix_is_recognized_as_a_draft_error(self):
+        from sophon_harness.conversation_recovery import prefixed_caller_reply
+
+        self.assertTrue(prefixed_caller_reply("[clear] What a beautiful day today. Yes indeed, it is pleasant.",
+                                              "What a beautiful day today."))
+        self.assertFalse(prefixed_caller_reply("It is lovely outside.", "What a beautiful day today."))
+
     def test_accumulated_reply_uses_model_native_retry_without_cached_prompt(self):
         requests = []
         drafts = iter(["[clear]It is on the shelf. What color is the notebook?", "The notebook is blue."])
@@ -1141,6 +1222,8 @@ def test_native_intent_uses_addressee_independently_of_the_speech_act():
     from threading import Event
 
     backplane = OrnithBackplane.__new__(OrnithBackplane)
+    from contextvars import ContextVar
+    backplane._admitted_conversation = ContextVar("test_admitted_conversation", default=None)
     responses = iter([
         {"addressee_evidence": "Alex", "addressee": "elsewhere", "invitation": "no_invitation", "evidence_kind": "other_address", "intent": "requested_words"},
         {"addressee_evidence": "Unambiguous request to the participant.", "addressee": "phosphor", "invitation": "invited", "evidence_kind": "engaged",

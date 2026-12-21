@@ -145,7 +145,7 @@ def prompt_suffix(root, *, affect_available=False):
         strength = "frequently choose strong delivery for expressive moments" if traits["expressive"] >= 75 else "use light or strong selectively according to the moment"
         lines.append(
             "Let your selected personality influence the natural spoken affect automatically. Consider "
-            + ", ".join(cues) + f". Also {strength}. Use one supported leading [affect=STYLE:GRADE] cue when warranted, "
+            + ", ".join(cues) + f". Also {strength}. Choose a supported leading delivery cue when warranted, "
             "with natural point cues and vocal rhythm appropriate to the words. Explicit current requests for a particular "
             "delivery take priority. Keep voice-control markup silent."
         )

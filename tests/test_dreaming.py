@@ -80,9 +80,10 @@ def test_personality_spectrum_traits_and_native_cues(tmp_path):
     value, traits = effective_personality(manual_profile(tmp_path))
     assert value == 85 and traits["dry"] == 30 and traits["terse"] == 80 and traits["sultry"] == 90
     suffix = prompt_suffix(tmp_path, affect_available=True)
-    assert "sultry" in suffix and "suggestive" in suffix and "[affect=STYLE:GRADE]" in suffix
+    assert "sultry" in suffix and "suggestive" in suffix and "supported leading delivery cue" in suffix
     assert "concise" in suffix and "Use playful double entendres." in suffix
-    assert "[affect=STYLE:GRADE]" not in prompt_suffix(tmp_path, affect_available=False)
+    assert "supported leading delivery cue" not in prompt_suffix(tmp_path, affect_available=False)
+    assert "[affect=STYLE:GRADE]" not in suffix
     # Older callers changing a dropdown preserve all newer personality controls.
     save_personality(tmp_path, True, {"tone": "dry"})
     assert effective_personality(manual_profile(tmp_path)) == (value, traits)

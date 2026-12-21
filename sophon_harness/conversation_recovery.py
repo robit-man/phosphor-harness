@@ -47,6 +47,12 @@ def copied_caller_reply(reply, caller):
             or len(draft) >= 6 and matched >= 0.8 * len(draft) and longest >= 4)
 
 
+def prefixed_caller_reply(reply, caller):
+    """Detect a verbatim caller transcript placed before the model's own reply."""
+    request, draft = _words(caller), _words(reply)
+    return len(request) >= 4 and len(draft) > len(request) + 2 and draft[:len(request)] == request
+
+
 def accumulated_reply(reply, caller, previous):
     """A prior assistant reply copied and followed by the current utterance."""
     request, earlier, draft = _words(caller), _words(previous), _words(reply)
@@ -216,7 +222,9 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
                 "Judge completion against the request, these capabilities, and observed results. A response that "
                 "claims inability, missing access, or an unavailable capability without corresponding evidence "
                 "needs revision if any available interface could investigate or make progress. An unsupported claim "
-                "that requested work is complete also needs revision. A verified blocker, relevant clarification, or "
+                "that requested work is complete also needs revision. For a request requiring actual work, a speech-only promise "
+                "to check or an acknowledgment alone is not completion; the next real tool action must still occur. "
+                "A verified blocker, relevant clarification, or "
                 "direct conversational answer that requires no external evidence can be adequate."
             )
         choices = ("ignore", "accept", "retry")
