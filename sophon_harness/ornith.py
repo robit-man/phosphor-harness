@@ -1357,6 +1357,13 @@ class OrnithBackplane:
         return self.classify_conversation(prompt, choices, cancelled=cancelled, deliberate=deliberate,
                                          room_context=room_context, action_review=action_review, engaged_context=engaged_context)
 
+    def task_acknowledgment(self, messages, *, cancelled):
+        if cancelled.is_set():
+            return None
+        message = self._chat(messages, max_tokens=64, chat_template_kwargs={"enable_thinking":False})
+        turn = self._decode(message, [])
+        return turn.text if not turn.calls and not cancelled.is_set() else None
+
     def complete_turn(self, messages, *, media=None, tools=None, audio_index=None, max_new_tokens, cancelled):
         if cancelled.is_set():
             return None

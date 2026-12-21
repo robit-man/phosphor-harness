@@ -88,7 +88,8 @@ def test_model_selected_public_update_is_spoken_and_never_dispatched_to_device()
     assert dispatched == [inspect_call]
 
 
-def test_model_selected_task_acknowledgment_is_heard_before_main_tool_generation():
+@pytest.mark.parametrize("inline", [True, False])
+def test_model_selected_task_acknowledgment_is_heard_before_main_tool_generation(inline):
     from types import SimpleNamespace
     from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
     from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone, NativeToolResult, NativeTurnRuntime
@@ -101,7 +102,11 @@ def test_model_selected_task_acknowledgment_is_heard_before_main_tool_generation
         drafts = iter([NativeAssistantTurn('', (call,)), NativeAssistantTurn('The file is present.', ())])
 
         def classify_conversation(self, messages, choices, **options):
-            return ('task', 'Let me have a look.') if 'task' in choices else 'accept'
+            return ('task', 'Let me have a look.' if inline else '') if 'task' in choices else 'accept'
+
+        def task_acknowledgment(self, messages, *, cancelled):
+            assert not inline
+            return 'Let me have a look.'
 
         def complete_turn(self, messages, **options):
             main_started.set()
