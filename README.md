@@ -384,3 +384,9 @@ engine's existing streaming controls, preserving its bounded output and
 cancellation semantics. A failed utterance logs the actual speech error category,
 message, and received/submitted PCM bytes. Its retained history marks the earlier
 turn as interrupted or failed and leaves the speaker's newest request in charge.
+
+Unpublished replies that copy the complete current recognition hypothesis also
+receive one model-native retry. The original caller audio, genuine receipts and
+conversation remain available, and the model can still intentionally repeat text
+when requested. The same conversational comparison applies to the native acoustic
+and Ornith paths.

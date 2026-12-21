@@ -9,7 +9,6 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
-from difflib import SequenceMatcher
 from io import BytesIO
 import json
 import logging
@@ -26,12 +25,13 @@ from jsonschema import Draft202012Validator
 from referencing import Registry
 from training_suite.evals.audio_bridge import parse_tagged_audio_evidence
 from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall, validate_visible_turn
-from training_suite.sophon_speech import MARKUP, validate_speech_text
+from training_suite.sophon_speech import validate_speech_text
 from training_suite.sophon_affect import AFFECT_GUIDANCE, POINT_CUE_GUIDANCE
 from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
+from .conversation_recovery import accumulated_reply, copied_caller_reply
 from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, compact_active_turn, estimated_prompt_tokens,
                                  fit_tool_menu, operator_request, recent_tool_names)
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
@@ -259,26 +259,15 @@ def _system_instruction(messages, text):
     return [{"role": "system", "content": text}, *messages]
 
 
-def _accumulated_reply(messages, text):
-    """Detect a draft that copies the previous reply followed by the new utterance."""
-    def words(value):
-        if not isinstance(value, str):
-            return []
-        clean = MARKUP.sub("", value).casefold()
-        return "".join(char if char.isalnum() else " " for char in clean).split()
-
+def _conversation_copy(messages, text):
     existing = next((index for index in range(len(messages) - 1, -1, -1)
                      if operator_request(messages[index])), None)
     if existing is None:
         return False
-    caller = words(messages[existing]["content"])
-    previous = next((words(item["content"]) for item in reversed(messages[:existing])
-                     if item["role"] == "assistant" and item.get("content")), [])
-    draft = words(text)
-    return (len(previous) >= 4 and len(caller) >= 4
-            and len(draft) >= len(previous) + len(caller)
-            and SequenceMatcher(None, previous, draft[:len(previous)], autojunk=False).ratio() >= 0.8
-            and draft[-len(caller):] == caller)
+    caller = messages[existing]["content"]
+    previous = next((item["content"] for item in reversed(messages[:existing])
+                     if item["role"] == "assistant" and item.get("content")), "")
+    return copied_caller_reply(text, caller) or accumulated_reply(text, caller, previous)
 
 
 def _spoken_turn(turn):
@@ -1196,11 +1185,11 @@ class OrnithBackplane:
                     return None
                 turn = validate_visible_turn(self._decode(message, tools))
                 if (attempt == 0 and live_voice and not require_tool and not turn.calls
-                        and _accumulated_reply(rendered, turn.text)):
-                    logging.getLogger(__name__).warning("Retrying an accumulated conversational draft")
+                        and _conversation_copy(rendered, turn.text)):
+                    logging.getLogger(__name__).warning("Retrying a copied conversational draft")
                     options["cache_prompt"] = False
                     rendered = _system_instruction(rendered,
-                        "The previous draft copied an earlier reply and appended the latest caller's words. "
+                        "The previous draft repeated the caller’s words or accumulated an earlier reply. "
                         "Respond to the latest speaker request. Quote or repeat earlier words when requested.")
                     continue
                 if require_tool and not turn.calls:

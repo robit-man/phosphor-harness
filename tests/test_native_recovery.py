@@ -89,3 +89,28 @@ def test_cancelled_budget_exhaustion_does_not_start_another_draft():
     model = Backplane()
     assert model.complete_turn([], cancelled=Event()) is None
     assert model.calls == 1
+
+
+def test_unpublished_copied_caller_draft_is_retried_with_same_native_audio_and_history():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn
+
+    class Backplane:
+        def __init__(self):
+            self.calls = []
+
+        def generate_token_ids(self, packed, *, observe=None, **options):
+            pass
+
+        def complete_turn(self, messages, **options):
+            self.calls.append((messages, options))
+            return NativeAssistantTurn("How are clouds formed?" if len(self.calls) == 1 else "Water vapor condenses.", ())
+
+    install_native_recovery(Backplane)
+    model = Backplane()
+    audio = SimpleNamespace(transcript_evidence="How are clouds formed?")
+    messages = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": ""}]
+    result = model.complete_turn(messages, media=audio, audio_index=1, cancelled=Event())
+    assert result.text == "Water vapor condenses."
+    assert model.calls[1][1]["media"] is audio
+    assert model.calls[1][0][1:] == messages[1:]

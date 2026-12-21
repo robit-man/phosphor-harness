@@ -4,6 +4,8 @@ import json
 import math
 import sys
 
+from .conversation_recovery import accumulated_reply, copied_caller_reply
+
 
 _MONITOR_DRAFT = ContextVar('phosphor_monitor_native_draft', default=False)
 _BUDGET_ERROR = 'Qwen4 exhausted the token budget before finishing the turn'
@@ -59,7 +61,17 @@ def install_native_recovery(backplane_type):
         monitor = _MONITOR_DRAFT.set(True)
         try:
             try:
-                return complete(self, messages, **options)
+                turn = complete(self, messages, **options)
+                caller = getattr(options.get('media'), 'transcript_evidence', None)
+                index = options.get('audio_index')
+                previous = next((message['content'] for message in reversed(messages[:index])
+                                 if message.get('role') == 'assistant' and message.get('content')), '') if index is not None else ''
+                if (turn is None or getattr(turn, 'calls', ()) or
+                        not (copied_caller_reply(getattr(turn, 'text', ''), caller)
+                             or accumulated_reply(getattr(turn, 'text', ''), caller, previous))):
+                    return turn
+                print(json.dumps({'type': 'trace.native_recovery', 'trigger': 'CopiedConversationalDraft'}),
+                      file=sys.stderr, flush=True)
             except RuntimeError as error:
                 if not isinstance(error, RepetitiveNativeDraft) and str(error) != _BUDGET_ERROR:
                     raise
@@ -71,7 +83,7 @@ def install_native_recovery(backplane_type):
             _MONITOR_DRAFT.reset(monitor)
         if cancelled.is_set():
             return None
-        notice = ('The previous draft did not complete. Reconsider the latest caller request and the actual '
+        notice = ('The previous draft did not complete or copied the caller’s words. Reconsider the latest caller request and the actual '
                   'receipts. Generate a complete spoken reply or the next genuinely necessary native tool call. '
                   'Repeat material only when the caller requested repetition.')
         if messages and messages[0].get('role') == 'system':

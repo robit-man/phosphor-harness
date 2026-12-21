@@ -85,13 +85,15 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(requests[1]["messages"][1:], messages[1:])
 
     def test_normal_reply_and_independent_quote_are_not_accumulation(self):
-        from sophon_harness.ornith import _accumulated_reply
+        from sophon_harness.conversation_recovery import accumulated_reply, copied_caller_reply
 
-        messages = [{"role": "assistant", "content": "It is on the shelf."},
-                    {"role": "user", "content": "What color is the notebook?"}]
-        self.assertFalse(_accumulated_reply(messages, "It is on the shelf."))
-        self.assertFalse(_accumulated_reply(messages, "What color is the notebook?"))
-        self.assertFalse(_accumulated_reply(messages, "The notebook is blue."))
+        prior = "It is on the shelf."
+        caller = "What color is the notebook?"
+        self.assertFalse(accumulated_reply(prior, caller, prior))
+        self.assertFalse(accumulated_reply(caller, caller, prior))
+        self.assertFalse(accumulated_reply("The notebook is blue.", caller, prior))
+        self.assertTrue(copied_caller_reply(caller, caller))
+        self.assertFalse(copied_caller_reply("The notebook is blue.", caller))
 
     def test_interrupted_history_is_labeled_for_model_and_source_text_is_unchanged(self):
         from sophon_harness.duplex_voice import _Turn
