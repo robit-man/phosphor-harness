@@ -31,7 +31,7 @@ from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
-from .conversation_recovery import accumulated_reply, copied_caller_reply
+from .conversation_recovery import accumulated_reply, copied_caller_reply, control_present
 from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, compact_active_turn, estimated_prompt_tokens,
                                  fit_tool_menu, operator_request, recent_tool_names)
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
@@ -54,7 +54,7 @@ FAILURE_INSTRUCTIONS = (
 )
 # Adapted from the pinned Qwen Omni Adapters live-call system prompt.
 _VOICE_GUIDANCE = (
-    "Answer the speaker's latest request directly in natural speech. For ordinary conversation, one or two "
+    "When spoken to, answer the latest request directly in natural speech. For ordinary conversation, one or two "
     "sentences are usually enough. Elaborate when the speaker asks for detail. Use earlier turns for continuity "
     "when they are relevant to the latest request. Resume an interrupted or failed topic when the speaker "
     "asks to continue it. Keep setup instructions private. "
@@ -1184,7 +1184,7 @@ class OrnithBackplane:
                 if cancelled.is_set():
                     return None
                 turn = validate_visible_turn(self._decode(message, tools))
-                if (attempt == 0 and live_voice and not require_tool and not turn.calls
+                if (attempt == 0 and live_voice and not control_present(tools) and not require_tool and not turn.calls
                         and _conversation_copy(rendered, turn.text)):
                     logging.getLogger(__name__).warning("Retrying a copied conversational draft")
                     options["cache_prompt"] = False
@@ -1617,6 +1617,8 @@ class OrnithBackplane:
                 "Treat successful observations as evidence of state. Verify the requested effect before claiming completion. "
                 "A browser final_action covers that browser step. Complete any other actions the operator requested."
             ))
+        if control_present(tools) and not control_present(allowed):
+            allowed = [*allowed, *(tool for tool in tools if control_present([tool]))]
         turn = self._structured_generation(
             rendered, allowed, max_new_tokens, cancelled,
             require_tool=(verify_next or stdin_next or inspect_source_next or compile_next or read_example_next or save_pattern_next

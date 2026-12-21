@@ -16,7 +16,7 @@ EVENT_CHANNEL = {
     "voice_model_started": "INFERENCE", "voice_model_timing": "INFERENCE", "voice_model_request": "INFERENCE",
     "tool_call": "TOOLS", "tool_result": "TOOLS", "tool_dispatch": "TOOLS", "tool_dispatch_end": "TOOLS", "task_resumed": "TASKS",
     "interruption_disposition": "TASKS", "barge_in": "TASKS", "turn_failed": "TASKS",
-    "turn_complete": "TASKS", "voice_reply_prepared": "SAID", "first_generated_pcm": "SAID",
+    "turn_complete": "TASKS", "turn_ignored": "TASKS", "voice_reply_prepared": "SAID", "first_generated_pcm": "SAID",
     "first_non_silent_pcm": "SAID", "progress_voice": "SAID", "voice_speech_failed": "SAID",
     "voice_ready": "VOICE", "listening": "VOICE", "microphone_reconnecting": "VOICE",
     "audio_route_followed": "VOICE", "wireless_output_preparing": "VOICE",
@@ -247,7 +247,7 @@ def event_intervals(events):
             begin(("playback", generation), packet, "SAID")
         elif event in {"client.playback_drained", "client.playback_aborted"}:
             end(("playback", generation), packet)
-        elif event in {"turn_complete", "turn_failed", "barge_in", "response.done", "response.cancel"}:
+        elif event in {"turn_complete", "turn_ignored", "turn_failed", "barge_in", "response.done", "response.cancel"}:
             end(("task", generation), packet)
             if event != "response.done" or packet.get("status") != "ok":
                 end(("playback", generation), packet)

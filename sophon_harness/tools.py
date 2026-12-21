@@ -775,6 +775,7 @@ class PortalTools:
         from training_suite.sophon_runtime import NativeToolResult
 
         options.setdefault("tool_timeout_s", self.tool_timeout_s + 2)
+        options.setdefault("conversation_disposition", options.get("media") is not None)
         tool_observer = options.pop("tool_observer", None)
         observe = getattr(runtime.backplane, "observe_camera", None)
         media = options.get("media")

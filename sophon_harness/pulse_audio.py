@@ -9,7 +9,10 @@ import subprocess
 from threading import RLock
 import time
 
-from .voice_sources import process_start
+if __package__:
+    from .voice_sources import process_start
+else:
+    from voice_sources import process_start
 
 
 _ROUTE_LOCK = RLock()

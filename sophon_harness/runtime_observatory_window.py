@@ -226,7 +226,7 @@ COMPACT_LABELS = {
     "tool.result": "RETURN", "tool_result": "RETURN", "response.text.final": "REPLY",
     "voice_reply_prepared": "REPLY", "client.first_pcm_received": "PCM RX", "first_generated_pcm": "PCM GEN",
     "first_non_silent_pcm": "PCM OUT", "client.playback_opened": "PLAY", "client.playback_drained": "DRAIN",
-    "client.playback_aborted": "ABORT", "response.done": "DONE", "turn_complete": "DONE",
+    "client.playback_aborted": "ABORT", "response.done": "DONE", "turn_complete": "DONE", "turn_ignored": "IGNORED",
     "response.cancel": "CANCEL", "barge_in": "INTERRUPT", "turn_failed": "FAIL", "voice_speech_failed": "SPEECH FAIL", "task_resumed": "RESUME",
     "interruption_disposition": "DECISION", "listening": "LISTEN", "voice_ready": "READY",
 }
@@ -665,7 +665,7 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             opacity = max(.35, 1 - .4 * min(1, max(0, age) / 120))
             if event["event"] in {"voice_model_started", "voice_model_timing", "tool_dispatch", "tool_dispatch_end",
                                    "speech_detected", "client.speech_detected", "turn_committed", "input.committed",
-                                   "turn_complete", "turn_failed", "barge_in", "response.done", "response.cancel",
+                                   "turn_complete", "turn_ignored", "turn_failed", "barge_in", "response.done", "response.cancel",
                                    "first_non_silent_pcm", "client.playback_opened", "client.playback_drained",
                                    "client.playback_aborted", "response.tool.call", "tool.result"}:
                 continue

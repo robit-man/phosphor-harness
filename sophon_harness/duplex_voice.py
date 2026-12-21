@@ -86,6 +86,7 @@ class _Turn:
     first_pcm: bool = False
     ended: bool = False
     failed: bool = False
+    ignored: bool = False
     failure_type: str | None = None
     progress_cancelled: Event = field(default_factory=Event)
     reasoning_speech: LiveReasoningSpeech | None = None
@@ -95,7 +96,7 @@ class _Turn:
             self.speech[-1].end = self.received
 
     def history(self, interrupted=False, now=None):
-        if not self.heard or self.password is not None:
+        if not self.heard or self.password is not None or self.ignored:
             return []
         user = {"role": "user", "content": self.heard}
         if not interrupted:
@@ -185,7 +186,7 @@ class DuplexVoice:
                      committed=turn.committed_at is not None, **fields)
 
         def progress(text, rate):
-            if turn.committed_at is None or cancelled.is_set() or turn.progress_cancelled.is_set():
+            if turn.committed_at is None or not turn.launched_tools or cancelled.is_set() or turn.progress_cancelled.is_set():
                 return
             if turn.reasoning_speech is None:
                 turn.reasoning_speech = LiveReasoningSpeech(
@@ -359,6 +360,9 @@ class DuplexVoice:
 
     def _retain(self, messages):
         if messages:
+            if (len(messages) == 1 and messages[0].get("_phosphor_interrupted") and self.history
+                    and len(self.history[-1]) == 1 and self.history[-1][0].get("_phosphor_interrupted")):
+                self.history.pop()
             self.history.append(messages)
             if self.recorder is not None:
                 self.recorder.record(messages)
@@ -405,6 +409,10 @@ class DuplexVoice:
         if not turn.failed:
             turn.close_segment()
         if isinstance(event, NativeAssistantTurn):
+            if event.disposition == "ignored":
+                turn.ignored = True
+                turn.progress_cancelled.set()
+                return
             message = event.as_message()
             turn.messages.append(message)
             if event.text:
@@ -502,13 +510,15 @@ class DuplexVoice:
             now = time.monotonic()
             turn.playback_queued_until = max(now, turn.playback_queued_until or now) + written / PLAYBACK_BYTES_PER_SECOND
             del self.pending_audio[:written]
-        elif self.player is None:
+        elif self.player is None and not turn.ignored:
             self._play_progress(turn)
         if turn.ended and self.player is not None and not self.pending_audio and not self.player.stdin.closed:
             self.player.stdin.close()
         if turn.ended and (self.player is None or self.player.poll() is not None):
             self._stop_progress()
-            if not turn.failed and turn.first_pcm and (self.player is None or self.player.returncode == 0):
+            if not turn.failed and turn.ignored:
+                self.log(event="turn_ignored", generation=turn.generation, retained_turns=len(self.history))
+            elif not turn.failed and turn.first_pcm and (self.player is None or self.player.returncode == 0):
                 self._retain(turn.history())
                 if len(turn.prompts) == 1 and turn.messages and turn.messages[-1]["content"] == PASSWORD_REQUEST:
                     self.tools.password_request = next(iter(turn.prompts)), time.monotonic() + 75

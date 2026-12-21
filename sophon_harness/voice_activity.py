@@ -9,6 +9,7 @@ from .control import write_file
 PHASES = {
     "listening": "listening",
     "turn_complete": "listening",
+    "turn_ignored": "listening",
     "turn_failed": "listening",
     "microphone_reconnecting": "waiting",
     "speech_detected": "hearing",

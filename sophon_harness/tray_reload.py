@@ -39,7 +39,7 @@ def reload_running_trays(root):
     for process in Path("/proc").iterdir():
         if not process.name.isdecimal():
             continue
-        script_name = next((name for name in ("tray.py", "runtime_observatory_window.py")
+        script_name = next((name for name in ("runtime_observatory_window.py",)
                             if tray_process(process, root, name)), None)
         if script_name is None:
             continue
@@ -64,24 +64,68 @@ def reload_running_trays(root):
             print(f"Phosphor tray refresh could not start: {error}", file=sys.stderr)
 
 
-def replace_tray(root, pid, script_name="tray.py"):
-    if script_name not in {"tray.py", "runtime_observatory_window.py"}:
-        raise ValueError("Unknown Phosphor desktop application.")
+def ensure_tray(root, *, refresh=False):
+    """Use the logged-in graphical session, including when setup runs unattended."""
+    def systemctl(*args, check=True):
+        return subprocess.run(["systemctl", "--user", *args], check=check,
+                              capture_output=True, text=True, timeout=20)
+
+    unit = "phosphor-tray.service"
+    environment = dict(line.split("=", 1) for line in
+                       systemctl("show-environment").stdout.splitlines() if "=" in line)
+    if not (environment.get("DISPLAY") or environment.get("WAYLAND_DISPLAY")):
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            return
+        systemctl("import-environment", *sorted(SESSION_ENV & os.environ.keys()))
+    active = systemctl("is-active", "--quiet", unit, check=False).returncode == 0
+    if active:
+        if refresh:
+            systemctl("restart", unit)
+        return
+    # Migrate only processes belonging to this installation. Stop a supervised
+    # legacy indicator before starting the replacement so it cannot respawn.
+    root = root.resolve()
+    for process in Path("/proc").iterdir():
+        if not process.name.isdecimal() or not tray_process(process, root):
+            continue
+        try:
+            cgroup = (process / "cgroup").read_text()
+            if "phosphor-tray-emergency.service" in cgroup:
+                systemctl("stop", "phosphor-tray-emergency.service")
+            else:
+                stop_tray(root, int(process.name), "tray.py")
+        except ProcessLookupError:
+            continue
+        except FileNotFoundError:
+            continue
+    systemctl("reset-failed", unit, check=False)
+    systemctl("start", unit)
+
+
+def stop_tray(root, pid, script_name):
     # Use a pidfd to prevent signaling an unrelated process if the PID is reused.
     try:
         descriptor = os.pidfd_open(pid)
     except ProcessLookupError:
-        return
+        return False
     try:
         if not tray_process(Path("/proc") / str(pid), root.resolve(), script_name):
-            return
+            return False
         signal.pidfd_send_signal(descriptor, signal.SIGTERM)
         poll = select.poll()
         poll.register(descriptor, select.POLLIN)
         if not poll.poll(10000):
-            raise RuntimeError("Previous Phosphor tray did not exit.")
+            raise RuntimeError("Previous Phosphor desktop application did not exit.")
+        return True
     finally:
         os.close(descriptor)
+
+
+def replace_tray(root, pid, script_name="tray.py"):
+    if script_name not in {"tray.py", "runtime_observatory_window.py"}:
+        raise ValueError("Unknown Phosphor desktop application.")
+    if not stop_tray(root, pid, script_name):
+        return
     script = root / "current/sophon_harness" / script_name
     os.execv("/usr/bin/python3", ["/usr/bin/python3", str(script), str(root)])
 

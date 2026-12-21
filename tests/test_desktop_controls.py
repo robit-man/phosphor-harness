@@ -367,3 +367,16 @@ def test_managed_prism_runtime_is_refreshed_on_package_update(tmp_path, monkeypa
                         ("try-restart", "phosphor-prism-backend.service")]
     control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.62", [])
     assert len(commands) == 2
+
+
+def test_desktop_installs_supervised_tray_and_login_entrypoint(tmp_path):
+    code = tmp_path / "release"
+    code.mkdir()
+    config = tmp_path / "config"
+    control.install_desktop(tmp_path, code, config, "0.4.69", [])
+    unit = (config / "systemd/user/phosphor-tray.service").read_text()
+    launcher = (config / "autostart/phosphor-tray.desktop").read_text()
+    assert "Restart=on-failure" in unit
+    assert "StartLimitIntervalSec=0" in unit
+    assert "current/sophon_harness/tray.py" in unit
+    assert "ensure-tray" in launcher

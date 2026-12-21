@@ -114,3 +114,52 @@ def test_unpublished_copied_caller_draft_is_retried_with_same_native_audio_and_h
     assert result.text == "Water vapor condenses."
     assert model.calls[1][1]["media"] is audio
     assert model.calls[1][0][1:] == messages[1:]
+
+
+@pytest.mark.parametrize("drafts, expected, disposition", [
+    ([("There are two chairs.", None), ("", {"action": "ignore"})], "", "ignored"),
+    ([("Please repeat the calendar date.", None),
+      ("", {"action": "repeat", "text": "Please repeat the calendar date."})],
+     "Please repeat the calendar date.", "intentional_repeat"),
+    ([("Please repeat the calendar date.", None), ("Today is Friday.", None)], "Today is Friday.", None),
+])
+def test_live_disposition_is_native_and_committed_without_dispatch(drafts, expected, disposition):
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        def complete_turn(self, messages, **options):
+            assert any(tool["function"]["name"] == "conversation_disposition" for tool in options["tools"])
+            text, arguments = drafts.pop(0)
+            return NativeAssistantTurn(text, (NativeToolCall("control", "conversation_disposition", arguments),)
+                                       if arguments else ())
+
+    media = SimpleNamespace(transcript_evidence="There are two chairs. Please repeat the calendar date.")
+    result = list(NativeTurnRuntime(Backplane()).run_committed_turn(
+        [{"role": "user", "content": ""}], media=media, speak=False, conversation_disposition=True,
+        dispatch=lambda *_: pytest.fail("conversational control must not dispatch"),
+    ))
+    assert result == [NativeAssistantTurn(expected, (), disposition)]
+
+
+def test_repeated_copied_drafts_never_get_released():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantFormatError, NativeAssistantTurn
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        attempts = 0
+
+        def complete_turn(self, messages, **options):
+            self.attempts += 1
+            return NativeAssistantTurn("Several large containers", ())
+
+    backplane = Backplane()
+    with pytest.raises(NativeAssistantFormatError, match="copied conversational draft"):
+        list(NativeTurnRuntime(backplane).run_committed_turn(
+            [{"role": "user", "content": ""}],
+            media=SimpleNamespace(transcript_evidence="We have several large containers to ship."),
+            speak=False, conversation_disposition=True,
+        ))
+    assert backplane.attempts == 3

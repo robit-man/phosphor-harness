@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 SERVICE = "phosphor.service"
 TIMER = "phosphor-update.timer"
 UPDATE = "phosphor-update.service"
+TRAY = "phosphor-tray.service"
 MODELS = {"phosphor": "Phosphor (local)", "prism": "Phosphor Prism"}
 
 
@@ -175,11 +176,22 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 """)
+    write_file(units / TRAY, f"""[Unit]
+Description=Phosphor desktop indicator
+PartOf=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 {systemd_arg(tray)} {systemd_arg(root)}
+Restart=on-failure
+RestartSec=3
+""")
     write_file(config_home / "autostart/phosphor-tray.desktop", f"""[Desktop Entry]
 Type=Application
 Name=Phosphor Harness
 Icon=audio-input-microphone
-Exec=/usr/bin/python3 {desktop_arg(tray)} {desktop_arg(root)}
+Exec=/usr/bin/python3 {desktop_arg(current / "sophon_harness/control.py")} ensure-tray {desktop_arg(root)}
 Terminal=false
 """)
     if data_home is not None:
@@ -224,6 +236,9 @@ def main():
         action.add_argument("root", type=Path)
         if name == "select":
             action.add_argument("model", choices=MODELS)
+    indicator = actions.add_parser("ensure-tray")
+    indicator.add_argument("root", type=Path)
+    indicator.add_argument("--refresh", action="store_true")
     install = actions.add_parser("install-desktop")
     install.add_argument("--runtime-python", type=Path)
     install.add_argument("--sources", type=Path)
@@ -239,6 +254,12 @@ def main():
             print(selected_model(args.root))
         elif args.command == "select":
             change_selection(args.root, model=args.model)
+        elif args.command == "ensure-tray":
+            if __package__:
+                from .tray_reload import ensure_tray
+            else:
+                from tray_reload import ensure_tray
+            ensure_tray(args.root, refresh=args.refresh)
         else:
             new = install_desktop(args.root, args.code, args.config_home, args.version, args.args,
                                   voice_python=args.runtime_python, sources=args.sources, data_home=args.data_home)

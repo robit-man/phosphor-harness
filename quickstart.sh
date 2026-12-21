@@ -66,7 +66,7 @@ case "${1:-}" in
             logs) exec journalctl --user-unit phosphor.service -f ;;
             tray)
                 [[ -r "$root/current/sophon_harness/tray.py" ]] || fail "install Phosphor to use the tray"
-                exec /usr/bin/python3 "$root/current/sophon_harness/tray.py" "$root" ;;
+                exec /usr/bin/python3 "$root/current/sophon_harness/control.py" ensure-tray "$root" ;;
             observatory)
                 [[ -r "$root/current/sophon_harness/runtime_observatory_window.py" ]] || fail "install Phosphor to use the observatory"
                 exec /usr/bin/python3 "$root/current/sophon_harness/runtime_observatory_window.py" "$root" ;;
@@ -570,6 +570,9 @@ timer_install=$("$python" "$code/sophon_harness/control.py" install-desktop \
     --runtime-python "$voice_python" --sources "$sources" --data-home "${XDG_DATA_HOME:-$HOME/.local/share}" \
     "$root" "$code" "${XDG_CONFIG_HOME:-$HOME/.config}" "$runtime_version" "${install_request[@]}")
 systemctl --user daemon-reload
+if ! "$python" "$code/sophon_harness/control.py" ensure-tray "$root" --refresh; then
+    printf "Phosphor desktop indicator could not start. See systemctl --user status phosphor-tray.service.\n" >&2
+fi
 if [[ "$timer_install" == new ]]; then systemctl --user enable --now phosphor-update.timer
 else systemctl --user try-restart phosphor-update.timer; fi
 managed_restart=no
@@ -603,11 +606,6 @@ for ((attempt=0; attempt<ready_attempts; attempt++)); do
         fi
         if [[ "$upgrade" == no ]]; then
             systemctl --user enable phosphor.service
-            if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
-                # Close the setup lock descriptor in the long-running tray.
-                nohup /usr/bin/python3 "$root/current/sophon_harness/tray.py" "$root" \
-                    9>&- </dev/null >>"$state/tray.log" 2>&1 &
-            fi
         fi
         printf 'Phosphor is listening. Speak into your microphone. Run phosphor logs to watch the service.\n'
         exit 0

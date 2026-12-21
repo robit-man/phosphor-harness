@@ -4,7 +4,7 @@ import json
 import math
 import sys
 
-from .conversation_recovery import accumulated_reply, copied_caller_reply
+from .conversation_recovery import accumulated_reply, copied_caller_reply, control_present
 
 
 _MONITOR_DRAFT = ContextVar('phosphor_monitor_native_draft', default=False)
@@ -66,7 +66,7 @@ def install_native_recovery(backplane_type):
                 index = options.get('audio_index')
                 previous = next((message['content'] for message in reversed(messages[:index])
                                  if message.get('role') == 'assistant' and message.get('content')), '') if index is not None else ''
-                if (turn is None or getattr(turn, 'calls', ()) or
+                if (control_present(options.get('tools')) or turn is None or getattr(turn, 'calls', ()) or
                         not (copied_caller_reply(getattr(turn, 'text', ''), caller)
                              or accumulated_reply(getattr(turn, 'text', ''), caller, previous))):
                     return turn
