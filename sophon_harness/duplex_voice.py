@@ -369,7 +369,7 @@ class DuplexVoice:
                     and len(self.history[-1]) == 1 and self.history[-1][0].get("_phosphor_interrupted")):
                 self.history.pop()
             self.history.append(messages)
-            if self.recorder is not None:
+            if self.recorder is not None and (len(messages) > 1 or not messages[0].get("_phosphor_interrupted")):
                 self.recorder.record(messages)
 
     def feed(self, seq, pcm):
@@ -464,8 +464,13 @@ class DuplexVoice:
         elif isinstance(event, AcousticTurnDone):
             turn.ended = True
             turn.failed |= event.status != "ok"
+            detail = {"error_code": event.error_code} if event.error_code else {}
+            if event.status != "ok":
+                turn.failure_type = event.error_code or "GenerationFailed"
+                if self.log_voice_diagnostics and event.error:
+                    detail["detail"] = event.error[:512]
             self.log(event="voice_generation_finished", generation=turn.generation, status=event.status,
-                     received_pcm_bytes=turn.received)
+                     received_pcm_bytes=turn.received, **detail)
 
     def play(self):
         turn = self.turn
@@ -609,8 +614,9 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
     history = deque(maxlen=6)
     capture_channels, capture_channel = (1, 0) if with_aec else (channels, channel)
     waiting = False
-    recording = EpisodeRecorder(tools, log) if profile.get("episodic_memory", False) else nullcontext()
     validation_audio = profile.get("live_validation_audio") is True
+    recording = (EpisodeRecorder(tools, log) if profile.get("episodic_memory", False) and not validation_audio
+                 else nullcontext())
     with _stop_on_signal(), recording as recorder, _live_validation_audio(validation_audio, log) as replay:
         while True:
             try:

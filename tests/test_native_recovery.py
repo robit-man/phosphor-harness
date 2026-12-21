@@ -270,3 +270,29 @@ def test_acoustic_confirmation_can_preserve_a_request_misclassified_from_recogni
         speak=False, conversation_disposition=True,
     ))
     assert turns == [NativeAssistantTurn("A spoken passage.", ())]
+
+
+def test_structured_native_intent_is_given_recent_engagement_evidence():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        structured_conversation_intent = True
+
+        def classify_conversation(self, messages, choices, *, cancelled, deliberate, engaged_context,
+                                  room_context, action_review):
+            assert engaged_context is True
+            assert not room_context and not action_review
+            return "respond"
+
+        def complete_turn(self, messages, **options):
+            return NativeAssistantTurn("I'll keep that in mind.", ())
+
+    history = [{"role": "user", "content": "What is a timetable?"},
+               {"role": "assistant", "content": "A plan of event times."},
+               {"role": "user", "content": ""}]
+    events = list(NativeTurnRuntime(Backplane()).run_committed_turn(
+        history, media=SimpleNamespace(user_text="My train departs at five."),
+        speak=False, conversation_disposition=True))
+    assert events == [NativeAssistantTurn("I'll keep that in mind.", ())]

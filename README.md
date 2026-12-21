@@ -401,7 +401,8 @@ original audio and tool evidence, and a persistently copied draft is rejected
 before speech or external action. These controls apply to the native acoustic
 and Ornith paths. In recorded-input qualification, fixture PCM and silence
 drive the real capture clock; physical microphone speech cannot accidentally
-mix with frozen input. The normal microphone path is restored after testing.
+mix with frozen input. Local recorded-input validation leaves the persistent
+owner episode store untouched, and the normal microphone path is restored after testing.
 
 The Personality dialog provides a continuous spectrum from malevolent and caustic
 through deadpan, neutral, playful and sultry to intensely flirtatious delivery.
