@@ -361,3 +361,19 @@ restart. The same authenticated inventory names the actual shell starting direct
 and workspace base so the model can resolve relative paths immediately. Bash and
 the general inventory interface remain available for further inspection. Model-native tool receipts continue to be the authority for whether
 an operation succeeded.
+
+Retained acoustic conversation history keeps the original projected caller audio
+with its separately labeled recognition hypothesis. Native tool feedback reports
+repeated unchanged observations without choosing a tool for the model. An
+unfinished draft that repeats a sustained token pattern is discarded before
+any public speech or tool dispatch, and the runtime retries the original request
+with its real receipts. A second draft may complete intentional repetition.
+
+For native conversation, interrupted and failed replies carry an explicit history
+marker. If an unpublished draft copies the preceding assistant reply and appends
+the current caller's utterance, the runtime retries the same conversation without
+prompt-cache reuse. The model can still intentionally quote or repeat text on the
+retry. PulseAudio remapping and echo-cancellation routes carry their creator's
+process identity, birth time and route identifier. The next connection reclaims
+abandoned owned routes, in dependency order, while preserving routes owned by
+live processes and unrelated audio modules.

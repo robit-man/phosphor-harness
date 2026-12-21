@@ -67,7 +67,7 @@ def test_real_turn_refreshes_resources_on_same_portal_connection(tmp_path):
         if request.url.path == '/api/tools':
             return httpx.Response(200, json={'tools': [CAMERA, SEARCH, SHELL]})
         if request.url.path == '/api/harness/resources':
-            return httpx.Response(200, json={'resources': resources, 'families': FAMILIES, 'working_directory': str(tmp_path)})
+            return httpx.Response(200, json={'resources': resources, 'families': FAMILIES, 'working_directory': str(tmp_path), 'observations': {'default_audio_input': 'actual_mic', 'hardware_monitor_drivers': ['chip']}})
         return httpx.Response(200, json={'result': {'allowlisted_only': True, 'family': 'uncertain',
             'available_tools': ['request_camera_view', 'shell'], 'suggested_tools': ['request_camera_view', 'shell'],
             'results': [{'name': 'request_camera_view'}, {'name': 'shell'}]}})
@@ -94,6 +94,8 @@ def test_real_turn_refreshes_resources_on_same_portal_connection(tmp_path):
     assert 'hardware_monitors' in seen[0][0]
     assert str(tmp_path) in seen[0][0]
     assert 'base for relative workspace paths' in seen[0][0]
+    assert 'actual_mic' in seen[0][0]
+    assert 'chip' in seen[0][0]
 
 
 def test_placeholder_uart_is_not_a_connected_serial_resource(tmp_path):

@@ -51,7 +51,7 @@ def _configured_serial(entry):
         return True
 
 
-def host_resources(*, camera_count=0, sys=Path('/sys'), dev=Path('/dev'), proc=Path('/proc')):
+def host_resources(*, camera_count=0, sys=Path('/sys'), dev=Path('/dev'), proc=Path('/proc'), observations=None):
     classes = sys / 'class'
     network = _entries(classes / 'net')
     wireless = [entry for entry in network if (entry / 'wireless').exists() or (entry / 'phy80211').exists()]
@@ -87,6 +87,7 @@ def host_resources(*, camera_count=0, sys=Path('/sys'), dev=Path('/dev'), proc=P
             pass
     sinks = _command('pactl', 'get-default-sink')
     sources = _command('pactl', 'get-default-source')
+    hardware_monitors = _entries(classes / 'hwmon')
     resources = {
         'desktop': int(display_available()), 'camera': camera_count,
         'audio_output': int(bool(sinks and sinks.strip())),
@@ -95,13 +96,33 @@ def host_resources(*, camera_count=0, sys=Path('/sys'), dev=Path('/dev'), proc=P
         'screen_backlight': len(screen_brightness),
         'keyboard_backlight': len(keyboard_lights),
         'usb': sum((entry / 'idVendor').exists() for entry in _entries(sys / 'bus/usb/devices')),
-        'hardware_monitors': len(_entries(classes / 'hwmon')),
+        'hardware_monitors': len(hardware_monitors),
         'thermal_zones': len(_entries(classes / 'thermal', 'thermal_zone*')),
         'iio_sensors': len(_entries(sys / 'bus/iio/devices', 'iio:device*')),
         'power_supplies': len(_entries(classes / 'power_supply')),
         'input_devices': len(_entries(classes / 'input', 'event*')),
         'network_interfaces': sum((entry / 'device').exists() for entry in network),
     }
+    if observations is not None:
+        # Use only observed identifiers, never attach peripheral-provided prose
+        # or serial numbers to the conversational system context.
+        sensor_drivers = set()
+        for monitor in hardware_monitors:
+            try:
+                name = (monitor / 'name').read_text().strip()
+            except OSError:
+                continue
+            if name and len(name) <= 64 and all(c.isalnum() or c in '._-' for c in name):
+                sensor_drivers.add(name)
+        values = {
+            'default_audio_output': sinks.strip() if resources['audio_output'] else None,
+            'default_audio_input': sources.strip() if resources['audio_input'] else None,
+            'wifi_interfaces': sorted(entry.name for entry in wireless),
+            'bluetooth_controllers': sorted(entry.name for entry in controllers),
+            'serial_ports': sorted(str(dev / entry.name) for entry in serial),
+            'hardware_monitor_drivers': sorted(sensor_drivers),
+        }
+        observations.update({key: value for key, value in values.items() if value})
     return {name: count for name, count in resources.items() if count > 0}
 
 
@@ -172,7 +193,7 @@ def available_catalog(definitions, resources, families, *, visual_session):
     return result
 
 
-def resource_context(resources, *, visual_session, working_directory=None):
+def resource_context(resources, *, visual_session, working_directory=None, observations=None):
     reported = {name: count for name, count in resources.items() if count > 0 and
                 (name != 'camera' or visual_session)}
     context = []
@@ -185,6 +206,9 @@ def resource_context(resources, *, visual_session, working_directory=None):
                        + json.dumps(reported, sort_keys=True, separators=(',', ':'))
                        + '. Use the exposed tool interfaces or shell to inspect details when needed. '
                          'Device presence does not establish a successful operation.')
+    if observations:
+        context.append('Currently observed device identifiers (data labels): ' +
+                       json.dumps(observations, sort_keys=True, separators=(',', ':'), ensure_ascii=False) + '.')
     return '\n'.join(context)
 
 

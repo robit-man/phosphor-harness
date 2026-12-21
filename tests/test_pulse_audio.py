@@ -43,7 +43,8 @@ class PulseAudioTests(unittest.TestCase):
     def test_echo_cancellation_receives_only_the_selected_hardware_channel(self):
         sources = [{"name": "physical", "channel_map": "front-left,front-right,rear-left"}]
         with patch("sophon_harness.pulse_audio._inventory", return_value=sources), \
-                patch("sophon_harness.pulse_audio.os.getpid", return_value=123), \
+                patch("sophon_harness.pulse_audio._new_route_name", return_value="phosphor_duplex_123"), \
+                patch("sophon_harness.pulse_audio.reap_stale_echo_routes"), \
                 patch("sophon_harness.pulse_audio._pactl", side_effect=["30\n", "31\n", "", ""]) as pactl:
             with echo_cancel("physical", "speaker", True, channel=2) as route:
                 self.assertEqual(route, ("phosphor_duplex_123_input", "phosphor_duplex_123_output"))
@@ -62,6 +63,7 @@ class PulseAudioTests(unittest.TestCase):
     def test_failed_echo_cancellation_cleans_up_the_channel_mapping(self):
         sources = [{"name": "physical", "channel_map": "front-left,front-right"}]
         with patch("sophon_harness.pulse_audio._inventory", return_value=sources), \
+                patch("sophon_harness.pulse_audio.reap_stale_echo_routes"), \
                 patch("sophon_harness.pulse_audio._pactl", side_effect=["30", AudioRouteChanged("AEC"), ""]) as pactl:
             with self.assertRaisesRegex(AudioRouteChanged, "AEC"):
                 with echo_cancel("physical", "speaker", True):
@@ -71,6 +73,7 @@ class PulseAudioTests(unittest.TestCase):
     def test_mono_microphone_is_used_directly_and_invalid_channel_is_reported(self):
         sources = [{"name": "physical", "channel_map": "mono"}]
         with patch("sophon_harness.pulse_audio._inventory", return_value=sources), \
+                patch("sophon_harness.pulse_audio.reap_stale_echo_routes"), \
                 patch("sophon_harness.pulse_audio._pactl", side_effect=["31", ""]) as pactl:
             with echo_cancel("physical", "speaker", True):
                 self.assertIn("source_master=physical", pactl.call_args.args)
@@ -131,3 +134,41 @@ def test_wireless_preparation_sends_only_pcm_silence_and_closes_on_cancel():
         process.wait.assert_awaited_once()
 
     asyncio.run(check())
+
+
+def test_reaper_releases_only_dead_owned_routes_in_dependency_order():
+    from sophon_harness.pulse_audio import reap_stale_echo_routes
+
+    active = ['12\tmodule-remap-source\tmaster=device source_name=phosphor_duplex_20_100_200_selected_input',
+              '13\tmodule-echo-cancel\tsource_name=phosphor_duplex_20_100_200_input sink_name=phosphor_duplex_20_100_200_output',
+              '14\tmodule-echo-cancel\tsource_name=other_input sink_name=other_output']
+    stale = ['4\tmodule-remap-source\tmaster=device source_name=phosphor_duplex_10_selected_input',
+             '5\tmodule-echo-cancel\tsource_name=phosphor_duplex_10_input sink_name=phosphor_duplex_10_output']
+    modules = [*stale, *active]
+    removed = []
+
+    def command(*args):
+        if args == ('list', 'short', 'modules'):
+            return '\n'.join(modules)
+        assert args[0] == 'unload-module'
+        removed.append(args[1])
+        modules[:] = [row for row in modules if not row.startswith(args[1]+'\t')]
+        return ''
+
+    with patch('sophon_harness.pulse_audio._pactl', side_effect=command), \
+            patch('sophon_harness.pulse_audio._route_alive', side_effect=lambda route, pid, birth: pid == 20):
+        assert reap_stale_echo_routes() == 2
+        assert reap_stale_echo_routes() == 0
+    assert removed == ['5', '4']
+    assert modules == active
+
+
+def test_versioned_route_owner_accounts_for_pid_reuse():
+    from sophon_harness.pulse_audio import _route_alive
+
+    with patch('sophon_harness.pulse_audio.os.kill'), \
+            patch('sophon_harness.pulse_audio.os.getpid', return_value=99), \
+            patch('sophon_harness.pulse_audio.process_start', return_value=201):
+        assert _route_alive('phosphor_duplex_20_201_500', 20, 201)
+        assert not _route_alive('phosphor_duplex_20_100_500', 20, 100)
+        assert _route_alive('phosphor_duplex_20', 20, None)

@@ -1,0 +1,91 @@
+from threading import Event
+
+import pytest
+
+from sophon_harness.native_recovery import install_native_recovery, repetition_period
+
+
+def test_only_sustained_periodic_tokens_trigger_monitor():
+    assert repetition_period([3, 5, 7, 9] * 24) == 4
+    assert repetition_period([3, 5, 7, 9] * 8) is None
+    assert repetition_period(list(range(512))) is None
+    assert repetition_period([4, 8, 11] * 30 + [5, 3, 1, 0, 2, 7]) is None
+
+
+def test_unfinished_native_draft_retries_original_request_without_dispatch():
+    class Backplane:
+        def __init__(self):
+            self.attempts = []
+
+        def generate_token_ids(self, packed, *, observe=None, **options):
+            return None
+
+        def complete_turn(self, messages, **options):
+            self.attempts.append((messages, options))
+            if len(self.attempts) == 1:
+                raise RuntimeError('Qwen4 exhausted the token budget before finishing the turn')
+            return 'model-produced retry'
+
+    install_native_recovery(Backplane)
+    model = Backplane()
+    messages = [{'role': 'system', 'content': 'Talk with the caller.'}, {'role': 'user', 'content': 'Finish this.'}]
+    media, tools = object(), [{'type': 'function'}]
+    assert model.complete_turn(messages, cancelled=Event(), media=media, tools=tools, audio_index=1, max_new_tokens=512) == 'model-produced retry'
+    revised, options = model.attempts[1]
+    assert revised[1:] == messages[1:]
+    assert 'previous draft did not complete' in revised[0]['content']
+    assert options['media'] is media and options['tools'] is tools and options['max_new_tokens'] == 512
+
+
+def test_periodic_draft_recovery_is_generic_and_second_attempt_can_repeat():
+    class Backplane:
+        tokenizer = object()
+
+        def parse_assistant_ids(self, tokens, tokenizer):
+            return {'content': 'spoken response', 'tool_calls': []}
+
+        def generate_token_ids(self, packed, *, observe=None, **options):
+            tokens = []
+            for token in [1, 2, 3, 4] * 30:
+                tokens.append(token)
+                if observe:
+                    observe(tokens)
+            return tokens, True
+
+        def complete_turn(self, messages, **options):
+            return self.generate_token_ids(None)
+
+    install_native_recovery(Backplane)
+    tokens, finished = Backplane().complete_turn([{'role': 'system', 'content': ''}], cancelled=Event())
+    assert finished and len(tokens) == 120
+
+
+def test_other_native_failures_and_public_prefix_are_not_automatically_replaced():
+    class Backplane:
+        def generate_token_ids(self, packed, *, observe=None, **options):
+            pass
+
+        def complete_turn(self, messages, **options):
+            raise RuntimeError('unrelated native failure')
+
+    install_native_recovery(Backplane)
+    with pytest.raises(RuntimeError, match='unrelated native failure'):
+        Backplane().complete_turn([], cancelled=Event())
+
+
+def test_cancelled_budget_exhaustion_does_not_start_another_draft():
+    class Backplane:
+        calls = 0
+
+        def generate_token_ids(self, packed, *, observe=None, **options):
+            pass
+
+        def complete_turn(self, messages, **options):
+            self.calls += 1
+            options['cancelled'].set()
+            raise RuntimeError('Qwen4 exhausted the token budget before finishing the turn')
+
+    install_native_recovery(Backplane)
+    model = Backplane()
+    assert model.complete_turn([], cancelled=Event()) is None
+    assert model.calls == 1

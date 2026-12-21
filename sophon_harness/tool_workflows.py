@@ -163,3 +163,52 @@ def workflow_context(turn, allowed, requested):
     relevant = (available - set(CORE_TOOLS)) | requested | {step["tool"] for step in outcomes}
     workflows = tuple(workflow for workflow in WORKFLOWS if workflow.tools & relevant & available)
     return workflows, outcomes[-8:]
+
+
+def receipt_progress(turn):
+    """Count observed results and repeated unchanged evidence, keeping the plan native."""
+    calls = {}
+    observations = set()
+    inspection_outputs = set()
+    counts = {'successful': 0, 'errors': 0, 'unchanged_repeats': 0}
+    for message in turn:
+        if message.get('role') == 'assistant':
+            calls.update((call['id'], call['function']) for call in message.get('tool_calls', ())
+                         if 'id' in call and 'function' in call)
+            continue
+        if message.get('role') != 'tool':
+            continue
+        call = calls.get(message.get('tool_call_id'))
+        if not call or call.get('name') != message.get('name'):
+            continue
+        try:
+            envelope = json.loads(message['content'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not isinstance(envelope, dict) or envelope.get('status') not in {'ok', 'error'}:
+            continue
+        status = envelope['status']
+        counts['successful' if status == 'ok' else 'errors'] += 1
+        data = envelope.get('data')
+        if not isinstance(data, dict):
+            continue
+        inspection_output = None
+        if call['name'] == 'shell':
+            # File artifact paths and timing metadata differ between otherwise
+            # identical inspections. Keep the actual process result and effects.
+            effect = data.get('effect_receipt', {})
+            if isinstance(effect, dict) and effect.get('filesystem_change_verified') is True:
+                continue
+            inspection = data.get('intent') == 'inspect'
+            data = {key: data[key] for key in ('stdout', 'stderr', 'exit_code', 'timed_out', 'error') if key in data}
+            if inspection and len(str(data.get('stdout', '')) + str(data.get('stderr', ''))) >= 64:
+                inspection_output = json.dumps([status, data], sort_keys=True, ensure_ascii=False)
+        elif data.get('effect_verified') is True or data.get('task_progress') is True:
+            continue
+        identity = json.dumps([call, status, data], sort_keys=True, ensure_ascii=False)
+        if identity in observations or (inspection_output is not None and inspection_output in inspection_outputs):
+            counts['unchanged_repeats'] += 1
+        observations.add(identity)
+        if inspection_output is not None:
+            inspection_outputs.add(inspection_output)
+    return counts

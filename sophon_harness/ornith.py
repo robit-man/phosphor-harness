@@ -9,6 +9,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
+from difflib import SequenceMatcher
 from io import BytesIO
 import json
 import logging
@@ -25,7 +26,7 @@ from jsonschema import Draft202012Validator
 from referencing import Registry
 from training_suite.evals.audio_bridge import parse_tagged_audio_evidence
 from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall, validate_visible_turn
-from training_suite.sophon_speech import validate_speech_text
+from training_suite.sophon_speech import MARKUP, validate_speech_text
 from training_suite.sophon_affect import AFFECT_GUIDANCE, POINT_CUE_GUIDANCE
 from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
@@ -53,7 +54,8 @@ FAILURE_INSTRUCTIONS = (
 )
 # Adapted from the pinned Qwen Omni Adapters live-call system prompt.
 _VOICE_GUIDANCE = (
-    "Answer the speaker directly in natural speech. Keep setup instructions private. "
+    "Answer the speaker's latest request directly in natural speech. Earlier replies and interrupted turns are history. "
+    "Continue an earlier topic when the speaker refers to it. Keep setup instructions private. "
     "Use get_current_time for the current date, time or zone and preserve its verified weekday."
 )
 _ACTION_GUIDANCE = (
@@ -253,6 +255,28 @@ def _system_instruction(messages, text):
     if messages[0]["role"] == "system":
         return [{**messages[0], "content": messages[0]["content"] + f"\n\n{text}"}, *messages[1:]]
     return [{"role": "system", "content": text}, *messages]
+
+
+def _accumulated_reply(messages, text):
+    """Detect a draft that copies the previous reply followed by the new utterance."""
+    def words(value):
+        if not isinstance(value, str):
+            return []
+        clean = MARKUP.sub("", value).casefold()
+        return "".join(char if char.isalnum() else " " for char in clean).split()
+
+    existing = next((index for index in range(len(messages) - 1, -1, -1)
+                     if operator_request(messages[index])), None)
+    if existing is None:
+        return False
+    caller = words(messages[existing]["content"])
+    previous = next((words(item["content"]) for item in reversed(messages[:existing])
+                     if item["role"] == "assistant" and item.get("content")), [])
+    draft = words(text)
+    return (len(previous) >= 4 and len(caller) >= 4
+            and len(draft) >= len(previous) + len(caller)
+            and SequenceMatcher(None, previous, draft[:len(previous)], autojunk=False).ratio() >= 0.8
+            and draft[-len(caller):] == caller)
 
 
 def _spoken_turn(turn):
@@ -1169,6 +1193,14 @@ class OrnithBackplane:
                 if cancelled.is_set():
                     return None
                 turn = validate_visible_turn(self._decode(message, tools))
+                if (attempt == 0 and live_voice and not require_tool and not turn.calls
+                        and _accumulated_reply(rendered, turn.text)):
+                    logging.getLogger(__name__).warning("Retrying an accumulated conversational draft")
+                    options["cache_prompt"] = False
+                    rendered = _system_instruction(rendered,
+                        "The previous draft copied an earlier reply and appended the latest caller's words. "
+                        "Respond to the latest speaker request. Quote or repeat earlier words when requested.")
+                    continue
                 if require_tool and not turn.calls:
                     raise ValueError("the requested tool call was omitted")
                 calls = []
@@ -1267,6 +1299,8 @@ class OrnithBackplane:
                 message["content"] = heard[index].user_text
                 if index == audio_index and heard[index].visual_evidence:
                     message["content"] += f"\n\nVisual observation from the attached image: {heard[index].visual_evidence}"
+            if message.pop("_phosphor_interrupted", False) and isinstance(message["content"], str):
+                message["content"] += "\n[Runtime: the reply to this earlier turn was interrupted or failed.]"
             if original.get("tool_calls"):
                 message["tool_calls"] = [
                     {**call, "function": {**call["function"], "arguments": json.dumps(call["function"]["arguments"])}}

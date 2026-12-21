@@ -166,7 +166,7 @@ class ToolTests(unittest.TestCase):
 
     def test_catalog_dispatches_registered_shell_directly(self):
         with TemporaryDirectory() as directory, mock.patch("sophon_harness.tools.display_available", return_value=False), \
-                mock.patch.object(PortalTools, "current_resources", return_value=({}, {}, None)):
+                mock.patch.object(PortalTools, "current_resources", return_value=({}, {}, None, {})):
             root = Path(directory)
             token = root / "token"
             token.write_text("a" * 32)
@@ -269,7 +269,7 @@ class ToolTests(unittest.TestCase):
                 return httpx.Response(200, json={"result": next(responses)})
 
             with PortalTools("http://127.0.0.1", token, transport=httpx.MockTransport(handler)) as tools, \
-                    mock.patch.object(tools, "current_resources", return_value=({"wifi": 1}, {}, None)):
+                    mock.patch.object(tools, "current_resources", return_value=({"wifi": 1}, {}, None, {})):
                 names = [item["function"]["name"] for item in active_tools(tools.definitions, [], None)]
                 self.assertIn("scan_wifi_networks", names)
                 self.assertNotIn("network_io", names)

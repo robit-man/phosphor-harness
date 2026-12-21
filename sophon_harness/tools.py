@@ -26,6 +26,7 @@ from .regex_tools import REGEX_BUILD_TOOL, REGEX_EXAMPLE_TOOL, REGEX_FIELDS_TOOL
 from .wifi import WIFI_SCAN_TOOL, wifi_observation
 from .computer import COMPUTER_TOOL, display_available, run_computer
 from .workspace_zip import MAX_MEMBERS
+from .acoustic_history import recognition_text
 from .resources import available_catalog, filter_discovery, host_resources, resource_context
 
 TURN_AUDIO_OBSERVATION = "observe_turn_audio"
@@ -358,7 +359,7 @@ class PortalTools:
                     "Run a Bash command on this device. Compose installed commands and read their output. "
                     "A receipt includes the working directory, exit status, stdout, and stderr. "
                     "With mutate_filesystem, include mutation_paths for the files or directories you expect to change. "
-                    "Use a concise read-only command for inspection or verification. For availability checks, "
+                    "Use a concise read-only command for inspection or verification. Resolve existing paths with actual file listings; capitalization in a speech recognition hypothesis is tentative. For availability checks, "
                     "inspect existing executable or package metadata. Commands that download or install packages "
                     "establish a new capability and require a corresponding request, so avoid them for inventory alone. "
                     "Use the result to close the request or choose the next genuinely necessary check."
@@ -408,7 +409,7 @@ class PortalTools:
 
     @property
     def definitions(self) -> list[dict]:
-        resources, families, _ = self.current_resources()
+        resources, families, _, _ = self.current_resources()
         return self._available_definitions(resources, families, visual_session=True)
 
     def _adapter_result(self, name, arguments):
@@ -525,12 +526,16 @@ class PortalTools:
             directory = inventory.get("working_directory")
             if not isinstance(directory, str) or not Path(directory).is_absolute():
                 directory = None
-            return {key: value for key, value in resources.items() if type(value) is int and value > 0}, families, directory
+            observations = inventory.get("observations", {})
+            if not isinstance(observations, dict):
+                observations = {}
+            return {key: value for key, value in resources.items() if type(value) is int and value > 0}, families, directory, observations
         except (httpx.HTTPError, ValueError, KeyError):
             # The portal and voice client share the host. Older portals can still
             # provide a camera capability receipt; use passive local visibility
             # for the remaining devices until the portal updates.
-            return host_resources(camera_count=int(self.camera_available() is True)), {}, None
+            observations = {}
+            return host_resources(camera_count=int(self.camera_available() is True), observations=observations), {}, None, observations
 
     def camera_available(self):
         try:
@@ -774,22 +779,19 @@ class PortalTools:
         observe = getattr(runtime.backplane, "observe_camera", None)
         media = options.get("media")
         cancelled = options.get("cancelled")
-        evidence = getattr(media, "transcript_evidence", None)
-        if isinstance(evidence, str) and evidence.strip() and messages[-1].get("role") == "user":
+        reference = recognition_text(media)
+        if reference and messages[-1].get("role") == "user":
             *history, user = messages
             if isinstance(user.get("content"), str):
                 # The real projected audio remains attached to this message.
                 # Label the machine transcription as supporting evidence, not a second user instruction.
-                reference = json.dumps(evidence.strip(), ensure_ascii=False)
-                messages = [*history, {**user, "content": (
-                    f"{user['content']}\nSpeech recognition hypothesis for this audio (may be imperfect): {reference}"
-                ).strip()}]
-        resources, families, directory = self.current_resources()
+                messages = [*history, {**user, "content": f"{user['content']}\n{reference}".strip()}]
+        resources, families, directory, observations = self.current_resources()
         definitions = self._available_definitions(resources, families, visual_session=observe is not None)
         names = {item["function"]["name"] for item in definitions}
         if messages and messages[0].get("role") == "system":
             system, *history = messages
-            context = resource_context(resources, visual_session="request_camera_view" in names, working_directory=directory)
+            context = resource_context(resources, visual_session="request_camera_view" in names, working_directory=directory, observations=observations)
             if context:
                 messages = [{**system, "content": f"{system['content']}\n\n{context}"}, *history]
         if hasattr(media, "audio_observation"):

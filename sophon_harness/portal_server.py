@@ -378,7 +378,9 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
     @app.get("/api/harness/resources")
     def resource_inventory():
         require_voice_session()
-        return jsonify({"resources": host_resources(camera_count=len(current_cameras())),
+        observations = {}
+        resources = host_resources(camera_count=len(current_cameras()), observations=observations)
+        return jsonify({"resources": resources, "observations": observations,
                         "working_directory": str(workspace.expanduser().resolve()),
                         "families": {name: item["tools"] for name, item in TOOL_FAMILIES.items()}})
 

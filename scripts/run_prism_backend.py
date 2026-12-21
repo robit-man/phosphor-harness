@@ -232,8 +232,9 @@ def compact_live_prompt(instructions):
         instructions = 'You are Phosphor Prism.' + instructions[len(LEGACY_PRISM_DEFAULT):]
     return (
         "Participate naturally in the live conversation. The current audio is the speaker's latest request. "
-        "Use earlier turns for continuity. Answer in one or two short sentences when sufficient. "
-        "Use exposed tools for observations or actions that the request needs. Use Bash directly for local work. "
+        "Use earlier turns for continuity, but respond to the latest caller message. Earlier assistant claims may be mistaken. "
+        "The actual caller request and observed receipts take priority. Answer in one or two short sentences when sufficient. "
+        "Use exposed tools for observations or actions that the request needs. Ordinary conversation, creative language and requested spoken performances are replies themselves. Use Bash directly for local work. "
         "Discover further interfaces only when necessary. Keep local inspections within the requested scope. Inspect real results and adapt the approach on failure. "
         "Once the requested outcome is known or verified, speak the result immediately. Extra checks must resolve "
         "a specific remaining requirement. Keep uncertainty explicit and avoid unrelated work. "
@@ -244,14 +245,23 @@ def compact_live_prompt(instructions):
 def compact_round_prompt(messages, visible_tools, audio_index):
     """Let the native model choose when its actual receipts satisfy the request."""
     from sophon_harness.tools import current_turn
+    from sophon_harness.tool_workflows import receipt_progress
 
-    if not any(message.get("role") == "tool" for message in current_turn(messages, audio_index)):
+    turn = current_turn(messages, audio_index)
+    if not any(message.get("role") == "tool" for message in turn):
         return messages
     system, *history = messages
     guidance = ("Review the actual current request and tool receipts. If they establish the requested result, "
                 "answer now. Otherwise resolve only the specific missing information or effect. "
                 "Use the tool menu and the reported failure details as needed. Do not repeat a completed check "
                 "or expand the scope without a reason from the request.")
+    progress = receipt_progress(turn)
+    if progress['successful'] or progress['errors']:
+        guidance += (f" Actual executor receipts in this request: {progress['successful']} ok, "
+                     f"{progress['errors']} error. Read the returned evidence to establish the requested outcome.")
+    if progress['unchanged_repeats']:
+        guidance += (f" In this request, {progress['unchanged_repeats']} repeated calls returned the same observation. "
+                     "Assess whether those observations established anything new before choosing the next action.")
     return [{**system, "content": f"{system['content']}\n\n{guidance}"}, *history]
 
 
@@ -259,6 +269,7 @@ def install_compact_voice_context():
     from functools import partial
     try:
         from sophon_harness import tools
+        from sophon_harness.acoustic_history import with_acoustic_history
         from training_suite import sophon_harness_session
     except ImportError:
         return
@@ -266,11 +277,19 @@ def install_compact_voice_context():
     tools.active_tools = partial(tools.active_tools, initial_core=tools.PRISM_CORE_TOOLS)
     sophon_harness_session.phosphor_live_prompt = compact_live_prompt
     sophon_harness_session.phosphor_round_prompt = compact_round_prompt
+    sophon_harness_session.PhosphorConversation = with_acoustic_history(sophon_harness_session.PhosphorConversation)
 
 
 def main():
     if sys.argv[1:2] == ["--_native"]:
         install_delivery_normalizer()
+        try:
+            from training_suite.models.qwen4_audio_backplane import Qwen4AudioBackplane
+        except ImportError:
+            pass  # Other native backplanes have their own completion protocol.
+        else:
+            from sophon_harness.native_recovery import install_native_recovery
+            install_native_recovery(Qwen4AudioBackplane)
         from training_suite.sophon_native_server import add_arguments, run_cli
         parser = argparse.ArgumentParser(description="Pinned Prism acoustic server")
         add_arguments(parser)

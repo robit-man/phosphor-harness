@@ -105,7 +105,7 @@ class _Turn:
         )
         segments = {id(segment.message): segment.heard(drained) for segment in self.speech}
         results = {message["tool_call_id"] for message in self.messages if message["role"] == "tool"}
-        retained = [user]
+        retained = [{**user, "_phosphor_interrupted": True}]
         allowed_results = set()
         for message in self.messages:
             if message["role"] == "tool":

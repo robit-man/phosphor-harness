@@ -4,7 +4,17 @@ import asyncio
 from contextlib import ExitStack, contextmanager, suppress
 import json
 import os
+import re
 import subprocess
+from threading import RLock
+import time
+
+from .voice_sources import process_start
+
+
+_ROUTE_LOCK = RLock()
+_ACTIVE_ROUTES = set()
+_ROUTE_OWNER = re.compile(r'(?:^|\s)source_name=(phosphor_duplex_(\d+)(?:_(\d+)_(\d+))?)_(?:selected_input|input)(?:\s|$)')
 
 
 class AudioRouteChanged(RuntimeError):
@@ -20,6 +30,69 @@ def _pactl(*arguments):
 
 def _inventory(kind):
     return json.loads(_pactl("-f", "json", "list", kind))
+
+
+def _owned_audio_modules():
+    """PulseAudio's older JSON module inventory omits numeric IDs."""
+    owned = []
+    for line in _pactl('list', 'short', 'modules').splitlines():
+        fields = line.split('\t', 2)
+        if len(fields) != 3 or not fields[0].isdigit() or fields[1] not in {'module-remap-source', 'module-echo-cancel'}:
+            continue
+        match = _ROUTE_OWNER.search(fields[2])
+        if match is None:
+            continue
+        route, pid, birth, _ = match.groups()
+        # The echo-cancel module must own both ends of its own named route.
+        if fields[1] == 'module-echo-cancel' and not re.search(
+                rf'(?:^|\s)sink_name={re.escape(route)}_output(?:\s|$)', fields[2]):
+            continue
+        owned.append((fields[0], fields[1], route, int(pid), int(birth) if birth else None))
+    return owned
+
+
+def _route_alive(route, pid, birth):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    if pid == os.getpid() and route not in _ACTIVE_ROUTES:
+        return False
+    actual_birth = process_start(pid) if birth is not None else None
+    return birth is None or actual_birth is None or actual_birth == birth
+
+
+def reap_stale_echo_routes():
+    """Release only this harness's routes whose recorded owner has exited."""
+    with _ROUTE_LOCK:
+        try:
+            modules = _owned_audio_modules()
+        except AudioRouteChanged:
+            return 0
+        removed = 0
+        # Remove the dependent echo-cancellation stream before its remap input.
+        for module in sorted(modules, key=lambda entry: entry[1] != 'module-echo-cancel'):
+            index, _, route, pid, birth = module
+            if _route_alive(route, pid, birth):
+                continue
+            try:
+                # IDs may change after a PulseAudio/PipeWire restart. Recheck
+                # the exact owner identity before unloading any module.
+                if module not in _owned_audio_modules() or _route_alive(route, pid, birth):
+                    continue
+                _pactl('unload-module', index)
+                removed += 1
+            except AudioRouteChanged:
+                continue
+        return removed
+
+
+def _new_route_name():
+    pid = os.getpid()
+    birth = process_start(pid)
+    return f'phosphor_duplex_{pid}_{birth}_{time.monotonic_ns()}' if birth is not None else f'phosphor_duplex_{pid}'
 
 
 def select_input(sources, configured, default):
@@ -40,6 +113,10 @@ def select_devices(source, sink, sources=None, *, prefer_default=False):
     if sources is None:
         sources = _inventory("sources")
     defaults = json.loads(_pactl("-f", "json", "info"))
+    if any(defaults[key].startswith('phosphor_duplex_') for key in ('default_source_name', 'default_sink_name')):
+        if reap_stale_echo_routes():
+            sources = _inventory('sources')
+            defaults = json.loads(_pactl('-f', 'json', 'info'))
     default_source = defaults["default_source_name"]
     if (prefer_default and source is None and not default_source.endswith(".monitor")
             and any(item["name"] == default_source for item in sources)):
@@ -154,27 +231,35 @@ def _temporary_module(*arguments):
 
 @contextmanager
 def echo_cancel(source, sink, enabled, *, channel=0):
+    with _ROUTE_LOCK:
+        reap_stale_echo_routes()
+        name = _new_route_name() if enabled else None
+        if name:
+            _ACTIVE_ROUTES.add(name)
     if not enabled:
         yield source, sink
         return
-    name = f"phosphor_duplex_{os.getpid()}"
     microphone, speaker = f"{name}_input", f"{name}_output"
-    physical = next((device for device in _inventory("sources") if device["name"] == source), {})
-    positions = (physical.get("channel_map") or "").split(",")
-    if not 0 <= channel < len(positions) or not positions[channel]:
-        raise AudioRouteChanged(f"microphone {source} has no channel {channel}; channel map: {positions}")
+    try:
+        physical = next((device for device in _inventory("sources") if device["name"] == source), {})
+        positions = (physical.get("channel_map") or "").split(",")
+        if not 0 <= channel < len(positions) or not positions[channel]:
+            raise AudioRouteChanged(f"microphone {source} has no channel {channel}; channel map: {positions}")
 
-    with ExitStack() as modules:
-        if len(positions) > 1:
-            selected_source = f"{name}_selected_input"
+        with ExitStack() as modules:
+            if len(positions) > 1:
+                selected_source = f"{name}_selected_input"
+                modules.enter_context(_temporary_module(
+                    "module-remap-source", f"master={source}", f"source_name={selected_source}",
+                    "channels=1", f"master_channel_map={positions[channel]}", "channel_map=mono", "remix=no",
+                ))
+                source = selected_source
             modules.enter_context(_temporary_module(
-                "module-remap-source", f"master={source}", f"source_name={selected_source}",
-                "channels=1", f"master_channel_map={positions[channel]}", "channel_map=mono", "remix=no",
+                "module-echo-cancel", f"source_master={source}", f"sink_master={sink}",
+                f"source_name={microphone}", f"sink_name={speaker}", "aec_method=webrtc",
+                "use_master_format=0", "rate=16000", "channels=1",
             ))
-            source = selected_source
-        modules.enter_context(_temporary_module(
-            "module-echo-cancel", f"source_master={source}", f"sink_master={sink}",
-            f"source_name={microphone}", f"sink_name={speaker}", "aec_method=webrtc",
-            "use_master_format=0", "rate=16000", "channels=1",
-        ))
-        yield microphone, speaker
+            yield microphone, speaker
+    finally:
+        with _ROUTE_LOCK:
+            _ACTIVE_ROUTES.discard(name)

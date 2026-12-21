@@ -65,6 +65,54 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(requests[0]["max_tokens"], 384)
         self.assertTrue(requests[0]["cache_prompt"])
 
+    def test_accumulated_reply_uses_model_native_retry_without_cached_prompt(self):
+        requests = []
+        drafts = iter(["[clear]It is on the shelf. What color is the notebook?", "The notebook is blue."])
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content=next(drafts))
+
+        messages = [{"role": "system", "content": "Speak naturally."},
+                    {"role": "user", "content": "Where is the notebook?"},
+                    {"role": "assistant", "content": "It is on the shelf."},
+                    {"role": "user", "content": "What color is the notebook?"}]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            turn = model._structured_generation(messages, [], 160, Event(), live_voice=True)
+        self.assertEqual(turn.text, "The notebook is blue.")
+        self.assertTrue(requests[0]["cache_prompt"])
+        self.assertFalse(requests[1]["cache_prompt"])
+        self.assertEqual(requests[1]["messages"][1:], messages[1:])
+
+    def test_normal_reply_and_independent_quote_are_not_accumulation(self):
+        from sophon_harness.ornith import _accumulated_reply
+
+        messages = [{"role": "assistant", "content": "It is on the shelf."},
+                    {"role": "user", "content": "What color is the notebook?"}]
+        self.assertFalse(_accumulated_reply(messages, "It is on the shelf."))
+        self.assertFalse(_accumulated_reply(messages, "What color is the notebook?"))
+        self.assertFalse(_accumulated_reply(messages, "The notebook is blue."))
+
+    def test_interrupted_history_is_labeled_for_model_and_source_text_is_unchanged(self):
+        from sophon_harness.duplex_voice import _Turn
+
+        history = _Turn(1, heard="Please describe the scenery.").history(interrupted=True, now=1.0)
+        self.assertEqual(history[0]["content"], "Please describe the scenery.")
+        self.assertTrue(history[0]["_phosphor_interrupted"])
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content="Of course. What would you like to discuss?")
+
+        messages = [*history, {"role": "user", "content": "Let's change topics."}]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            model.complete_turn(messages, max_new_tokens=64, cancelled=Event())
+        prior = next(message for message in requests[0]["messages"] if message["role"] == "user")
+        self.assertIn("interrupted or failed", prior["content"])
+        self.assertNotIn("_phosphor_interrupted", prior)
+        self.assertEqual(history[0]["content"], "Please describe the scenery.")
+
     def test_request_timing_records_stage_and_counts_without_message_content(self):
         timings = []
 
