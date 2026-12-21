@@ -13,7 +13,7 @@ camera=(--camera)
 usage() {
     cat <<'USAGE'
 Usage: phosphor [--doctor | --prepare-only] [--manual OPTIONS]
-       phosphor {status|logs|stop|skills|tray|update|model [phosphor|prism]}
+       phosphor {status|logs|stop|skills|tray|observatory|update|model [phosphor|prism]}
        phosphor benchmark [--iterations N] [--max-tokens N]
        phosphor prism-backend [--python PATH] --profile FILE --cuda-memory-limit-mib N [--performance-profile PROFILE] [native server options]
 
@@ -58,7 +58,7 @@ case "${1:-}" in
         [[ -r "$control" ]] || fail "install Phosphor to manage its models"
         if [[ $# -eq 1 ]]; then exec /usr/bin/python3 "$control" selected "$root"; fi
         exec /usr/bin/python3 "$control" select "$root" "$2" ;;
-    status|stop|logs|skills|tray|update)
+    status|stop|logs|skills|tray|observatory|update)
         [[ $# -eq 1 ]] || fail "use phosphor $1 without extra options"
         case "$1" in
             status) exec systemctl --user status phosphor.service ;;
@@ -67,6 +67,9 @@ case "${1:-}" in
             tray)
                 [[ -r "$root/current/sophon_harness/tray.py" ]] || fail "install Phosphor to use the tray"
                 exec /usr/bin/python3 "$root/current/sophon_harness/tray.py" "$root" ;;
+            observatory)
+                [[ -r "$root/current/sophon_harness/runtime_observatory_window.py" ]] || fail "install Phosphor to use the observatory"
+                exec /usr/bin/python3 "$root/current/sophon_harness/runtime_observatory_window.py" "$root" ;;
             update) exec systemctl --user start phosphor-update.service ;;
             skills)
                 [[ -r "$root/service.env" ]] || fail "run phosphor to start the service and initialize local state"
