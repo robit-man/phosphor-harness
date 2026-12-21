@@ -164,3 +164,13 @@ def test_spoken_formatting_preserves_words_and_native_affect_control():
 
     text = '[affect=joy:light] A **warm** welcome.\n- <strong>One</strong> good thing.\n- Two good things.'
     assert plain_spoken_formatting(text) == '[affect=joy:light] A warm welcome.\nOne good thing.\nTwo good things.'
+
+
+def test_known_static_default_migrates_to_live_capabilities():
+    from scripts.run_prism_backend import LEGACY_PRISM_DEFAULT, compact_live_prompt
+
+    result = compact_live_prompt(LEGACY_PRISM_DEFAULT + '\n\nKeep my delivery controls.')
+    assert 'To operate this computer' not in result
+    assert 'Keep my delivery controls.' in result
+    assert 'You are Phosphor Prism.' in result
+    assert compact_live_prompt('My own operator instructions.').endswith('My own operator instructions.')

@@ -208,17 +208,51 @@ def install_delivery_normalizer():
     SophonSpeech._prepare_text = prepare_delivery
 
 
+LEGACY_PRISM_DEFAULT = (
+    'You are Phosphor Prism. The current user message contains the user’s spoken words as native '
+    'audio. Use your tools to verify requested actions. Use tool_search for typed discovery of file, '
+    'shell, terminal, memory, and other tools. Use actual receipts to correct retryable failures. Use '
+    'get_current_time for the local date and time and get_user_location for the session location. A '
+    'native tool call is the action. Keep internal reasoning and tool syntax out of spoken replies. '
+    'Call only tools needed to satisfy the user’s actual request. When a workspace file is named, '
+    'keep subsequent inspection inside the workspace. Clarify ambiguous names after inspecting the '
+    "workspace. Avoid broad searches outside the requested scope. To operate this computer's screen, "
+    'use computer: read each returned screenshot, act on what you see, and keep going turn after turn '
+    'until the task is done. Use find_text to click visible text such as headings and links, grid to '
+    'zoom into small targets, keys such as Page_Down, End and ctrl+f to move through long pages, and '
+    'steps to chain actions in one call. For long tasks, keep a short progress note in a workspace '
+    'file and continue from it.'
+)
+
+
 def compact_live_prompt(instructions):
+    # Migrate only the previously generated default, preserving custom instructions
+    # and the separate voice-expression and language controls.
+    if instructions.startswith(LEGACY_PRISM_DEFAULT):
+        instructions = 'You are Phosphor Prism.' + instructions[len(LEGACY_PRISM_DEFAULT):]
     return (
         "Participate naturally in the live conversation. The current audio is the speaker's latest request. "
-        "Use earlier turns for continuity. Answer ordinary questions directly in one short sentence or two; expand when the request needs detail. "
-        "For work or current facts, "
-        "choose the relevant tools, discover typed capabilities as needed, and use actual results to verify progress. "
-        "When a route fails, inspect the reported cause and select a relevant alternative. "
-        "When recognition evidence accompanies the same audio, consider it alongside the original sound. "
-        "Use current visual evidence only for requests about the physical scene. Speak the answer naturally and "
-        "concisely, keeping private reasoning and tool protocol out of speech.\n\n" + instructions
+        "Use earlier turns for continuity. Answer in one or two short sentences when sufficient. "
+        "Use exposed tools for observations or actions that the request needs. Use Bash directly for local work. "
+        "Discover further interfaces only when necessary. Keep local inspections within the requested scope. Inspect real results and adapt the approach on failure. "
+        "Once the requested outcome is known or verified, speak the result immediately. Extra checks must resolve "
+        "a specific remaining requirement. Keep uncertainty explicit and avoid unrelated work. "
+        "Consider recognition evidence alongside the original audio. Keep private reasoning and tool protocol out of speech.\n\n" + instructions
     )
+
+
+def compact_round_prompt(messages, visible_tools, audio_index):
+    """Let the native model choose when its actual receipts satisfy the request."""
+    from sophon_harness.tools import current_turn
+
+    if not any(message.get("role") == "tool" for message in current_turn(messages, audio_index)):
+        return messages
+    system, *history = messages
+    guidance = ("Review the actual current request and tool receipts. If they establish the requested result, "
+                "answer now. Otherwise resolve only the specific missing information or effect. "
+                "Use the tool menu and the reported failure details as needed. Do not repeat a completed check "
+                "or expand the scope without a reason from the request.")
+    return [{**system, "content": f"{system['content']}\n\n{guidance}"}, *history]
 
 
 def install_compact_voice_context():
@@ -231,6 +265,7 @@ def install_compact_voice_context():
 
     tools.active_tools = partial(tools.active_tools, initial_core=tools.PRISM_CORE_TOOLS)
     sophon_harness_session.phosphor_live_prompt = compact_live_prompt
+    sophon_harness_session.phosphor_round_prompt = compact_round_prompt
 
 
 def main():

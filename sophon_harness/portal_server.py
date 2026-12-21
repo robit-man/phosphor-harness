@@ -90,7 +90,8 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
     from portal.documents import DocumentError, MAX_DOCUMENT_BYTES, SessionDocumentStore
     from portal.episodic_memory import MemoryCapture
     from portal.terminals import TerminalError, TerminalStore
-    from portal.tools import SessionLocationStore, SessionWorkspaceStore, ToolInputError, WebToolSuite
+    from portal.tools import SessionLocationStore, SessionWorkspaceStore, ToolInputError, WebToolSuite, TOOL_FAMILIES
+    from .resources import camera_nodes, host_resources
 
     token = read_token(state / "portal.token", create=True)
     owner = hashlib.sha256(b"omni-voice-session\0" + token.encode()).hexdigest()
@@ -221,7 +222,7 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         path = request.path
         if path not in {"/api/tools", "/api/status", "/api/voice/camera-qr",
                         "/api/harness/attachments", "/api/harness/location", "/api/harness/camera",
-                        "/api/harness/camera-capability",
+                        "/api/harness/camera-capability", "/api/harness/resources",
                         "/api/harness/terminal-password", "/api/harness/memory", "/api/harness/memory/recall",
                         "/api/harness/speak-thinking", "/api/harness/voices"} and not path.startswith(
             ("/api/tools/", "/api/mcp/servers", "/api/files/")
@@ -363,19 +364,28 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
             submitted = False
         return jsonify({"submitted": submitted})
 
+    def current_cameras():
+        if not enable_camera or host_cameras is None:
+            return []
+        stream = getattr(host_cameras, "stream", None)
+        if stream is not None:
+            try:
+                return list(stream.available())
+            except (OSError, RuntimeError, ValueError):
+                return []
+        return camera_nodes(camera_devices)
+
+    @app.get("/api/harness/resources")
+    def resource_inventory():
+        require_voice_session()
+        return jsonify({"resources": host_resources(camera_count=len(current_cameras())),
+                        "working_directory": str(workspace.expanduser().resolve()),
+                        "families": {name: item["tools"] for name, item in TOOL_FAMILIES.items()}})
+
     @app.get("/api/harness/camera-capability")
     def camera_capability():
         require_voice_session()
-        # Discover device nodes without opening a camera or capturing a frame.
-        available = False
-        if enable_camera and host_cameras is not None:
-            stream = getattr(host_cameras, "stream", None)
-            if stream is not None:
-                available = bool(stream.available())
-            else:
-                candidates = map(Path, camera_devices) if camera_devices else Path("/dev").glob("video*")
-                available = any(path.exists() for path in candidates)
-        return jsonify({"available": available})
+        return jsonify({"available": bool(current_cameras())})
 
     @app.post("/api/harness/camera")
     def capture_camera():
@@ -391,6 +401,15 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         if data["mode"] != "still":
             return jsonify({"ok": False, "error": "camera_motion_unsupported",
                             "message": "This voice profile can capture a current still image."})
+        # Refresh candidate paths after hotplug, before any requested capture.
+        if getattr(host_cameras, "stream", None) is None and hasattr(host_cameras, "_candidates"):
+            candidates = current_cameras()
+            with host_cameras._capture_lock:
+                host_cameras._candidates = candidates
+                host_cameras.devices = [device for device in host_cameras.devices if device in candidates]
+            if not candidates:
+                return jsonify({"ok": False, "error": "camera_unavailable",
+                                "message": "No available imaging device was found."})
         try:
             frame = host_cameras.snapshot()
         except (OSError, RuntimeError, ValueError):

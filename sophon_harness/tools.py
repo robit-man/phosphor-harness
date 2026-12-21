@@ -26,6 +26,7 @@ from .regex_tools import REGEX_BUILD_TOOL, REGEX_EXAMPLE_TOOL, REGEX_FIELDS_TOOL
 from .wifi import WIFI_SCAN_TOOL, wifi_observation
 from .computer import COMPUTER_TOOL, display_available, run_computer
 from .workspace_zip import MAX_MEMBERS
+from .resources import available_catalog, filter_discovery, host_resources, resource_context
 
 TURN_AUDIO_OBSERVATION = "observe_turn_audio"
 TURN_AUDIO_TOOL = {"type": "function", "function": {
@@ -383,8 +384,7 @@ class PortalTools:
             tools.setdefault("scan_bluetooth_devices", BLUETOOTH_SCAN_TOOL)
         return tools
 
-    @property
-    def definitions(self) -> list[dict]:
+    def _configured_definitions(self) -> list[dict]:
         definitions = list(self._definitions.values())
         if "browser_interact" in self._definitions and self.skills.status()["promoted"]:
             index = list(self._definitions).index("browser_interact")
@@ -398,6 +398,18 @@ class PortalTools:
                 ),
             }}]
         return definitions
+
+    def _available_definitions(self, resources, families, *, visual_session):
+        if resources.get("desktop"):
+            self._definitions.setdefault("computer", COMPUTER_TOOL)
+        if resources.get("desktop") or resources.get("audio_output"):
+            self._definitions.setdefault("desktop_controls", DESKTOP_CONTROL_TOOL)
+        return available_catalog(self._configured_definitions(), resources, families, visual_session=visual_session)
+
+    @property
+    def definitions(self) -> list[dict]:
+        resources, families, _ = self.current_resources()
+        return self._available_definitions(resources, families, visual_session=True)
 
     def _adapter_result(self, name, arguments):
         deadline = None
@@ -503,6 +515,23 @@ class PortalTools:
             return False
         return value.get("submitted") is True
 
+    def current_resources(self):
+        try:
+            inventory = self._request("GET", "/api/harness/resources", timeout=3)
+            resources = inventory["resources"]
+            families = inventory["families"]
+            if not isinstance(resources, dict) or not isinstance(families, dict):
+                raise ValueError("invalid resource inventory")
+            directory = inventory.get("working_directory")
+            if not isinstance(directory, str) or not Path(directory).is_absolute():
+                directory = None
+            return {key: value for key, value in resources.items() if type(value) is int and value > 0}, families, directory
+        except (httpx.HTTPError, ValueError, KeyError):
+            # The portal and voice client share the host. Older portals can still
+            # provide a camera capability receipt; use passive local visibility
+            # for the remaining devices until the portal updates.
+            return host_resources(camera_count=int(self.camera_available() is True)), {}, None
+
     def camera_available(self):
         try:
             value = self._request("GET", "/api/harness/camera-capability", timeout=2).get("available")
@@ -546,7 +575,7 @@ class PortalTools:
         failure = self.failure_receipt(call.name, result)
         return NativeToolResult(call, "error", failure) if failure else NativeToolResult(call, "ok", result)
 
-    def invoke(self, name: str, arguments: dict, *, browser_receipt=None) -> dict:
+    def invoke(self, name: str, arguments: dict, *, browser_receipt=None, visible_catalog=None) -> dict:
         if name not in self._definitions:
             return {"ok": False, "error": "unknown_tool"}
         if name == "get_news_headlines":
@@ -625,6 +654,8 @@ class PortalTools:
                         "Use desktop_controls for application, player, window and device state. "
                         "Use computer for screen observations and input in the operator's desktop."
                     )
+            if visible_catalog is not None and name in {"tool_search", "get_portal_capabilities"}:
+                receipt = filter_discovery(receipt, *visible_catalog)
             receipt = _bound_observation(name, arguments, receipt)
             serialized = _json(receipt)
             if len(serialized) > MAX_RECEIPT:
@@ -708,7 +739,7 @@ class PortalTools:
         result["retry_mode"] = mode
         return result
 
-    def dispatch(self, call, cancelled: Event, *, learning=None):
+    def dispatch(self, call, cancelled: Event, *, learning=None, visible_catalog=None):
         from training_suite.sophon_runtime import NativeToolResult
 
         if cancelled.is_set():
@@ -727,7 +758,8 @@ class PortalTools:
                         if learning is not None else None
                     ))
         else:
-            result = self.invoke(call.name, call.arguments)
+            options = {"visible_catalog": visible_catalog} if visible_catalog is not None else {}
+            result = self.invoke(call.name, call.arguments, **options)
         failure = self.failure_receipt(call.name, result)
         if failure and learning is not None and call.name == "browser_interact":
             learning.links = {}
@@ -752,15 +784,14 @@ class PortalTools:
                 messages = [*history, {**user, "content": (
                     f"{user['content']}\nSpeech recognition hypothesis for this audio (may be imperfect): {reference}"
                 ).strip()}]
-        definitions = self.definitions
-        camera_exposed = any(item["function"]["name"] == "request_camera_view" for item in definitions)
-        camera_unavailable = camera_exposed and (observe is None or self.camera_available() is False)
-        if camera_unavailable:
-            definitions = [item for item in definitions if item["function"]["name"] != "request_camera_view"]
-            if messages and messages[0].get("role") == "system":
-                system, *history = messages
-                capability = "There is no available physical camera for this voice turn. Screen tools remain available when exposed."
-                messages = [{**system, "content": f"{system['content']}\n\n{capability}"}, *history]
+        resources, families, directory = self.current_resources()
+        definitions = self._available_definitions(resources, families, visual_session=observe is not None)
+        names = {item["function"]["name"] for item in definitions}
+        if messages and messages[0].get("role") == "system":
+            system, *history = messages
+            context = resource_context(resources, visual_session="request_camera_view" in names, working_directory=directory)
+            if context:
+                messages = [{**system, "content": f"{system['content']}\n\n{context}"}, *history]
         if hasattr(media, "audio_observation"):
             definitions = [*definitions, TURN_AUDIO_TOOL]
         browser_learning = BrowserLearningTurn(self._browser, self.skills)
@@ -816,11 +847,10 @@ class PortalTools:
                                                         "message": "Supply the exact link from a web search or the user's request."})
             if call.name == "request_camera_view":
                 return self._camera_result(call, observe, lambda: request, cancelled)
-            result = self.dispatch(call, cancelled, learning=browser_learning)
+            options_for_call = ({"visible_catalog": (names, families)} if call.name in
+                                {"tool_search", "get_portal_capabilities"} else {})
+            result = self.dispatch(call, cancelled, learning=browser_learning, **options_for_call)
             if result.status == "ok" and isinstance(result.data, dict):
-                if camera_unavailable and call.name == "tool_search" and isinstance(result.data.get("available_tools"), list):
-                    names = [name for name in result.data["available_tools"] if name != "request_camera_view"]
-                    result = NativeToolResult(call, result.status, {**result.data, "available_tools": names})
                 remember_observed_urls(call.name, result.data)
             return result
 

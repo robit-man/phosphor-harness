@@ -348,3 +348,16 @@ python scripts/run_transcription_worker.py --weights /path/to/local/whisper-chec
 ## Source and attribution
 
 The tool API and catalog come from Qwen Omni Adapters. The committed-turn runtime and the Ornith audio bridge come from Fine-Tuning Suite. [Ornith 1.5 9B](https://huggingface.co/ornith-ai/Ornith-1.5-9B) is MIT-licensed. Its [published GGUF artifacts](https://huggingface.co/cudabenchmarktest/Ornith-1.5-9B-Omni-Audio-Bridge-GGUF) include Apache-2.0 components from Qwen3-Omni. The Talker, decoder, and vocoder come from [Sophon Realtime 4B E2E](https://huggingface.co/adventists-ai/Sophon-Realtime-4B-E2E) under Apache-2.0. Operator checkpoints, cloned voice profiles, credentials, and recorded conversations live outside this repository.
+
+### Live resource discovery
+
+The authenticated local tool portal reports passive host inventory before each
+voice turn. The runtime uses that inventory to select device tool schemas,
+action enums and typed discovery results. Camera candidates are checked through
+OS metadata, and a camera is opened only for a requested capture. Device classes,
+audio endpoints, desktop controls, connectivity and sensor availability are
+observed again on the next turn, so hot-plugged hardware does not require a model
+restart. The same authenticated inventory names the actual shell starting directory
+and workspace base so the model can resolve relative paths immediately. Bash and
+the general inventory interface remain available for further inspection. Model-native tool receipts continue to be the authority for whether
+an operation succeeded.
