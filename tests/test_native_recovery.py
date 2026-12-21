@@ -16,6 +16,25 @@ def test_addressee_evidence_requires_a_grounded_quote_and_established_side_excha
                                        room_context=True)
 
 
+def test_qwen_native_addressee_proof_uses_current_audio_and_grounded_text():
+    import json
+    from training_suite.models.qwen4_audio_backplane import Qwen4AudioBackplane
+
+    model = Qwen4AudioBackplane.__new__(Qwen4AudioBackplane)
+    outputs = iter(["OTHER_ADDRESS | Alex", "OTHER_ADDRESS | Alex"])
+    audio = object()
+
+    def assess(messages, *, cancelled, media, deliberate, output_tokens):
+        assert media is audio and deliberate
+        return next(outputs)
+
+    model._conversation_assessment = assess
+    for speech, expected in (("Alex, are you coming?", "elsewhere"), ("Are you coming?", "ambiguous")):
+        messages = [{"role": "system", "content": "Assess addressee."}, {"role": "user", "content": json.dumps({
+            "latest_room_speech": speech, "recent_unaddressed_room_speech": []})}]
+        assert model.classify_address_evidence(messages, media=audio, cancelled=Event()) == expected
+
+
 def test_uncertain_native_draft_and_its_retry_receive_semantic_review():
     from types import SimpleNamespace
     from training_suite.models.native_turn import NativeAssistantTurn
