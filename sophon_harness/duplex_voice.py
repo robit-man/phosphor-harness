@@ -575,6 +575,11 @@ def _capture_stream(source, channels, channel, loop, verify_route, ready, replay
                             pending, dtype="<i2").reshape(-1, channels)[:, channel].tobytes()
                         pending.clear()
                         if replay is not None:
+                            # Recorded-input qualification uses the actual capture
+                            # clock and speaker route, with fixture silence between
+                            # packets. Ambient microphone speech must not enter
+                            # a frozen replay or contaminate its retained history.
+                            pcm = bytes(INPUT_FRAME_BYTES)
                             with suppress(BlockingIOError):
                                 fixture = replay.recv(INPUT_FRAME_BYTES + 1)
                                 if len(fixture) == INPUT_FRAME_BYTES:

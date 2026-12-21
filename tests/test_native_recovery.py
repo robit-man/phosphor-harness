@@ -189,3 +189,84 @@ def test_repeated_copied_drafts_never_get_released():
             speak=False, conversation_disposition=True,
         ))
     assert backplane.attempts == 3
+
+
+def test_unaddressed_conversation_context_is_ephemeral_and_never_enters_main_prompt():
+    import json
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        decisions = iter(["ignore", "ignore", "respond", "respond"])
+        observations = []
+
+        def classify_conversation(self, messages, choices, *, cancelled):
+            self.observations.append(json.loads(messages[-1]["content"]))
+            return next(self.decisions)
+
+        def complete_turn(self, messages, **options):
+            assert "earlier unrelated conversation" not in str(messages)
+            return NativeAssistantTurn("A direct answer.", ())
+
+    backplane = Backplane()
+    runtime = NativeTurnRuntime(backplane)
+    for transcript in ("earlier unrelated conversation", "more side conversation", "a new question", "a follow-up"):
+        list(runtime.run_committed_turn([{"role": "user", "content": ""}],
+             media=SimpleNamespace(transcript_evidence=transcript), speak=False, conversation_disposition=True))
+    assert backplane.observations[1]["recent_unaddressed_room_speech"] == ["earlier unrelated conversation"]
+    assert backplane.observations[2]["recent_unaddressed_room_speech"] == [
+        "earlier unrelated conversation", "more side conversation",
+    ]
+    assert backplane.observations[3]["recent_unaddressed_room_speech"] == []
+
+
+def test_semantic_recovery_cannot_dispatch_an_unrelated_action_after_copy():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        decisions = iter(["respond", "retry", "ignore"])
+        drafts = iter([
+            NativeAssistantTurn("Several large containers", ()),
+            NativeAssistantTurn("", (NativeToolCall("action", "inspect", {}),)),
+        ])
+
+        def classify_conversation(self, messages, choices, *, cancelled):
+            return next(self.decisions)
+
+        def complete_turn(self, messages, **options):
+            return next(self.drafts)
+
+    results = list(NativeTurnRuntime(Backplane()).run_committed_turn(
+        [{"role": "user", "content": ""}], media=SimpleNamespace(transcript_evidence="We have several large containers to ship."),
+        tools=[{"type": "function", "function": {"name": "inspect", "parameters": {"type": "object"}}}],
+        dispatch=lambda *_: pytest.fail("unrelated action must not be dispatched"),
+        speak=False, conversation_disposition=True,
+    ))
+    assert results == [NativeAssistantTurn("", (), "ignored")]
+
+
+def test_acoustic_confirmation_can_preserve_a_request_misclassified_from_recognition():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        def classify_conversation(self, messages, choices, *, cancelled):
+            return "ignore" if "respond" in choices else "accept"
+
+        def classify_conversation_audio(self, messages, choices, *, media, cancelled):
+            assert media.transcript_evidence
+            return "repeat"
+
+        def complete_turn(self, messages, **options):
+            return NativeAssistantTurn("A spoken passage.", ())
+
+    turns = list(NativeTurnRuntime(Backplane()).run_committed_turn(
+        [{"role": "user", "content": ""}],
+        media=SimpleNamespace(transcript_evidence="Say a spoken passage."),
+        speak=False, conversation_disposition=True,
+    ))
+    assert turns == [NativeAssistantTurn("A spoken passage.", ())]
