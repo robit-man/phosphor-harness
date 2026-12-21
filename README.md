@@ -377,3 +377,10 @@ retry. PulseAudio remapping and echo-cancellation routes carry their creator's
 process identity, birth time and route identifier. The next connection reclaims
 abandoned owned routes, in dependency order, while preserving routes owned by
 live processes and unrelated audio modules.
+
+Live speech refreshes its synthesis idle deadline when PCM arrives and excludes
+consumer backpressure from the synthesis clock. This uses the pinned speech
+engine's existing streaming controls, preserving its bounded output and
+cancellation semantics. A failed utterance logs the actual speech error category,
+message, and received/submitted PCM bytes. Its retained history marks the earlier
+turn as interrupted or failed and leaves the speaker's newest request in charge.

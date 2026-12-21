@@ -105,7 +105,7 @@ class _Turn:
         )
         segments = {id(segment.message): segment.heard(drained) for segment in self.speech}
         results = {message["tool_call_id"] for message in self.messages if message["role"] == "tool"}
-        retained = [{**user, "_phosphor_interrupted": True}]
+        retained = [{**user, "_phosphor_interrupted": self.failure_type or True}]
         allowed_results = set()
         for message in self.messages:
             if message["role"] == "tool":
@@ -397,6 +397,10 @@ class DuplexVoice:
         if isinstance(event, NativeSpeechFailure):
             turn.failed = True
             turn.segment_complete = True
+            turn.failure_type = event.error_type or "NativeSpeechFailure"
+            self.log(event="voice_speech_failed", generation=turn.generation,
+                     error_type=turn.failure_type, detail=event.message[:512],
+                     received_pcm_bytes=turn.received, submitted_pcm_bytes=turn.submitted)
             return
         if not turn.failed:
             turn.close_segment()

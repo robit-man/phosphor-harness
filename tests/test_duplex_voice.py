@@ -98,6 +98,22 @@ class DuplexVoiceTests(unittest.TestCase):
             time.sleep(0.005)
         self.assertTrue(predicate())
 
+    def test_native_speech_failure_reports_real_error_and_retains_interrupted_history(self):
+        from sophon_harness.duplex_voice import _Turn
+        from training_suite.sophon_runtime import NativeSpeechFailure
+
+        loop, _, _, _, events = self.make_loop({}, with_tool=False)
+        turn = _Turn(1, generation=2, heard="Describe a garden.", received=32000, submitted=16000)
+        loop._event(turn, NativeSpeechFailure("Synthesis deadline exceeded", "SophonSpeechDeadlineExceeded"))
+        self.assertTrue(turn.failed)
+        self.assertEqual(turn.failure_type, "SophonSpeechDeadlineExceeded")
+        self.assertEqual(turn.history(interrupted=True, now=1.0)[0]["_phosphor_interrupted"], turn.failure_type)
+        event = events[-1]
+        self.assertEqual(event["event"], "voice_speech_failed")
+        self.assertEqual(event["detail"], "Synthesis deadline exceeded")
+        self.assertEqual(event["received_pcm_bytes"], 32000)
+        self.assertEqual(event["submitted_pcm_bytes"], 16000)
+
     def test_resuming_a_draft_keeps_audio_and_prevents_speculative_tool_execution(self):
         loop, backplane, speech, tools, events = self.make_loop({
             0: [SpeechBoundary("speech_started", 0)],

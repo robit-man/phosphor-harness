@@ -174,3 +174,19 @@ def test_known_static_default_migrates_to_live_capabilities():
     assert 'Keep my delivery controls.' in result
     assert 'You are Phosphor Prism.' in result
     assert compact_live_prompt('My own operator instructions.').endswith('My own operator instructions.')
+
+
+def test_live_speech_progress_uses_existing_synthesis_deadline_controls(monkeypatch):
+    from training_suite.sophon_speech import SophonSpeech
+    from scripts.run_prism_backend import install_delivery_normalizer
+    from sophon_harness.voice import ManagedSpeech
+
+    monkeypatch.setattr(SophonSpeech, "__init__", SophonSpeech.__init__)
+    monkeypatch.setattr(SophonSpeech, "_prepare_text", SophonSpeech._prepare_text)
+    install_delivery_normalizer()
+    worker = SophonSpeech("ws://127.0.0.1:18213/tts")
+    assert worker.refresh_on_pcm and worker.exclude_consumer_wait
+    managed = ManagedSpeech("ws://127.0.0.1:18213/tts", None, Path("/tmp"))
+    assert managed.refresh_on_pcm and managed.exclude_consumer_wait
+    explicit = SophonSpeech("ws://127.0.0.1:18213/tts", refresh_on_pcm=False)
+    assert not explicit.refresh_on_pcm and explicit.exclude_consumer_wait
