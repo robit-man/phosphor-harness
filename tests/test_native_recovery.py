@@ -63,7 +63,7 @@ def test_model_selected_public_update_is_spoken_and_never_dispatched_to_device()
         drafts = iter([NativeAssistantTurn('', (update, inspect_call)), NativeAssistantTurn('The state is ready.', ())])
 
         def classify_conversation(self, messages, choices, **options):
-            return 'respond' if 'respond' in choices else 'accept'
+            return 'task' if 'task' in choices else 'accept'
 
         def complete_turn(self, messages, **options):
             assert any(tool['function']['name'] == 'conversation_update' for tool in options['tools'])
@@ -86,6 +86,31 @@ def test_model_selected_public_update_is_spoken_and_never_dispatched_to_device()
     assert isinstance(events[2], NativeSpeechSegmentDone)
     assert events[3] == NativeToolResult(update, 'ok', {'speech_rendered': True})
     assert dispatched == [inspect_call]
+
+
+def test_direct_conversation_does_not_offer_progress_as_a_second_speech_path():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        def classify_conversation(self, messages, choices, **options):
+            return "respond"
+
+        def complete_turn(self, messages, **options):
+            assert all(tool["function"]["name"] != "conversation_update" for tool in options["tools"])
+            return NativeAssistantTurn("The morning has been quiet.", ())
+
+    class Speech:
+        def frames(self, text, language, *, cancelled):
+            yield b'\x01\x00'
+
+    tool = {'type': 'function', 'function': {'name': 'inspect', 'parameters': {'type': 'object'}}}
+    events = list(NativeTurnRuntime(Backplane(), Speech()).run_committed_turn(
+        [{'role': 'user', 'content': ''}], media=SimpleNamespace(transcript_evidence='How is your morning?'),
+        tools=[tool], dispatch=lambda *_: pytest.fail("A conversational answer needs no tool"),
+        conversation_disposition=True))
+    assert [event.text for event in events if isinstance(event, NativeAssistantTurn)] == ["The morning has been quiet."]
 
 
 def test_native_public_style_review_preserves_answer_and_requested_words():
@@ -169,10 +194,10 @@ def test_qwen_admission_returns_only_model_selected_public_words_for_task():
     from training_suite.models.qwen4_audio_backplane import Qwen4AudioBackplane
 
     model = Qwen4AudioBackplane.__new__(Qwen4AudioBackplane)
-    outputs = iter(["TASK | I'll see what is running.", "TASK", "RESPOND"])
+    outputs = iter(["TASK | I'll see what is running.", "TASK", "RESPOND", '```json\n{"decision":"RESPOND"}\n```', '{"decision":"TASK","acknowledgment":"I will inspect it."}'])
     model._conversation_assessment = lambda *_, **__: next(outputs)
     choices = ("respond", "task", "ignore")
-    for expected in (("task", "I'll see what is running."), ("task", ""), "respond"):
+    for expected in (("task", "I'll see what is running."), ("task", ""), "respond", "respond", ("task", "I will inspect it.")):
         assert model.classify_conversation([], choices, cancelled=Event()) == expected
 
 
