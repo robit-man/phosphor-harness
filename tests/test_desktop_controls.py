@@ -359,14 +359,64 @@ def test_managed_prism_runtime_is_refreshed_on_package_update(tmp_path, monkeypa
         "portal_service": "phosphor-prism-portal.service", "service": "phosphor-prism-backend.service",
         "runtime_managed": True,
     }))
+    (tmp_path / "selection.json").write_text('{"model":"prism"}')
     code = tmp_path / "release"
     code.mkdir()
     control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.61", [])
+    commands.clear()
     control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.62", [])
     assert commands == [("try-restart", "phosphor-prism-portal.service"),
+                        ("is-enabled", "--quiet", "phosphor-prism-backend.service"),
+                        ("disable", "--no-reload", "phosphor-prism-backend.service"),
+                        ("is-active", "--quiet", control.SERVICE),
                         ("try-restart", "phosphor-prism-backend.service")]
+    commands.clear()
     control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.62", [])
-    assert len(commands) == 2
+    assert all(command[0] != "try-restart" for command in commands)
+
+
+def test_registered_prism_weights_follow_listening_lifecycle(tmp_path, monkeypatch):
+    commands = []
+    monkeypatch.setattr(control, "systemctl", lambda *args, **_kwargs: commands.append(args))
+    control.manage_prism_backend(tmp_path, "start")
+    control.manage_prism_backend(tmp_path, "stop")
+    assert commands == []
+
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "managed-prism-backend.json").write_text('{"service":"phosphor-prism-backend.service"}')
+    (tmp_path / "selection.json").write_text('{"model":"prism"}')
+    control.manage_prism_backend(tmp_path, "start")
+    control.manage_prism_backend(tmp_path, "stop")
+    (tmp_path / "selection.json").write_text('{"model":"phosphor"}')
+    control.manage_prism_backend(tmp_path, "start")
+    assert commands == [("start", "--no-block", "phosphor-prism-backend.service"),
+                        ("stop", "--no-block", "phosphor-prism-backend.service")]
+
+
+def test_install_does_not_wake_paused_managed_prism(tmp_path, monkeypatch):
+    from sophon_harness import tray_reload
+
+    commands = []
+    def systemctl(*args, **_kwargs):
+        commands.append(args)
+        if args[0] == "is-active":
+            raise RuntimeError("inactive")
+
+    monkeypatch.setattr(control, "systemctl", systemctl)
+    monkeypatch.setattr(tray_reload, "reload_running_trays", lambda root: None)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "managed-prism-backend.json").write_text('{"service":"phosphor-prism-backend.service","runtime_managed":true}')
+    (tmp_path / "selection.json").write_text('{"model":"prism"}')
+    code = tmp_path / "release"
+    code.mkdir()
+    control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.86", [])
+    commands.clear()
+    control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.87", [])
+    assert ("disable", "--no-reload", "phosphor-prism-backend.service") in commands
+    assert ("stop", "--no-block", "phosphor-prism-backend.service") in commands
+    assert all(command[0] not in {"start", "try-restart"} for command in commands)
 
 
 def test_desktop_installs_supervised_tray_and_login_entrypoint(tmp_path):

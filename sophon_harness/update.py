@@ -18,10 +18,10 @@ from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 if __package__:
-    from .control import read_json
+    from .control import managed_prism_service, read_json
     from .runtime_observatory import publish_runtime_event
 else:
-    from control import read_json
+    from control import managed_prism_service, read_json
     from runtime_observatory import publish_runtime_event
 
 REGISTRY = "registry.npmjs.org"
@@ -124,10 +124,7 @@ def refresh_weights(root, current):
         if prism_pending.exists():
             managed = root / "state/managed-prism-backend.json"
             if managed.is_file():
-                config = read_json(managed)
-                unit = config.get("service")
-                if not isinstance(unit, str) or not re.fullmatch(r"phosphor-prism(?:-[a-z0-9-]+)?\.service", unit):
-                    raise ValueError("Invalid locally managed Prism backend service.")
+                unit = managed_prism_service(root)
                 if subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], check=False).returncode == 0:
                     subprocess.run(["systemctl", "--user", "reset-failed", unit], check=True)
                     subprocess.run(["systemctl", "--user", "try-restart", unit], check=True)

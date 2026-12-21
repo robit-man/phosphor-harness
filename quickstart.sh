@@ -557,6 +557,7 @@ StartLimitBurst=2
 [Service]
 Type=exec
 ExecStart=/bin/bash $(systemd_arg "$code/scripts/supervise_service.sh") $(systemd_arg "$config")
+ExecStopPost=/usr/bin/python3 $(systemd_arg "$code/sophon_harness/control.py") stop-managed-prism $(systemd_arg "$root")
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20

@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -73,6 +74,26 @@ def systemctl(*args, timeout=30):
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "The service command failed.")
     return result.stdout
+
+
+def managed_prism_service(root):
+    path = root / "state/managed-prism-backend.json"
+    if not path.is_file():
+        return None
+    unit = read_json(path).get("service")
+    if not isinstance(unit, str) or not re.fullmatch(r"phosphor-prism(?:-[a-z0-9-]+)?\.service", unit):
+        raise ValueError("Invalid locally managed Prism backend service.")
+    return unit
+
+
+def manage_prism_backend(root, action):
+    """Tie local managed weights to the listening service's lifecycle."""
+    unit = managed_prism_service(root)
+    if unit is None:
+        return
+    if action == "start" and selected_model(root) != "prism":
+        return
+    systemctl(action, "--no-block", unit)
 
 
 def change_selection(root, *, model=None, prism=None):
@@ -213,13 +234,30 @@ Categories=Utility;
     if sources is not None:
         installed["sources"] = str(sources)
     write_file(root / "installed.json", json.dumps(installed) + "\n")
+    managed = read_json(root / "state/managed-prism-backend.json", {})
+    if (previous_version and previous_version != version
+            and managed.get("portal_service") == "phosphor-prism-portal.service"):
+        systemctl("try-restart", "phosphor-prism-portal.service")
+    unit = managed_prism_service(root)
+    if unit is not None:
+        # The listening service starts its registered backend when needed.
+        # Independent boot activation would load weights even when paused.
+        try:
+            systemctl("is-enabled", "--quiet", unit)
+        except RuntimeError:
+            pass
+        else:
+            systemctl("disable", "--no-reload", unit)
+        try:
+            systemctl("is-active", "--quiet", SERVICE)
+        except RuntimeError:
+            manage_prism_backend(root, "stop")
+        else:
+            if selected_model(root) != "prism":
+                manage_prism_backend(root, "stop")
+            elif previous_version and previous_version != version and managed.get("runtime_managed") is True:
+                systemctl("try-restart", unit, timeout=120)
     if previous_version and previous_version != version:
-        managed = read_json(root / "state/managed-prism-backend.json", {})
-        if managed.get("portal_service") == "phosphor-prism-portal.service":
-            systemctl("try-restart", "phosphor-prism-portal.service")
-        if (managed.get("runtime_managed") is True
-                and managed.get("service") == "phosphor-prism-backend.service"):
-            systemctl("try-restart", "phosphor-prism-backend.service", timeout=120)
         if __package__:
             from .tray_reload import reload_running_trays
         else:
@@ -231,7 +269,7 @@ Categories=Utility;
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="command", required=True)
-    for name in ("selected", "select"):
+    for name in ("selected", "select", "start-managed-prism", "stop-managed-prism"):
         action = actions.add_parser(name)
         action.add_argument("root", type=Path)
         if name == "select":
@@ -254,6 +292,10 @@ def main():
             print(selected_model(args.root))
         elif args.command == "select":
             change_selection(args.root, model=args.model)
+        elif args.command == "start-managed-prism":
+            manage_prism_backend(args.root, "start")
+        elif args.command == "stop-managed-prism":
+            manage_prism_backend(args.root, "stop")
         elif args.command == "ensure-tray":
             if __package__:
                 from .tray_reload import ensure_tray

@@ -18,6 +18,7 @@ unlink "$state/voice-activity.json" 2>/dev/null || :
 unlink "$state/dreaming.active" 2>/dev/null || :
 selected=$("$voice_python" -m sophon_harness.control selected "$root")
 if [[ "$selected" == prism ]]; then
+    "$voice_python" -m sophon_harness.control start-managed-prism "$root"
     export PYTHONPATH="$sources/prism_client:$PYTHONPATH"
     exec "$voice_python" -m sophon_harness.prism --root "$root" \
         --vad "$sources/sophon_realtime/e2e/config/silero_vad.onnx" \
