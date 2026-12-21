@@ -1310,7 +1310,7 @@ class OrnithBackplane:
                                  "name": "conversation_intent", "strict": True, "schema": schema,
                              }})
         decision = _arguments(message.get("content"))
-        if decision["addressee"] == "elsewhere" or (room_context and decision["invitation"] == "no_invitation"):
+        if decision["addressee"] == "elsewhere" or ((room_context or review) and decision["invitation"] == "no_invitation"):
             return "ignore"
         if review:
             if action_review and decision["addressee"] != "phosphor" and decision["invitation"] != "invited":
