@@ -390,3 +390,8 @@ receive one model-native retry. The original caller audio, genuine receipts and
 conversation remain available, and the model can still intentionally repeat text
 when requested. The same conversational comparison applies to the native acoustic
 and Ornith paths.
+
+The live harness allows continuous synthesized replies of up to five minutes
+through the pinned speech engine's per-utterance duration setting. Existing
+standalone synthesis callers retain their default 60-second aggregate limit.
+The live playback path preserves original PCM frames and the cancellation fence.

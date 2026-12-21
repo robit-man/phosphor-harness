@@ -186,7 +186,9 @@ def test_live_speech_progress_uses_existing_synthesis_deadline_controls(monkeypa
     install_delivery_normalizer()
     worker = SophonSpeech("ws://127.0.0.1:18213/tts")
     assert worker.refresh_on_pcm and worker.exclude_consumer_wait
+    assert worker.max_audio_bytes == 300 * 24_000 * 2
     managed = ManagedSpeech("ws://127.0.0.1:18213/tts", None, Path("/tmp"))
     assert managed.refresh_on_pcm and managed.exclude_consumer_wait
+    assert managed.max_audio_bytes == worker.max_audio_bytes
     explicit = SophonSpeech("ws://127.0.0.1:18213/tts", refresh_on_pcm=False)
     assert not explicit.refresh_on_pcm and explicit.exclude_consumer_wait

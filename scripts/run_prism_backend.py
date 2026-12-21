@@ -209,6 +209,7 @@ def install_delivery_normalizer():
         # the existing hard utterance-size and cancellation limits.
         kwargs.setdefault("refresh_on_pcm", True)
         kwargs.setdefault("exclude_consumer_wait", True)
+        kwargs.setdefault("max_audio_seconds", 300)
         initialize(self, *args, **kwargs)
 
     SophonSpeech.__init__ = initialize_live_stream
