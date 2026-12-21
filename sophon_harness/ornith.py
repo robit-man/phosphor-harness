@@ -154,6 +154,7 @@ class AudioTurn:
     visual_requires_tool: bool = False
     audio_observation: str = ""
     grounded_task: GroundedTask | None = None
+    admission_pcm: bytes = b""
 
 
 def image_part(path) -> dict:
@@ -1269,22 +1270,65 @@ class OrnithBackplane:
 
     def prepare_conversation_media(self, media):
         if media.user_text is None:
+            media.admission_pcm = media.pcm
             self._perceive(media)
 
-    def classify_conversation(self, messages, choices, *, cancelled):
-        # Constrained native classification is a small text-only request. It
-        # cannot issue actions and shares the same resident backbone.
+    structured_conversation_intent = True
+
+    def classify_conversation(self, messages, choices, *, cancelled, deliberate=False, room_context=False, action_review=False):
+        # Identify the addressee before deciding whether the speaker's request
+        # or the proposed response calls for this model's participation.
         if cancelled.is_set():
             return None
+        review = "accept" in choices
+        system, *history = messages
+        instructions = (
+            "Return JSON. State addressee evidence in at most twelve words, then classify the addressee independently "
+            "of whether the utterance is a question or request. Use 'elsewhere' only for positive evidence "
+            "of another addressee or an ongoing unrelated exchange. Use 'uncertain' when the evidence "
+            "does not establish who is addressed. An addressed request for Phosphor does not need its name. "
+            "Independently classify whether the speaker actually invites Phosphor to participate. "
+            "Use 'invited' for a genuine invitation, 'no_invitation' for speech that doesn't invite participation, "
+            "or 'uncertain' if the evidence is ambiguous. "
+        )
+        field = "adequacy" if review else "intent"
+        decisions = ["fulfills_request", "needs_revision"] if review else ["conversation", "requested_words"]
+        instructions += (
+            "Judge whether the proposed response fulfills the actual request." if review
+            else "Identify whether the addressed speaker requests rendering of supplied words or ordinary conversation."
+        )
+        messages = [{**system, "content": system["content"] + " " + instructions}, *history]
         schema = {"type": "object", "additionalProperties": False, "properties": {
-            "decision": {"type": "string", "enum": list(choices)},
-        }, "required": ["decision"]}
-        message = self._chat(messages, max_tokens=32,
-                             chat_template_kwargs={"enable_thinking": False},
+            "addressee_evidence": {"type": "string"},
+            "addressee": {"type": "string", "enum": ["phosphor", "elsewhere", "uncertain"]},
+            "invitation": {"type": "string", "enum": ["invited", "no_invitation", "uncertain"]},
+            field: {"type": "string", "enum": decisions},
+        }, "required": ["addressee_evidence", "addressee", "invitation", field]}
+        message = self._chat(messages, max_tokens=192,
+                             chat_template_kwargs={"enable_thinking": True}, reasoning_budget_tokens=64,
                              response_format={"type": "json_schema", "json_schema": {
                                  "name": "conversation_intent", "strict": True, "schema": schema,
                              }})
-        return _arguments(message.get("content"))["decision"]
+        decision = _arguments(message.get("content"))
+        if decision["addressee"] == "elsewhere" or (room_context and decision["invitation"] == "no_invitation"):
+            return "ignore"
+        if review:
+            if action_review and decision["addressee"] != "phosphor" and decision["invitation"] != "invited":
+                return "ignore" if room_context else "retry"
+            return "accept" if decision["adequacy"] == "fulfills_request" else "retry"
+        if decision["addressee"] == "uncertain":
+            return "uncertain"
+        return "repeat" if decision["intent"] == "requested_words" else "respond"
+
+    def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False, room_context=False, action_review=False):
+        if not media.admission_pcm or cancelled.is_set():
+            return None
+        system, user = messages
+        prompt = [{**system, "content": system["content"] + (
+            " Listen to the original attached audio to resolve recognition uncertainty and who is addressed."
+        )}, {**user, "content": [_audio_part(media.admission_pcm), {"type": "text", "text": user["content"]}]}]
+        return self.classify_conversation(prompt, choices, cancelled=cancelled, deliberate=deliberate,
+                                         room_context=room_context, action_review=action_review)
 
     def complete_turn(self, messages, *, media=None, tools=None, audio_index=None, max_new_tokens, cancelled):
         if cancelled.is_set():

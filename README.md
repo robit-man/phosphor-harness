@@ -369,8 +369,8 @@ unfinished draft that repeats a sustained token pattern is discarded before
 any public speech or tool dispatch.
 
 The resident backbone makes a small native intent assessment using the current
-recognition hypothesis and recent conversation. Prism confirms a proposed
-suppression against the actual projected audio when recognition is uncertain.
+recognition hypothesis and recent conversation. Both native paths confirm a proposed
+suppression against the actual audio when recognition is uncertain.
 It can remain silent for
 unrelated room dialogue, recognize a request to render supplied words, or
 participate normally. The actual audio and device tool catalog remain available
@@ -378,7 +378,9 @@ to the main native generation. Silence is an explicit completed turn without
 PCM or device actions and is excluded from main conversation history. A small
 session-local record of recent unaddressed speech helps the intent model
 recognize an ongoing side conversation, and is discarded when a new addressed
-turn begins. A natural follow-up can retain the most recent interrupted request; successive unfinished drafts
+turn begins. The native assessment distinguishes the addressee from the
+requested action or wording. New actions after an unresolved side conversation
+need a genuine invitation to participate. A natural follow-up can retain the most recent interrupted request; successive unfinished drafts
 without observed tool results do not accumulate as caller-only turns. PulseAudio remapping and echo-cancellation routes carry their creator's
 process identity, birth time and route identifier. The next connection reclaims
 abandoned owned routes, in dependency order, while preserving routes owned by

@@ -128,7 +128,7 @@ def test_live_disposition_is_native_and_committed_without_dispatch(draft, intent
     from training_suite.sophon_runtime import NativeTurnRuntime
 
     class Backplane:
-        def classify_conversation(self, messages, choices, *, cancelled):
+        def classify_conversation(self, messages, choices, *, cancelled, deliberate=False):
             assert "latest_room_speech" in messages[-1]["content"]
             return intent if "respond" in choices else review
 
@@ -151,7 +151,7 @@ def test_explicit_repeat_control_still_requires_model_semantic_review():
     from training_suite.sophon_runtime import NativeTurnRuntime
 
     class Backplane:
-        def classify_conversation(self, messages, choices, *, cancelled):
+        def classify_conversation(self, messages, choices, *, cancelled, deliberate=False):
             return "respond" if "respond" in choices else "ignore"
 
         def complete_turn(self, messages, **options):
@@ -174,7 +174,7 @@ def test_repeated_copied_drafts_never_get_released():
     class Backplane:
         attempts = 0
 
-        def classify_conversation(self, messages, choices, *, cancelled):
+        def classify_conversation(self, messages, choices, *, cancelled, deliberate=False):
             return "respond" if "respond" in choices else "retry"
 
         def complete_turn(self, messages, **options):
@@ -198,10 +198,10 @@ def test_unaddressed_conversation_context_is_ephemeral_and_never_enters_main_pro
     from training_suite.sophon_runtime import NativeTurnRuntime
 
     class Backplane:
-        decisions = iter(["ignore", "ignore", "respond", "respond"])
+        decisions = iter(["ignore", "ignore", "respond", "accept", "respond"])
         observations = []
 
-        def classify_conversation(self, messages, choices, *, cancelled):
+        def classify_conversation(self, messages, choices, *, cancelled, deliberate=False):
             self.observations.append(json.loads(messages[-1]["content"]))
             return next(self.decisions)
 
@@ -218,7 +218,7 @@ def test_unaddressed_conversation_context_is_ephemeral_and_never_enters_main_pro
     assert backplane.observations[2]["recent_unaddressed_room_speech"] == [
         "earlier unrelated conversation", "more side conversation",
     ]
-    assert backplane.observations[3]["recent_unaddressed_room_speech"] == []
+    assert backplane.observations[4]["recent_unaddressed_room_speech"] == []
 
 
 def test_semantic_recovery_cannot_dispatch_an_unrelated_action_after_copy():
@@ -233,7 +233,7 @@ def test_semantic_recovery_cannot_dispatch_an_unrelated_action_after_copy():
             NativeAssistantTurn("", (NativeToolCall("action", "inspect", {}),)),
         ])
 
-        def classify_conversation(self, messages, choices, *, cancelled):
+        def classify_conversation(self, messages, choices, *, cancelled, deliberate=False):
             return next(self.decisions)
 
         def complete_turn(self, messages, **options):
@@ -254,10 +254,10 @@ def test_acoustic_confirmation_can_preserve_a_request_misclassified_from_recogni
     from training_suite.sophon_runtime import NativeTurnRuntime
 
     class Backplane:
-        def classify_conversation(self, messages, choices, *, cancelled):
+        def classify_conversation(self, messages, choices, *, cancelled, deliberate=False):
             return "ignore" if "respond" in choices else "accept"
 
-        def classify_conversation_audio(self, messages, choices, *, media, cancelled):
+        def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False):
             assert media.transcript_evidence
             return "repeat"
 

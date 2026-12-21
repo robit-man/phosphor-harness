@@ -1096,3 +1096,41 @@ class OrnithScreenshotTests(unittest.TestCase):
         self.assertEqual(rendered[index - 1]["role"], "tool")
         self.assertEqual(rendered[index - 1]["tool_call_id"], "click")
         self.assertEqual(base64.b64decode(part["image_url"]["url"].split(",", 1)[1]), expected)
+
+
+def test_native_intent_uses_addressee_independently_of_the_speech_act():
+    import json
+    from threading import Event
+
+    backplane = OrnithBackplane.__new__(OrnithBackplane)
+    responses = iter([
+        {"addressee_evidence": "Addresses another person.", "addressee": "elsewhere", "invitation": "no_invitation", "intent": "requested_words"},
+        {"addressee_evidence": "Unambiguous request to the participant.", "addressee": "phosphor", "invitation": "invited",
+         "intent": "requested_words"},
+        {"addressee_evidence": "Question without enough address evidence.", "addressee": "uncertain", "invitation": "uncertain",
+         "intent": "conversation"},
+        {"addressee_evidence": "Addresses another person.", "addressee": "elsewhere", "invitation": "no_invitation",
+         "adequacy": "fulfills_request"},
+        {"addressee_evidence": "No evidence of new address.", "addressee": "uncertain",
+         "invitation": "uncertain", "adequacy": "fulfills_request"},
+        {"addressee_evidence": "Directly asks Phosphor to inspect.", "addressee": "phosphor",
+         "invitation": "invited", "adequacy": "fulfills_request"},
+    ])
+
+    def chat(messages, **options):
+        assert "tools" not in options
+        assert options["chat_template_kwargs"]["enable_thinking"] is True
+        return {"content": json.dumps(next(responses))}
+
+    backplane._chat = chat
+    messages = [{"role": "system", "content": "Assess conversational intent."},
+                {"role": "user", "content": "{}"}]
+    choices = ("ignore", "repeat", "respond", "uncertain")
+    assert backplane.classify_conversation(messages, choices, cancelled=Event()) == "ignore"
+    assert backplane.classify_conversation(messages, choices, cancelled=Event()) == "repeat"
+    assert backplane.classify_conversation(messages, choices, cancelled=Event()) == "uncertain"
+    assert backplane.classify_conversation(messages, ("ignore", "accept", "retry"), cancelled=Event()) == "ignore"
+    assert backplane.classify_conversation(messages, ("ignore", "accept", "retry"), cancelled=Event(),
+                                            room_context=True, action_review=True) == "ignore"
+    assert backplane.classify_conversation(messages, ("ignore", "accept", "retry"), cancelled=Event(),
+                                            room_context=True, action_review=True) == "accept"
