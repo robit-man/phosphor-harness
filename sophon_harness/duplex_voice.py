@@ -512,10 +512,12 @@ class DuplexVoice:
                 self._retain(turn.history())
                 if len(turn.prompts) == 1 and turn.messages and turn.messages[-1]["content"] == PASSWORD_REQUEST:
                     self.tools.password_request = next(iter(turn.prompts)), time.monotonic() + 75
-                self.log(event="turn_complete", generation=turn.generation, retained_turns=len(self.history))
+                self.log(event="turn_complete", generation=turn.generation, retained_turns=len(self.history),
+                         received_pcm_bytes=turn.received, submitted_pcm_bytes=turn.submitted)
             else:
                 self._retain(turn.history(interrupted=True, now=time.monotonic()))
-                self.log(event="turn_failed", generation=turn.generation, error_type=turn.failure_type or "DuplexTurnFailed")
+                self.log(event="turn_failed", generation=turn.generation, error_type=turn.failure_type or "DuplexTurnFailed",
+                         received_pcm_bytes=turn.received, submitted_pcm_bytes=turn.submitted)
             self.player = None
             self.session.playback_finished(turn.generation)
             self.turn = None

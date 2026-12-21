@@ -380,7 +380,7 @@ live processes and unrelated audio modules.
 
 Live speech refreshes its synthesis idle deadline when PCM arrives and excludes
 consumer backpressure from the synthesis clock. This uses the pinned speech
-engine's existing streaming controls, preserving its bounded output and
+engine's existing streaming controls, preserving frame validation and
 cancellation semantics. A failed utterance logs the actual speech error category,
 message, and received/submitted PCM bytes. Its retained history marks the earlier
 turn as interrupted or failed and leaves the speaker's newest request in charge.
@@ -391,7 +391,9 @@ conversation remain available, and the model can still intentionally repeat text
 when requested. The same conversational comparison applies to the native acoustic
 and Ornith paths.
 
-The live harness allows continuous synthesized replies of up to five minutes
-through the pinned speech engine's per-utterance duration setting. Existing
-standalone synthesis callers retain their default 60-second aggregate limit.
-The live playback path preserves original PCM frames and the cancellation fence.
+The live harness has no aggregate utterance duration cap. The pinned speech
+engine chains successive native generation sessions within one PCM stream. Its
+text router adds a word-boundary fence to unusually long unpunctuated sentences
+when a native generation session needs a new context. Existing standalone
+synthesis callers retain their default duration setting. The live playback
+path preserves original PCM frames, progress-aware idle timing, and cancellation.

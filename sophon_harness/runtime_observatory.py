@@ -17,7 +17,7 @@ EVENT_CHANNEL = {
     "tool_call": "TOOLS", "tool_result": "TOOLS", "tool_dispatch": "TOOLS", "tool_dispatch_end": "TOOLS", "task_resumed": "TASKS",
     "interruption_disposition": "TASKS", "barge_in": "TASKS", "turn_failed": "TASKS",
     "turn_complete": "TASKS", "voice_reply_prepared": "SAID", "first_generated_pcm": "SAID",
-    "first_non_silent_pcm": "SAID", "progress_voice": "SAID",
+    "first_non_silent_pcm": "SAID", "progress_voice": "SAID", "voice_speech_failed": "SAID",
     "voice_ready": "VOICE", "listening": "VOICE", "microphone_reconnecting": "VOICE",
     "audio_route_followed": "VOICE", "wireless_output_preparing": "VOICE",
     "wireless_output_prepare_failed": "VOICE", "client.playback_opened": "SAID",
@@ -74,7 +74,8 @@ def event_packet(fields, timestamp=None):
     packet = {"time": time.time() if timestamp is None else timestamp,
               "event": event, "channel": channel}
     for key in ("generation", "elapsed_s", "after_turn_commit_s", "prompt_tokens", "completion_tokens",
-                "http_status", "prior_receipts", "completed_receipts", "retained_turns", "speaker_stream"):
+                "http_status", "prior_receipts", "completed_receipts", "retained_turns", "speaker_stream",
+                "received_pcm_bytes", "submitted_pcm_bytes"):
         value = fields.get(key)
         if type(value) in (int, float, bool):
             packet[key] = value

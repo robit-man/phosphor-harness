@@ -206,10 +206,11 @@ def install_delivery_normalizer():
     def initialize_live_stream(self, *args, **kwargs):
         # Speaker backpressure is time spent playing already produced PCM.
         # Refresh the synthesis idle deadline as new PCM arrives, preserving
-        # the existing hard utterance-size and cancellation limits.
+        # frame validation and cancellation. Live utterances continue as long
+        # as the renderer produces PCM.
         kwargs.setdefault("refresh_on_pcm", True)
         kwargs.setdefault("exclude_consumer_wait", True)
-        kwargs.setdefault("max_audio_seconds", 300)
+        kwargs.setdefault("max_audio_seconds", None)
         initialize(self, *args, **kwargs)
 
     SophonSpeech.__init__ = initialize_live_stream

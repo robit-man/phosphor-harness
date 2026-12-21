@@ -67,3 +67,12 @@ def test_managed_prism_observatory_reads_actual_backend_clock_intervals(tmp_path
     assert all(event["origin"] == "prism_backend" and "content" not in event for event in events)
     assert [event["elapsed_s"] for event in events if event.get("phase") == "end"] == [.1, 1., 1.]
     assert len(event_intervals(events)) == 3
+
+
+def test_speech_failure_packet_exposes_measured_pcm_and_error_category():
+    packet = event_packet({"event": "voice_speech_failed", "generation": 2,
+                           "error_type": "SophonSpeechError", "received_pcm_bytes": 2880000,
+                           "submitted_pcm_bytes": 2880000}, 100)
+    assert packet["channel"] == "SAID"
+    assert packet["error_type"] == "SophonSpeechError"
+    assert packet["received_pcm_bytes"] == packet["submitted_pcm_bytes"] == 2880000

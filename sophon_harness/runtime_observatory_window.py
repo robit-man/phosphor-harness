@@ -227,7 +227,7 @@ COMPACT_LABELS = {
     "voice_reply_prepared": "REPLY", "client.first_pcm_received": "PCM RX", "first_generated_pcm": "PCM GEN",
     "first_non_silent_pcm": "PCM OUT", "client.playback_opened": "PLAY", "client.playback_drained": "DRAIN",
     "client.playback_aborted": "ABORT", "response.done": "DONE", "turn_complete": "DONE",
-    "response.cancel": "CANCEL", "barge_in": "INTERRUPT", "turn_failed": "FAIL", "task_resumed": "RESUME",
+    "response.cancel": "CANCEL", "barge_in": "INTERRUPT", "turn_failed": "FAIL", "voice_speech_failed": "SPEECH FAIL", "task_resumed": "RESUME",
     "interruption_disposition": "DECISION", "listening": "LISTEN", "voice_ready": "READY",
 }
 
