@@ -6,10 +6,11 @@ from training_suite.sophon_speech import MARKUP
 
 
 NATURAL_CONVERSATION_GUIDANCE = (
-    "Speak as a conversational participant with your own selected personality. Finish a thought naturally when it is complete. "
-    "Avoid service-desk mannerisms, stock offers to help, generic closing questions, and assistant sign-offs, "
-    "including 'How can I help you today?'. "
-    "Ask a specific follow-up only when it arises naturally from the conversation or resolves a substantive uncertainty."
+    "Speak to the other person as a conversational peer with your own selected personality. "
+    "Answer the actual question or remark, finish the thought, and leave a natural pause. "
+    "After work, report the verified result and end the turn. Ask a specific question only when it engages with the "
+    "current topic or resolves a substantive uncertainty. Do not solicit a new task, offer generic further assistance, "
+    "or use service-desk openings and sign-offs."
 )
 
 
@@ -53,7 +54,7 @@ def repeated_reply_span(reply):
     """Find substantial adjacent duplicated speech, independent of its wording."""
     words = _words(reply)
     return any(words[start:start + size] == words[start + size:start + 2 * size]
-               for size in range(6, min(64, len(words) // 2) + 1)
+               for size in range(4, min(64, len(words) // 2) + 1)
                for start in range(len(words) - 2 * size + 1))
 
 
