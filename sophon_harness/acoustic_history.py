@@ -7,12 +7,24 @@ def recognition_text(media):
     if not isinstance(evidence, str) or not evidence.strip():
         return ''
     return ('Speech recognition hypothesis for this audio (may be imperfect): '
-            + json.dumps(evidence.strip()[:4096], ensure_ascii=False))
+            + json.dumps(evidence.strip()[:4096], ensure_ascii=False).replace('<', r'\u003c').replace('>', r'\u003e'))
 
 
 def with_acoustic_history(conversation_type):
     """Extend the pinned native history without replacing its projected audio."""
     class AcousticReferenceConversation(conversation_type):
+        def __call__(self, messages, *, media, **options):
+            reference = recognition_text(media)
+            if reference:
+                *history, user = messages
+                content = user['content']
+                if isinstance(content, list):
+                    content = [*content, {'type': 'text', 'text': reference}]
+                else:
+                    content = (content + '\n' + reference).strip()
+                messages = [*history, {**user, 'content': content}]
+            yield from super().__call__(messages, media=media, **options)
+
         def _remember(self, original_user, media, receipts, cancelled, *args, **kwargs):
             previous = self._turns[-1] if self._turns else None
             super()._remember(original_user, media, receipts, cancelled, *args, **kwargs)

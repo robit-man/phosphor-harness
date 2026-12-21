@@ -5,6 +5,81 @@ import pytest
 from sophon_harness.native_recovery import install_native_recovery, repetition_period
 
 
+def test_native_task_progress_drains_before_tool_result_and_context_tracks_wait():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+    from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone, NativeToolResult, NativeTurnRuntime
+
+    first = NativeToolCall('first', 'inspect', {'path': 'a'})
+    second = NativeToolCall('second', 'inspect', {'path': 'b'})
+    released = Event()
+    prompts = []
+
+    class Backplane:
+        drafts = iter([NativeAssistantTurn('I will inspect the files.', (first,)),
+                       NativeAssistantTurn('', (second,)), NativeAssistantTurn('Both files have been inspected.', ())])
+
+        def classify_conversation(self, messages, choices, **options):
+            return 'respond' if 'respond' in choices else 'accept'
+
+        def complete_turn(self, messages, **options):
+            prompts.append(messages[0]['content'])
+            return next(self.drafts)
+
+    class Speech:
+        def frames(self, text, language, *, cancelled):
+            yield b'\x01\x00'
+
+    def dispatch(call, cancelled):
+        if call == first:
+            assert released.wait(2)
+        return NativeToolResult(call, 'ok', {'seen': True})
+
+    tool = {'type': 'function', 'function': {'name': 'inspect', 'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}}}}}
+    runtime = NativeTurnRuntime(Backplane(), Speech())
+    stream = runtime.run_committed_turn([{'role': 'user', 'content': ''}], media=SimpleNamespace(transcript_evidence='Inspect two files.'),
+                                        tools=[tool], dispatch=dispatch, conversation_disposition=True)
+    assert next(stream).text == 'I will inspect the files.'
+    assert isinstance(next(stream), NativeSpeechFrame)
+    assert isinstance(next(stream), NativeSpeechSegmentDone)
+    released.set()
+    rest = list(stream)
+    assert not any(isinstance(event, NativeSpeechSegmentDone) for event in rest)
+    assert '1 tool receipts since the last public speech' in prompts[1]
+    assert '2 tool receipts since the last public speech' in prompts[2]
+    assert [event.text for event in rest if isinstance(event, NativeAssistantTurn)] == ['', 'Both files have been inspected.']
+
+
+def test_nonretryable_failure_requires_a_changed_native_call():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
+    from training_suite.sophon_runtime import NativeToolResult, NativeTurnRuntime
+
+    calls = [NativeToolCall(str(i), 'inspect', {'path': path}) for i, path in enumerate(('a', 'a', 'b'))]
+    dispatched = []
+
+    class Backplane:
+        drafts = iter([*(NativeAssistantTurn('', (call,)) for call in calls), NativeAssistantTurn('The second file was found.', ())])
+
+        def classify_conversation(self, messages, choices, **options):
+            return 'respond' if 'respond' in choices else 'accept'
+
+        def complete_turn(self, messages, **options):
+            return next(self.drafts)
+
+    def dispatch(call, cancelled):
+        dispatched.append(call)
+        if call.arguments['path'] == 'a':
+            return NativeToolResult(call, 'error', {'error': 'missing', 'retry_mode': 'correct_arguments'})
+        return NativeToolResult(call, 'ok', {'found': True})
+
+    tool = {'type': 'function', 'function': {'name': 'inspect', 'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}}}}}
+    list(NativeTurnRuntime(Backplane()).run_committed_turn([{'role': 'user', 'content': ''}],
+        media=SimpleNamespace(transcript_evidence='Find the file.'), speak=False,
+        tools=[tool], dispatch=dispatch, conversation_disposition=True))
+    assert dispatched == [calls[0], calls[2]]
+
+
 def test_addressee_evidence_requires_a_grounded_quote_and_established_side_exchange():
     from sophon_harness.conversation_recovery import grounded_addressee_evidence
 

@@ -247,14 +247,15 @@ def compact_live_prompt(instructions):
     if instructions.startswith(LEGACY_PRISM_DEFAULT):
         instructions = 'You are Phosphor Prism.' + instructions[len(LEGACY_PRISM_DEFAULT):]
     return (
-        "Participate naturally in the live conversation. The current audio is the latest speech in the room. "
-        "Use earlier turns for continuity, but respond to the latest caller message. Earlier assistant claims may be mistaken. "
-        "The actual caller request and observed receipts take priority. Answer in one or two short sentences when sufficient. "
+        "Participate naturally in the live conversation. Focus on the latest caller audio and its recognition hypothesis; "
+        "the hypothesis may be imperfect, so use the original audio to resolve uncertainty. Earlier turns are conversation "
+        "history. Resume an earlier task only when the latest caller asks to continue it. Use current task receipts as evidence. "
+        "Earlier assistant claims may be mistaken. Answer in one or two short sentences when sufficient. "
         "Use exposed tools for observations or actions that the request needs. Ordinary conversation, creative language and requested spoken performances are replies themselves. Use Bash directly for local work. "
         "Discover further interfaces only when necessary. Keep local inspections within the requested scope. Inspect real results and adapt the approach on failure. "
         "Once the requested outcome is known or verified, speak the result immediately. Extra checks must resolve "
         "a specific remaining requirement. Keep uncertainty explicit and avoid unrelated work. "
-        "Consider recognition evidence alongside the original audio. Keep private reasoning and tool protocol out of speech.\n\n" + instructions
+        "Keep private reasoning and tool protocol out of speech.\n\n" + instructions
     )
 
 

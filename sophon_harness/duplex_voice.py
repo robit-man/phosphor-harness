@@ -18,7 +18,7 @@ from training_suite.models.native_turn import NativeAssistantTurn
 from training_suite.sophon_acoustic_session import (
     INPUT_FRAME_BYTES, AcousticTurnCancelled, AcousticTurnDone, AcousticTurnSession,
 )
-from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame, NativeToolResult
+from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame, NativeSpeechSegmentDone, NativeToolResult
 from training_suite.sophon_vad import SophonVoiceBoundaries
 
 from .episode_recording import EpisodeRecorder
@@ -229,15 +229,14 @@ class DuplexVoice:
                             speech = turn.reasoning_speech
                             if speech is not None and speech.thread.ident is not None:
                                 speech.thread.join(timeout=0.10)
-                            if not event.calls:
-                                log_transcript()
-                                ready = (round(time.monotonic() - turn.committed_at, 3)
-                                         if turn.committed_at is not None else None)
-                                details = {"character_count": len(event.text)}
-                                if self.log_voice_diagnostics:
-                                    details["text"] = event.text[:4096]
-                                self.log(event="voice_reply_prepared", generation=turn.generation,
-                                         after_turn_commit_s=ready, **details)
+                            log_transcript()
+                            ready = (round(time.monotonic() - turn.committed_at, 3)
+                                     if turn.committed_at is not None else None)
+                            details = {"character_count": len(event.text)}
+                            if self.log_voice_diagnostics:
+                                details["text"] = event.text[:4096]
+                            self.log(event="voice_progress_prepared" if event.calls else "voice_reply_prepared",
+                                     generation=turn.generation, after_turn_commit_s=ready, **details)
                         if event.calls:
                             turn.launched_tools = True
                     yield event
@@ -413,7 +412,11 @@ class DuplexVoice:
             return
         if not turn.failed:
             turn.close_segment()
-        if isinstance(event, NativeAssistantTurn):
+        if isinstance(event, NativeSpeechSegmentDone):
+            turn.segment_complete = True
+            self.log(event="voice_progress_segment_done", generation=turn.generation,
+                     received_pcm_bytes=turn.received)
+        elif isinstance(event, NativeAssistantTurn):
             if event.disposition == "ignored":
                 turn.ignored = True
                 turn.progress_cancelled.set()

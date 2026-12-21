@@ -293,6 +293,8 @@ COMPACT_LABELS = {
     "voice_transcript": "HEARD", "voice_model_started": "MODEL", "voice_model_timing": "MODEL",
     "tool_dispatch": "TOOL", "tool_dispatch_end": "RETURN", "response.tool.call": "TOOL",
     "tool.result": "RETURN", "tool_result": "RETURN", "response.text.final": "REPLY",
+    "response.text.progress": "UPDATE", "voice_progress_prepared": "UPDATE",
+    "response.speech.segment_done": "UPDATE END", "voice_progress_segment_done": "UPDATE END",
     "voice_reply_prepared": "REPLY", "client.first_pcm_received": "PCM RX", "first_generated_pcm": "PCM GEN",
     "first_non_silent_pcm": "PCM OUT", "client.playback_opened": "PLAY", "client.playback_drained": "DRAIN",
     "client.playback_aborted": "ABORT", "response.done": "DONE", "turn_complete": "DONE", "turn_ignored": "IGNORED",

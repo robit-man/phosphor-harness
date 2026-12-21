@@ -21,6 +21,7 @@ def test_reference_retained_alongside_raw_audio_with_interrupted_note():
                             transcript_evidence='The earlier caller words.')
     messages = [{'role': 'system', 'content': 'Talk naturally.'}, {'role': 'user', 'content': ''}]
     list(conversation(messages, media=audio, cancelled=first))
+    assert 'The earlier caller words.' in histories[0][-1]['content']
     first.set()
     list(conversation(messages, media=audio, cancelled=Event()))
     prior = histories[1][1]

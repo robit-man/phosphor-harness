@@ -35,7 +35,10 @@ def accumulated_reply(reply, caller, previous):
 
 def copied_previous_reply(reply, previous):
     draft = _words(reply)
-    return len(draft) >= 4 and draft == _words(previous)
+    earlier = _words(previous)
+    if len(draft) < 4 or len(earlier) < 4:
+        return False
+    return SequenceMatcher(None, earlier, draft, autojunk=False).ratio() >= 0.88
 
 
 def grounded_addressee_evidence(kind, quote, caller, *, room_context=False):
@@ -137,13 +140,18 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
         choices = ("ignore", "repeat", "respond", "uncertain")
     else:
         data["proposed_response"] = draft
+        receipts = [message for message in history[audio_index + 1:] if message.get("role") == "tool"]
+        if receipts:
+            data["current_task_receipts"] = [{"name": message.get("name"), "receipt": message.get("content", "")[:1200]}
+                                             for message in receipts[-4:]]
         system = (
             "Evaluate whether this proposed speech or native action fulfills the latest speaker's actual intent. "
             "The speech recognition may be imperfect. Consider recent unaddressed room dialogue and whether "
             "the latest words actually invite Phosphor to participate. Choose IGNORE when unrelated room "
             "speech needs no reply or action. Choose ACCEPT when the draft answers the request, advances "
             "an actual addressed task, or performs genuinely requested quotation, reading, or repetition. "
-            "A repeated answer is acceptable if it answers a question asked again. Choose RETRY when the "
+            "A repeated answer is acceptable if it answers a question asked again. Current task receipts "
+            "are evidence for this request; earlier conversational replies can be wrong or irrelevant. Choose RETRY when the "
             "draft echoes speech, answers the wrong turn, or proposes work that does not advance an "
             "addressed request. Do not infer new tasks from unrelated human dialogue. "
             "Accept a device action only when the evidence establishes an invitation for Phosphor to act. "

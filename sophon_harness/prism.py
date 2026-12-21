@@ -170,7 +170,8 @@ async def listen_route(args, config, token, prefs, route):
                 details = {key: event[key] for key in ("generation", "name", "status") if key in event}
                 if "id" in event:
                     details["call_id"] = event["id"]
-                log_event(args.root, kind, **details)
+                label = "response.text.progress" if kind == "response.text.final" and event.get("phase") == "progress" else kind
+                log_event(args.root, label, **details)
             else:
                 log_event(args.root, kind, **event)
 

@@ -22,6 +22,7 @@ EVENT_CHANNEL = {
     "tool_call": "TOOLS", "tool_result": "TOOLS", "tool_dispatch": "TOOLS", "tool_dispatch_end": "TOOLS", "task_resumed": "TASKS",
     "interruption_disposition": "TASKS", "barge_in": "TASKS", "turn_failed": "TASKS",
     "turn_complete": "TASKS", "turn_ignored": "TASKS", "voice_reply_prepared": "SAID", "voice_generation_finished": "SAID", "first_generated_pcm": "SAID",
+    "voice_progress_prepared": "SAID", "voice_progress_segment_done": "SAID",
     "first_non_silent_pcm": "SAID", "progress_voice": "SAID", "voice_speech_failed": "SAID",
     "voice_ready": "VOICE", "listening": "VOICE", "microphone_reconnecting": "VOICE",
     "audio_route_followed": "VOICE", "wireless_output_preparing": "VOICE",
@@ -30,6 +31,7 @@ EVENT_CHANNEL = {
     "prism_unavailable": "VOICE", "echo_cancel_unavailable": "VOICE", "session.ready": "VOICE",
     "client.speech_detected": "INPUT", "input.staged": "INPUT", "input.rejected": "INPUT",
     "response.tool.call": "TOOLS", "tool.result": "TOOLS", "response.text.final": "SAID",
+    "response.text.progress": "SAID", "response.speech.segment_done": "SAID",
     "client.first_pcm_received": "SAID", "response.speech_error": "SAID",
     "response.cancel": "TASKS", "response.done": "TASKS",
 }
@@ -405,8 +407,10 @@ def event_intervals(events):
             begin(("tool", packet.get("call_id", packet.get("name")), generation), packet)
         elif event in {"tool_dispatch_end", "tool.result"}:
             end(("tool", packet.get("call_id", packet.get("name")), generation), packet)
-        elif event in {"voice_reply_prepared", "response.text.final"}:
+        elif event in {"voice_reply_prepared", "response.text.final", "voice_progress_prepared", "response.text.progress"}:
             begin(("synthesis", generation), packet, "SAID")
+        elif event in {"voice_progress_segment_done", "response.speech.segment_done"}:
+            end(("synthesis", generation), packet)
         elif event in {"first_non_silent_pcm", "client.playback_opened"}:
             begin(("playback", generation), packet, "SAID")
         elif event in {"client.playback_drained", "client.playback_aborted"}:

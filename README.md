@@ -413,6 +413,16 @@ Phosphor and managed Prism. It guides the model's wording, cadence and selection
 of the supported native affect controls. The user's explicit delivery request
 takes precedence.
 
+In live task conversations, a native assistant round may contain short public
+speech alongside its own tool calls. The runtime dispatches the calls while the
+selected Talker renders the public words. Finished progress segments release
+the playback buffer while the tools continue. The model sees elapsed time and
+actual tool receipt counts since its previous public speech, so it can choose
+when a meaningful update is appropriate. The runtime keeps the latest acoustic
+recognition hypothesis alongside the original audio and reviews copied or
+unchanged failed-call drafts against the current task. Duplicate historical
+failure receipts are compacted without removing verified successful effects.
+
 The live harness has no aggregate utterance duration cap. The pinned speech
 engine chains successive native generation sessions within one PCM stream. Its
 text router adds a word-boundary fence to unusually long unpunctuated sentences

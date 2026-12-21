@@ -114,6 +114,22 @@ class DuplexVoiceTests(unittest.TestCase):
         self.assertEqual(event["received_pcm_bytes"], 32000)
         self.assertEqual(event["submitted_pcm_bytes"], 16000)
 
+    def test_short_progress_segment_releases_prebuffer_while_tool_is_waiting(self):
+        from sophon_harness.duplex_voice import _Turn
+        from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone
+
+        loop, _, _, _, events = self.make_loop({}, with_tool=False)
+        turn = _Turn(1, generation=2, heard="Inspect a file.", committed_at=time.monotonic())
+        call = NativeToolCall("check", "inspect", {})
+        loop._event(turn, NativeAssistantTurn("Checking.", (call,)))
+        loop._event(turn, NativeSpeechFrame(b"\x01\x00" * 20))
+        self.assertFalse(turn.segment_complete)
+        loop._event(turn, NativeSpeechSegmentDone())
+        self.assertTrue(turn.segment_complete)
+        self.assertFalse(turn.ended)
+        self.assertEqual(turn.speech[-1].end, 40)
+        self.assertEqual(events[-1]["event"], "voice_progress_segment_done")
+
     def test_resuming_a_draft_keeps_audio_and_prevents_speculative_tool_execution(self):
         loop, backplane, speech, tools, events = self.make_loop({
             0: [SpeechBoundary("speech_started", 0)],
