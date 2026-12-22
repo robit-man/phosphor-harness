@@ -644,6 +644,7 @@ if [[ "$upgrade" == no || "$recover_failed" == yes ]]; then
     fi
     systemctl --user start phosphor.service
 elif ! systemctl --user is-active --quiet phosphor.service; then
+    "$python" "$here/scripts/prune_runtime_cache.py" "$root" || :
     printf 'Phosphor %s installed.\n' "$runtime_version"
     exit 0
 fi
@@ -658,6 +659,7 @@ for ((attempt=0; attempt<ready_attempts; attempt++)); do
         if [[ "$upgrade" == no ]]; then
             systemctl --user enable phosphor.service
         fi
+        "$python" "$here/scripts/prune_runtime_cache.py" "$root" || :
         printf 'Phosphor is listening. Speak into your microphone. Run phosphor logs to watch the service.\n'
         exit 0
     fi
