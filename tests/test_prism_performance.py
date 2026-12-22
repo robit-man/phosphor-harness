@@ -79,6 +79,8 @@ class PrismPerformanceTests(unittest.TestCase):
             # contract; no actual weights, CUDA device, speech or tools.
             (native / "sophon_native_server.py").write_text(textwrap.dedent("""
                 import json
+                def load_acoustic_stack(*args, **kwargs):
+                    raise AssertionError("The startup retry fixture does not load weights")
                 def add_arguments(parser):
                     parser.add_argument("--profile", required=True)
                     parser.add_argument("--cuda-memory-limit-mib", type=int, required=True)
