@@ -205,7 +205,7 @@ def test_whole_speech_style_review_preserves_model_selected_substantive_sentence
         def review_speech_sentences(self, messages, *, cancelled, max_new_tokens):
             data = json.loads(messages[-1]['content'])
             assert data['sentences'] == ['The index was rebuilt.', 'My category is different from yours.', 'The new entry is ready.']
-            return [1]
+            return ['requested_content', 'unrequested_commentary', 'requested_content']
 
     events = list(NativeTurnRuntime(Backplane()).run_committed_turn([{'role': 'user', 'content': ''}],
         media=SimpleNamespace(transcript_evidence='What were you working on?'), speak=False, conversation_disposition=True))

@@ -1718,14 +1718,16 @@ class OrnithBackplane:
     def review_speech_sentences(self, messages, *, cancelled, max_new_tokens):
         if cancelled.is_set():
             return None
+        count = len(_arguments(messages[-1]["content"])["sentences"])
         schema = {"type": "object", "additionalProperties": False, "properties": {
-            "omit": {"type": "array", "items": {"type": "integer", "minimum": 0}},
-        }, "required": ["omit"]}
+            "roles": {"type": "array", "minItems": count, "maxItems": count, "items": {"type": "string", "enum": [
+                "requested_content", "relevant_expression", "unrequested_commentary", "unsupported_claim", "service_invitation", "uncertain"]}},
+        }, "required": ["roles"]}
         message = self._chat(messages, max_tokens=max_new_tokens,
                              chat_template_kwargs={"enable_thinking": False}, temperature=0.0,
                              response_format={"type": "json_schema", "json_schema": {
                                  "name": "spoken_sentence_review", "strict": True, "schema": schema}})
-        return _arguments(message.get("content"))["omit"]
+        return _arguments(message.get("content"))["roles"]
 
     def complete_turn(self, messages, *, media=None, tools=None, audio_index=None, max_new_tokens, cancelled):
         if cancelled.is_set():
