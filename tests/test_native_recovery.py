@@ -218,6 +218,9 @@ def test_whole_speech_review_asks_the_model_for_a_substantive_replacement():
     from training_suite.sophon_runtime import NativeTurnRuntime
 
     class Backplane:
+        def __init__(self):
+            self.reviews = 0
+
         def classify_conversation(self, messages, choices, **options):
             return 'respond' if 'respond' in choices else 'accept'
 
@@ -225,7 +228,8 @@ def test_whole_speech_review_asks_the_model_for_a_substantive_replacement():
             return NativeAssistantTurn('My category is different from yours.', ())
 
         def review_speech_sentences(self, messages, *, cancelled, max_new_tokens):
-            return ['unrequested_commentary']
+            self.reviews += 1
+            return ['unrequested_commentary'] if self.reviews == 1 else ['requested_content']
 
         def rephrase_public_speech(self, messages, *, cancelled, max_new_tokens):
             return 'I finished reviewing the index.'

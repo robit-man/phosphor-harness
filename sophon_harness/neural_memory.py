@@ -289,6 +289,7 @@ def start_idle_learning(root, memory_service, owner, budget, foreground_idle, *,
     import fcntl
     import os
     import subprocess
+    import urllib.request
     from threading import Event, Thread
     from scripts.context_size import HOST_MEMORY_RESERVE, MIB, available_host_bytes
 
@@ -307,7 +308,19 @@ def start_idle_learning(root, memory_service, owner, budget, foreground_idle, *,
         return not stop.is_set() and foreground_idle() and budget.can_start()
 
     def headroom_ready(reserve):
-        return not (state / "dreaming.active").exists() and available_host_bytes(Path("/proc/meminfo")) >= reserve
+        if (state / "dreaming.active").exists() or available_host_bytes(Path("/proc/meminfo")) < reserve:
+            return False
+        if sleep_seconds <= 0:
+            return True
+        # The pinned server serves /props from cached metadata while sleeping.
+        # Available RAM alone can look adequate during an in-progress reload;
+        # require actual released backplane state on constrained deployments.
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(memory.config["origin"] + "/props", timeout=1) as response:
+                return json.load(response).get("is_sleeping") is True
+        except (OSError, ValueError, TypeError):
+            return False
 
     def work():
         waiting = False

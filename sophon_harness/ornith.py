@@ -1745,7 +1745,7 @@ class OrnithBackplane:
             "reply": {"type": "string"},
         }, "required": ["reply"]}
         message = self._chat(messages,max_tokens=max_new_tokens,
-                             chat_template_kwargs={"enable_thinking":True}, reasoning_budget_tokens=64,
+                             chat_template_kwargs={"enable_thinking":False},
                              response_format={"type":"json_schema","json_schema":{
                                  "name":"conversation_rephrase","strict":True,"schema":schema}})
         return _arguments(message.get("content"))["reply"]
