@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import asyncio
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -22,7 +23,7 @@ import wave
 from uuid import uuid4
 
 import httpx
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
 from referencing import Registry
 from training_suite.evals.audio_bridge import parse_tagged_audio_evidence
 from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall, validate_visible_turn
@@ -30,6 +31,10 @@ from training_suite.sophon_speech import validate_speech_text
 from training_suite.sophon_affect import POINT_CUE_GUIDANCE, STYLES, GRADES, split_affect
 from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
+from training_suite.sophon_speculative_response import (
+    DIRECT_AUDIO_RESPONSE_INSTRUCTION, DIRECT_AUDIO_RESPONSE_PROMPT, DIRECT_AUDIO_RESPONSE_SCHEMA,
+    DIRECT_AUDIO_RESPONSE_V2_PROMPT, DIRECT_AUDIO_RESPONSE_V2_SCHEMA,
+)
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
 from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, contains_prompt_echo, copied_caller_reply, control_present, grounded_addressee_evidence, prefixed_caller_reply, prior_turn_outcomes, CONTROL_NAME
@@ -170,6 +175,9 @@ class AudioTurn:
     camera_frame: dict | None = None
     conversational: bool = False
     admitted_public_reply: str | None = None
+    speculative_response: dict | None = None
+    speculative_reply_verified: bool = False
+    speculative_task_verified: bool = False
     request_complete: bool = False
     clarification_emitted: bool = False
     perception_provider: object = None
@@ -1479,6 +1487,57 @@ class OrnithBackplane:
         failure = _PUBLIC_SPEECH_FAILURE if isinstance(last_error, OrnithSpeechFormatError) else _NATIVE_TOOL_FAILURE
         return NativeAssistantTurn(failure, ())
 
+    def prepare_speculative_conversation_media(self, history, audio_index, media, cancelled):
+        """Start the trained direct response while independent recognition runs on the CPU."""
+        version = os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE")
+        if (version not in {"1", "2"} or self.reference is None
+                or media is None or not media.pcm or media.image is not None or cancelled.is_set()):
+            return
+        pcm = media.pcm
+        # Use the same acoustic instruction the response projector was fitted on.
+        # Prior conversational turns provide context without a new inference pass.
+        conversation = [{"role": row["role"], "content": row["content"]} for row in history[:audio_index]
+                        if row["role"] in {"user", "assistant"} and isinstance(row.get("content"), str)
+                        and row["content"].strip()]
+        schema = DIRECT_AUDIO_RESPONSE_V2_SCHEMA if version == "2" else DIRECT_AUDIO_RESPONSE_SCHEMA
+        instruction = DIRECT_AUDIO_RESPONSE_V2_PROMPT if version == "2" else DIRECT_AUDIO_RESPONSE_PROMPT
+        if version == "2" and history:
+            base = history[0].get("content", "")
+            marker = "Personality and vocal delivery preferences."
+            if isinstance(base, str) and marker in base:
+                instruction += "\n\n" + base[base.index(marker):].split("\n\n", 1)[0]
+        prompt = [{"role": "system", "content": instruction}, *conversation[-4:],
+                  {"role": "user", "content": [_audio_part(pcm), {"type": "text", "text": DIRECT_AUDIO_RESPONSE_INSTRUCTION}]}]
+        executor = ThreadPoolExecutor(max_workers=1)
+        recognition = executor.submit(self.reference.recognize, _condition_recognition_pcm(pcm), cancelled)
+        try:
+            message = self._chat(prompt, max_tokens=256, chat_template_kwargs={"enable_thinking": False},
+                                 response_format={"type": "json_schema", "json_schema": {
+                                     "name": "speculative_acoustic_response", "strict": True,
+                                     "schema": schema}})
+            if cancelled.is_set():
+                return
+            candidate = _arguments(message.get("content"))
+            Draft202012Validator(schema).validate(candidate)
+            reference = recognition.result(timeout=8)
+            if cancelled.is_set() or not reference:
+                return
+            media.admission_pcm = pcm
+            media.user_text = _spoken_extensions(candidate.get("heard", "").strip() or reference)
+            media.reference_transcript = reference
+            media.recognition_review = {"independent_transcript": reference,
+                                        "interpretation": "independent_recognition_for_speculative_draft"}
+            media.speculative_response = candidate
+            media.pcm = b""
+            if diagnostics := self._diagnostics.get():
+                diagnostics(speculative_decision=candidate["decision"],
+                            speculative_speech_characters=len(candidate["speech"]),
+                            speculative_response_version=version)
+        except (ValueError, RuntimeError, TimeoutError, ValidationError, httpx.HTTPError) as error:
+            logging.getLogger(__name__).info("Speculative acoustic response deferred: %s", type(error).__name__)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
     def prepare_conversation_media(self, media):
         if media.user_text is None:
             media.admission_pcm = media.pcm
@@ -1554,6 +1613,44 @@ class OrnithBackplane:
             return
         review.update(resolved)
         media.recognition_review = review
+
+    def review_completed_task(self, messages, *, cancelled):
+        """Judge a proposed final response using the already executed native receipts."""
+        if os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") != "2" or cancelled.is_set():
+            return None
+        data = json.loads(messages[-1]["content"])
+        if not data.get("current_task_receipts"):
+            return None
+        schema = {"type": "object", "additionalProperties": False, "properties": {
+            "decision": {"type": "string", "enum": ["accept", "repair", "retry", "clarify"]},
+            "speech": {"type": "string"}, "reason": {"type": "string"}},
+            "required": ["decision", "speech", "reason"]}
+        evidence = {key: data[key] for key in ("latest_room_speech", "acoustic_interpretation",
+                    "current_task_receipts", "proposed_response", "recent_conversation", "observed_runtime_state") if key in data}
+        response = self._chat([{"role": "system", "content": (
+            "The current addressed request has already been admitted and native actions have returned these receipts. "
+            "Assess the proposed final speech against the actual request and the recorded successful or failed effects. "
+            "Accept a complete, accurate natural answer supported by the evidence. If the available receipts already "
+            "support the answer but the draft has an unsupported detail, missing result or unnecessary service invitation, "
+            "choose repair and write the complete corrected spoken answer from the receipts. Choose retry only if further "
+            "native work is required because the necessary evidence or effect is missing; give the concrete reason. "
+            "Choose clarify only if a meaningful ambiguity remains after the observed work, and write the concise question. "
+            "No additional addressee decision is needed. Do not infer missing evidence from a prior conversational guess. "
+            "Use the recorded native result for the device on which that tool executed. Return JSON.")},
+            {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)}],
+            max_tokens=192, chat_template_kwargs={"enable_thinking": False}, response_format={
+                "type": "json_schema", "json_schema": {"name": "completed_task_review", "strict": True, "schema": schema}})
+        result = _arguments(response.get("content"))
+        if not Draft202012Validator(schema).is_valid(result):
+            return None
+        if diagnostics := self._diagnostics.get():
+            diagnostics(task_review=result["decision"], receipt_count=len(data["current_task_receipts"]))
+        if result["decision"] == "retry":
+            self._review_feedback.set(result["reason"])
+            self._native_retry.set(True)
+        if result["decision"] in {"repair", "clarify"}:
+            return result["decision"], result["speech"]
+        return "accept_verified" if result["decision"] == "accept" else result["decision"]
 
     def classify_conversation(self, messages, choices, *, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False, media=None):
         # Identify the addressee before deciding whether the speaker's request
@@ -1819,6 +1916,68 @@ class OrnithBackplane:
     def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False):
         if not media.admission_pcm or cancelled.is_set():
             return None
+        if media.speculative_response is not None and not action_review and "respond" in choices:
+            candidate, media.speculative_response = media.speculative_response, None
+            # The same native model reviews the provisional draft against an
+            # independent recognition and current conversation in one decision.
+            data = json.loads(messages[-1]["content"])
+            # Experimental one-pass operation uses the response-aligned native
+            # model itself for an addressed conversational reply. Ambiguous
+            # room interactions and all proposed actions retain normal admission.
+            if (os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") == "direct"
+                    and candidate["decision"] == "reply" and not room_context
+                    and not data.get("recent_unaddressed_room_speech") and media.reference_transcript):
+                try:
+                    reply = _spoken_turn(NativeAssistantTurn(candidate["speech"], ())).text
+                    if reply.strip() and not copied_caller_reply(reply, media.reference_transcript):
+                        media.admitted_public_reply = reply
+                        media.speculative_reply_verified = True
+                        self._admitted_conversation.set(media.user_text)
+                        media.request_complete = True
+                        if diagnostics := self._diagnostics.get():
+                            diagnostics(speculative_review="direct_native_response")
+                        return "respond"
+                except (ValueError, RuntimeError, TypeError):
+                    pass
+            schema = {"type": "object", "additionalProperties": False, "properties": {
+                "decision": {"type": "string", "enum": ["accept_reply", "repair_reply", "task", "review"]},
+                "speech": {"type": "string"}}, "required": ["decision", "speech"]}
+            try:
+                result = self._chat([{"role": "system", "content": (
+                    "Review the provisional spoken turn using independent recognition of the same audio, recent dialogue, "
+                    "and current speaking preferences. Accept a reply only when the speaker addresses you, the response "
+                    "answers their actual request, follows requested wording and length, and contains no unsupported "
+                    "current-state claim, copied request, unsolicited agenda or generic service invitation. With accept_reply, "
+                    "leave speech empty and retain the original spoken words. If the independent recognition clearly establishes "
+                    "an addressed ordinary request and the proposal fails to answer it, choose repair_reply and write the "
+                    "actual natural answer. Choose task whenever the understood addressed request needs a native tool or verification; "
+                    "write only an optional natural acknowledgment of work yet to begin, with no claimed result. Choose review "
+                    "for materially conflicting speech evidence, unresolved meaning, unclear addressee or missing information. Return JSON.")},
+                    {"role": "user", "content": json.dumps({"conversation": data, "candidate": candidate,
+                        "independent_transcript": media.reference_transcript}, ensure_ascii=False)}],
+                    max_tokens=192, chat_template_kwargs={"enable_thinking": False}, response_format={
+                        "type": "json_schema", "json_schema": {"name": "speculative_response_review", "strict": True,
+                                                                "schema": schema}})
+                review = _arguments(result.get("content"))
+                Draft202012Validator(schema).validate(review)
+                verdict = review["decision"]
+                if diagnostics := self._diagnostics.get():
+                    diagnostics(speculative_review=verdict, speculative_candidate=candidate["decision"])
+                if not cancelled.is_set() and (verdict == "repair_reply" or
+                                                verdict == "accept_reply" and candidate["decision"] == "reply"):
+                    words = review["speech"] if verdict == "repair_reply" else candidate["speech"]
+                    reply = _spoken_turn(NativeAssistantTurn(words, ())).text
+                    if reply.strip():
+                        media.admitted_public_reply = reply
+                        media.speculative_reply_verified = True
+                        self._admitted_conversation.set(media.user_text)
+                        media.request_complete = True
+                        return "respond"
+                if not cancelled.is_set() and verdict == "task" and "task" in choices:
+                    media.speculative_task_verified = True
+                    return "task", review["speech"]
+            except (ValueError, RuntimeError, KeyError, TypeError, ValidationError, httpx.HTTPError):
+                pass
         if (os.environ.get("PHOSPHOR_FAST_ACOUSTIC_ADMISSION") == "1" and "respond" in choices
                 and not action_review):
             data = json.loads(messages[-1]["content"])

@@ -27,6 +27,35 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
+    def test_speculative_acoustic_response_requires_independent_native_review(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from sophon_harness.conversation_recovery import intent_messages
+
+        requests = []
+        outputs = iter([{"decision": "reply", "speech": "Good evening to you.", "heard": "Good evening."},
+                        {"decision": "accept_reply", "speech": ""}])
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content=json.dumps(next(outputs)))
+
+        reference = SimpleNamespace(recognize=lambda pcm, cancelled: "Good evening.", close=lambda: None)
+        history = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": ""}]
+        media = AudioTurn(bytes(3200))
+        cancelled = Event()
+        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "1"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler), reference=reference) as model:
+                model.prepare_speculative_conversation_media(history, 1, media, cancelled)
+                self.assertIsNone(media.admitted_public_reply)
+                prompt, choices = intent_messages(history, 1, media.user_text, structured=True, task_speech=True)
+                self.assertEqual(model.classify_conversation_audio(prompt, choices, media=media, cancelled=cancelled), "respond")
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(media.speculative_reply_verified)
+        self.assertEqual(media.admitted_public_reply, "Good evening to you.")
+        self.assertEqual(requests[0]["response_format"]["json_schema"]["name"], "speculative_acoustic_response")
+        self.assertEqual(requests[1]["response_format"]["json_schema"]["name"], "speculative_response_review")
+
     def test_compact_acoustic_admission_uses_actual_recognition_and_bounded_decision(self):
         from unittest.mock import patch
         from sophon_harness.conversation_recovery import intent_messages

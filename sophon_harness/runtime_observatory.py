@@ -25,6 +25,7 @@ EVENT_CHANNEL = {
     "interruption_disposition": "TASKS", "barge_in": "TASKS", "turn_failed": "TASKS",
     "turn_complete": "TASKS", "turn_ignored": "TASKS", "voice_reply_prepared": "SAID", "voice_generation_finished": "SAID", "first_generated_pcm": "SAID",
     "voice_progress_prepared": "SAID", "voice_progress_segment_done": "SAID",
+    "speculative_speech_pcm": "VOICE",
     "first_non_silent_pcm": "SAID", "progress_voice": "SAID", "voice_speech_failed": "SAID",
     "voice_ready": "VOICE", "listening": "VOICE", "microphone_reconnecting": "VOICE",
     "audio_route_followed": "VOICE", "wireless_output_preparing": "VOICE",
