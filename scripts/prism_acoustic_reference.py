@@ -14,6 +14,29 @@ from threading import Lock
 import time
 
 
+REFERENCE_REPO = "Systran/faster-whisper-base"
+REFERENCE_REVISION = "ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66"
+
+
+def cached_reference_model():
+    from huggingface_hub import try_to_load_from_cache
+
+    model = try_to_load_from_cache(REFERENCE_REPO, "model.bin", revision=REFERENCE_REVISION)
+    if not isinstance(model, str) or not Path(model).is_file():
+        return None
+    directory = Path(model).parent
+    return directory if all((directory / name).is_file() for name in ("config.json", "tokenizer.json")) else None
+
+
+def prepare_reference_model():
+    from huggingface_hub import snapshot_download
+
+    if cached := cached_reference_model():
+        return str(cached)
+    return snapshot_download(REFERENCE_REPO, revision=REFERENCE_REVISION,
+                             allow_patterns=["model.bin", "config.json", "tokenizer.json", "vocabulary.*"])
+
+
 class AcousticReference:
     """Keep the optional recognizer isolated from the native CUDA environment."""
 

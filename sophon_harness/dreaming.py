@@ -138,11 +138,29 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
         publish_runtime_event(root, {"event": event, **fields})
 
     class LocalMemory(EpisodicMemoryService):
+        def consolidation_history(self):
+            history = read_json(state / "consolidation-history.json", [])
+            current = self._scope("device-owner", create=False)
+            if current is None or not isinstance(history, list):
+                return []
+            with current.lock:
+                if current.closed:
+                    return []
+                events = {event["event_id"]: event for event in current.store.events(
+                    [row["event_id"] for row in history[:12]])}
+            result = []
+            for record in history[:12]:
+                event = events.get(record["event_id"])
+                if event and event["episode"] == record["episode"] and event.get("encoded"):
+                    result.append({**record, "source": event["text"][:700],
+                                   "annotations": event.get("annotations", [])[:5]})
+            return result[:6]
+
         def _encode_one(self, key, current):
             # The adapter's worker calls this even when a scope is empty.
             # Publish a consolidation interval only for actual pending work.
             with current.lock:
-                pending = not current.closed and bool(current.store.pending(limit=1))
+                pending = [] if current.closed else current.store.pending(limit=1, newest=self._encoding_turn % 4 != 0)
             if not pending:
                 return super()._encode_one(key, current)
             activity_id = uuid4().hex
@@ -162,6 +180,18 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
                             facts = current.store.facts(limit=128)
                             update_from_facts(root, facts)
                             emit("memory_personality_reviewed", facts=len(facts))
+                            source = pending[0]
+                            retained = current.store.events([source["event_id"]])
+                            if retained and retained[0].get("encoded") and not source.get("encoded"):
+                                event = retained[0]
+                                path = state / "consolidation-history.json"
+                                try:
+                                    history = read_json(path, [])
+                                    entry = {"event_id": event["event_id"], "episode": event["episode"],
+                                             "encoded_at": time.time(), "elapsed_s": round(time.monotonic() - started, 3)}
+                                    write_file(path, json.dumps([entry, *history[:11]], ensure_ascii=False) + "\n")
+                                except (OSError, ValueError, TypeError):
+                                    pass
                 return encoded
             except Exception as error:
                 status = "error"

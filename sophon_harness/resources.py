@@ -128,6 +128,7 @@ def host_resources(*, camera_count=0, sys=Path('/sys'), dev=Path('/dev'), proc=P
 
 _REQUIRED_RESOURCE = {
     'request_camera_view': 'camera', 'camera_qr': 'camera',
+    'get_memory_activity': 'memory_status',
     'computer': 'desktop', 'native_ui': 'desktop', 'gui_interact': 'desktop',
     'scan_wifi_networks': 'wifi', 'scan_bluetooth_devices': 'bluetooth',
     'bluetooth_io': 'bluetooth', 'serial_io': 'serial',

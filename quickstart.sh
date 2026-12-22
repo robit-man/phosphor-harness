@@ -449,6 +449,17 @@ if (( ${#jetson_args[@]} )); then
 fi
 if [[ -n "$voice_ready" ]]; then touch "$voice_ready"; fi
 
+# Independent CPU recognition supplies evidence when the native audio bridge
+# and a second recognizer disagree. The native model remains usable on hosts
+# where a compatible CPU wheel or the reference download is unavailable.
+if "$voice_python" -c 'import faster_whisper' 2>/dev/null || "$voice_python" -m pip install 'faster-whisper>=1.1,<2'; then
+    if ! PYTHONPATH="$here" "$voice_python" -c 'from scripts.prism_acoustic_reference import prepare_reference_model; prepare_reference_model()'; then
+        echo "Phosphor CPU recognition reference unavailable; native recognition remains enabled." >&2
+    fi
+else
+    echo "Phosphor CPU recognition reference is unsupported on this environment; using native recognition." >&2
+fi
+
 if [[ -n "$weights" && "$(realpath -m "$weights")" != "$(realpath -m "$root/weights")" ]]; then
     weights=$(realpath "$weights")
     "$tools_python" "$here/scripts/fetch_phosphor.py" "$weights" --verify-only

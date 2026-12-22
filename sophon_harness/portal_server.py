@@ -149,9 +149,31 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
     # The pinned portal constructs this store during app initialization. Share
     # it with the standalone attachment endpoint and the original tool executor.
     if enable_camera and host_cameras is None:
-        from harness.camera import CameraSet
+        from harness.camera import CameraSet, _grab_frame, _stitch
+        from concurrent.futures import ThreadPoolExecutor
 
-        host_cameras = CameraSet(_candidates=list(camera_devices)) if camera_devices else CameraSet.discover()
+        class FastCameraSet(CameraSet):
+            def snapshot(self):
+                # Opening a camera to discover it and opening it again for the
+                # requested frame doubles cold capture latency. A successful
+                # frame is itself discovery evidence.
+                with self._capture_lock:
+                    candidates = list(self._candidates)
+                    with ThreadPoolExecutor(max_workers=max(1, len(candidates))) as pool:
+                        frames = list(pool.map(_grab_frame, candidates))
+                    available = [(node, frame) for node, frame in zip(candidates, frames) if frame is not None]
+                    self.devices = [node for node, _ in available]
+                    if not available:
+                        return None
+                    images = [frame for _, frame in available]
+                    stitched = images[0] if len(images) == 1 else _stitch(images, self.stitch_width)
+                    if stitched is None:
+                        return None
+                    return {"mime_type": "image/jpeg", "encoding": "base64",
+                            "data": base64.b64encode(stitched).decode("ascii"),
+                            "camera_orientation": self.devices}
+
+        host_cameras = FastCameraSet(_candidates=list(camera_devices)) if camera_devices else FastCameraSet.discover()
     adapter_root = os.environ.get("OMNI_REPO_ROOT") or str(checkout)
     memory_factory = nullcontext()
     if episodic_memory and dreaming_root is not None:
@@ -304,9 +326,15 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
             return jsonify({"enabled": False})
         report = memory.snapshot(owner)
         snapshot = report["device"]
+        from .runtime_observatory import read_events
+        history = getattr(memory, "consolidation_history", None)
+        recent = history() if callable(history) else []
+        activity = [event for event in read_events(dreaming_root or state.parent, seconds=86400)
+                    if event.get("event", "").startswith(("memory_consolidation_", "memory_encoding_", "memory_personality_"))][-12:]
         return jsonify({"enabled": True, "cpu_embeddings": episodic_embeddings_cpu,
                         "encoding_active": report["encoding_active"], "idle_power": report["idle_power"],
-                        "last_encoding_error": report["last_encoding_error"], **{
+                        "last_encoding_error": report["last_encoding_error"], "recent_consolidations": recent[:6],
+                        "activity": activity, **{
             name: int(snapshot.get(name, 0)) for name in
             ("events", "episodes", "entities", "facts", "active_facts", "vectors", "pending")
         }})
@@ -380,6 +408,9 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         require_voice_session()
         observations = {}
         resources = host_resources(camera_count=len(current_cameras()), observations=observations)
+        resources["memory_status"] = 1
+        if memory is not None:
+            resources["episodic_memory"] = 1
         return jsonify({"resources": resources, "observations": observations,
                         "working_directory": str(workspace.expanduser().resolve()),
                         "families": {name: item["tools"] for name, item in TOOL_FAMILIES.items()}})

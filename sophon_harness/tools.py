@@ -36,24 +36,30 @@ TURN_AUDIO_TOOL = {"type": "function", "function": {
     "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
 }}
 
+MEMORY_ACTIVITY_TOOL = {"type": "function", "function": {
+    "name": "get_memory_activity",
+    "description": "Inspect actual episodic memory and dreaming status, recent completed consolidation sources, annotations, pending work, errors and power policy. Use when asked about memories, dreams or consolidation.",
+    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+}}
+
 CORE_TOOLS = (
     "shell", "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
     "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
     "browser_interact", "scan_bluetooth_devices", FOLLOW_LINK,
-    THINKING_TOOL, "computer", "desktop_controls", "workspace_file", "file_locations", TURN_AUDIO_OBSERVATION,
+    THINKING_TOOL, "computer", "desktop_controls", "workspace_file", "file_locations", TURN_AUDIO_OBSERVATION, "get_memory_activity",
 )
 # Native Prism has expensive audio-prefill and host expert decode. Keep the common
 # direct capabilities visible; the typed discovery gateway exposes the full catalog.
 PRISM_CORE_TOOLS = (
     "shell", "tool_search", "get_current_time", "get_user_location", "safe_math_eval",
-    "web_search", "web_fetch", "browser_interact", "computer", "request_camera_view",
+    "web_search", "web_fetch", "browser_interact", "computer", "request_camera_view", "get_memory_activity",
 )
 # None leaves native tool use unbounded: a turn ends when the model answers or is cancelled.
 VOICE_TOOL_ROUNDS = None
 FILE_TOOL_ROUNDS = None
 REPEATABLE_READS = frozenset({
     "get_current_time", "get_system_snapshot", "get_user_location", "get_portal_capabilities",
-    "safe_math_eval", "memory_read", "memory_search", "episodic_search", "document_search", "session_search",
+    "safe_math_eval", "memory_read", "memory_search", "episodic_search", "get_memory_activity", "document_search", "session_search",
     "tool_search", "web_search", "web_fetch", "get_news_headlines", "peripheral_inventory", "scan_wifi_networks",
     "scan_bluetooth_devices",
 })
@@ -376,6 +382,7 @@ class PortalTools:
             raise ValueError("the tool API does not expose typed tool discovery")
         tools.setdefault("get_news_headlines", NEWS_TOOL)
         tools.setdefault(THINKING_TOOL, SPEAK_THINKING_TOOL)
+        tools.setdefault("get_memory_activity", MEMORY_ACTIVITY_TOOL)
         tools.setdefault("regex_build", REGEX_BUILD_TOOL)
         if display_available():
             tools.setdefault("computer", COMPUTER_TOOL)
@@ -552,7 +559,7 @@ class PortalTools:
             # An earlier portal may lack capability reporting.
             return None
 
-    def _camera_result(self, call, observe, question, cancelled):
+    def _camera_result(self, call, observe, question, cancelled, *, store_frame=None):
         from training_suite.sophon_runtime import NativeToolResult
 
         if cancelled.is_set():
@@ -576,11 +583,16 @@ class PortalTools:
                     if not raw.startswith(b"\xff\xd8\xff") or len(raw) > 8 * 1024 * 1024:
                         raise ValueError("invalid camera frame")
                     image = {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}}
-                    evidence = observe(image, question())
-                    if cancelled.is_set():
-                        return NativeToolResult(call, "cancelled", None)
-                    result = {"ok": True, "source": "live_local_camera", "camera_count": capture["camera_count"],
-                              "visual_observation": evidence}
+                    if store_frame is not None:
+                        store_frame(image)
+                        result = {"ok": True, "source": "live_local_camera", "camera_count": capture["camera_count"],
+                                  "visual_frame_available": True}
+                    else:
+                        evidence = observe(image, question())
+                        if cancelled.is_set():
+                            return NativeToolResult(call, "cancelled", None)
+                        result = {"ok": True, "source": "live_local_camera", "camera_count": capture["camera_count"],
+                                  "visual_observation": evidence}
             except (httpx.HTTPError, RuntimeError, KeyError, TypeError, ValueError):
                 result = {"ok": False, "error": "camera_view_failed",
                           "message": "A live camera image could not be inspected for this request."}
@@ -590,6 +602,11 @@ class PortalTools:
     def invoke(self, name: str, arguments: dict, *, browser_receipt=None, visible_catalog=None) -> dict:
         if name not in self._definitions:
             return {"ok": False, "error": "unknown_tool"}
+        if name == "get_memory_activity":
+            try:
+                return self.memory_status()
+            except (httpx.HTTPError, ValueError):
+                return {"ok": False, "error": "memory_status_unavailable", "message": "The local memory status could not be read."}
         if name == "get_news_headlines":
             return get_headlines(arguments)
         if name == "computer":
@@ -859,7 +876,10 @@ class PortalTools:
                 return NativeToolResult(call, "error", {"error": "media_link_unverified", "retry_mode": "correct_arguments",
                                                         "message": "Supply the exact link from a web search or the user's request."})
             if call.name == "request_camera_view":
-                return self._camera_result(call, observe, lambda: request, cancelled)
+                store_frame = None
+                if getattr(runtime.backplane, "accepts_camera_frames", False) and hasattr(media, "camera_frame"):
+                    store_frame = lambda image: setattr(media, "camera_frame", image)
+                return self._camera_result(call, observe, lambda: request, cancelled, store_frame=store_frame)
             options_for_call = ({"visible_catalog": (names, families)} if call.name in
                                 {"tool_search", "get_portal_capabilities"} else {})
             result = self.dispatch(call, cancelled, learning=browser_learning, **options_for_call)

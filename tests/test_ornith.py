@@ -226,11 +226,36 @@ class OrnithTests(unittest.TestCase):
         with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
             assert model.classify_conversation_audio(prompt, choices, media=media, cancelled=Event()) == "respond"
         assert media.user_text == "Check the blorn status."
-        assert media.recognition_review == {"original_phrase": "blorn", "likely_phrase": "", "interpretation": "uncertain"}
+        assert media.recognition_review == {"original_phrase": "blorn", "likely_phrase": "", "interpretation": "uncertain", "interpreted_request": ""}
         assert any(part["type"] == "input_audio" for part in requests[0]["messages"][-1]["content"])
         review, _ = intent_messages(history, 1, media.user_text, draft="Which status did you mean?",
                                     structured=True, recognition_review=media.recognition_review)
         assert json.loads(review[-1]["content"])["acoustic_interpretation"] == media.recognition_review
+
+    def test_model_selected_recognition_clarification_precedes_device_action(self):
+        from sophon_harness.conversation_recovery import intent_messages
+
+        text = "Check the glen connection."
+        media = AudioTurn(b"", user_text=text, admission_pcm=bytes(640),
+                          recognition_review={"independent_transcript": "Check the Glenn connection."})
+        decisions = iter([
+            {"addressee_evidence": "", "addressee": "phosphor", "invitation": "invited", "evidence_kind": "engaged",
+             "intent": "task", "acknowledgment": "", "original_phrase": "glen", "likely_phrase": "Glenn",
+             "interpretation": "uncertain", "interpreted_request": "Check a connection with an unclear name."},
+            {"resolution": "clarify", "interpreted_request": "The connection name is unclear.",
+             "clarifying_question": "Which connection do you mean by Glen?"},
+        ])
+        def handler(request):
+            return completion(content=json.dumps(next(decisions)))
+        history = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": text}]
+        prompt, choices = intent_messages(history, 1, text, structured=True, task_speech=True,
+                                          recognition_review=media.recognition_review)
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            assert model.classify_conversation_audio(prompt, choices, media=media, cancelled=Event()) == "respond"
+            turn = model.complete_turn(history, media=media, tools=[], audio_index=1,
+                                       max_new_tokens=128, cancelled=Event())
+        assert turn.text == "Which connection do you mean by Glen?"
+        assert not turn.calls
 
     def test_copied_caller_prefix_is_recognized_as_a_draft_error(self):
         from sophon_harness.conversation_recovery import prefixed_caller_reply
