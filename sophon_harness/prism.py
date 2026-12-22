@@ -57,9 +57,16 @@ def trace_options(client):
 async def listen_route(args, config, token, prefs, route):
     source, sink = route
     silence = prefs.get("silence_ms", config["silence_ms"])
+    from .learned_duplex import load_turn_policy, make_turn_gate
+
+    def turn_log(**fields):
+        log_event(args.root, fields.pop("event"), **fields)
+
+    turn_policy = load_turn_policy(turn_log)
     boundaries = SophonVoiceBoundaries(
         SileroSpeechProbability(args.vad), draft_silence_ms=min(64, silence - 32),
         commit_silence_ms=silence, min_draft_speech_ms=320,
+        learned_turn_gate=make_turn_gate(turn_policy, turn_log),
     )
     reply_active = pcm_started = False
     with ExitStack() as routes:

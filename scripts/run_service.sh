@@ -17,13 +17,16 @@ if [[ ${user_preferences[3]} == yes ]]; then memory_args=(--episodic-memory --dr
 unlink "$state/voice-activity.json" 2>/dev/null || :
 unlink "$state/dreaming.active" 2>/dev/null || :
 selected=$("$voice_python" -m sophon_harness.control selected "$root")
+export PHOSPHOR_DUPLEX_UPSTREAM="$sources/sophon_realtime/finetune"
 if [[ "$selected" == prism ]]; then
+    export PHOSPHOR_DUPLEX_COMPONENT="$weights/voice-components/Phosphor-Prism/speech/duplex-turn"
     "$voice_python" -m sophon_harness.control start-managed-prism "$root"
     export PYTHONPATH="$sources/prism_client:$PYTHONPATH"
     exec "$voice_python" -m sophon_harness.prism --root "$root" \
         --vad "$sources/sophon_realtime/e2e/config/silero_vad.onnx" \
         --ready "$state/voice.ready" --source "$microphone" --sink "$speaker"
 fi
+export PHOSPHOR_DUPLEX_COMPONENT="$weights/voice-components/Phosphor/speech/duplex-turn"
 memory_tool="$(dirname "$0")/context_size.py"
 performance_tool="$(dirname "$0")/performance_profile.py"
 # Older installations lack the new setting. Retain their qualified launch

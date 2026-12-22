@@ -785,6 +785,9 @@ def _capture_stream(source, channels, channel, loop, verify_route, ready, replay
 def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed, tools,
                    player, password_reply, log, ready, *, reasoning_player=None, with_aec=True,
                    preferences_root=None, prefer_default=False):
+    from .learned_duplex import load_turn_policy, make_turn_gate
+
+    turn_policy = load_turn_policy(log)
     history = deque(maxlen=6)
     capture_channels, capture_channel = (1, 0) if with_aec else (channels, channel)
     waiting = False
@@ -802,7 +805,8 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                     silence = profile.get("turn_silence_ms", 512)
                     detector = SophonVoiceBoundaries(vad.stream_probabilities, start_ms=128,
                                                      draft_silence_ms=min(64, silence - 32),
-                                                     commit_silence_ms=silence, min_draft_speech_ms=320)
+                                                     commit_silence_ms=silence, min_draft_speech_ms=320,
+                                                     learned_turn_gate=make_turn_gate(turn_policy, log))
                     try:
                         progress_enabled = tools.thinking_status()
                     except (httpx.HTTPError, ValueError):

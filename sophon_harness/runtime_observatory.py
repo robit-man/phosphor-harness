@@ -18,6 +18,7 @@ DEFAULT_HUE = 37
 EVENT_CHANNEL = {
     "speech_detected": "INPUT", "draft_started": "INPUT", "draft_revised": "INPUT",
     "interruption_captured": "INPUT",
+    "duplex_turn_assessment_started": "INFERENCE", "duplex_turn_assessed": "INFERENCE",
     "turn_committed": "INPUT", "input.committed": "INPUT", "voice_transcript": "HEARD",
     "voice_model_started": "INFERENCE", "voice_model_timing": "INFERENCE", "voice_model_request": "INFERENCE",
     "tool_call": "TOOLS", "tool_result": "TOOLS", "tool_dispatch": "TOOLS", "tool_dispatch_end": "TOOLS", "task_resumed": "TASKS",
@@ -111,7 +112,7 @@ def event_packet(fields, timestamp=None):
     # spoken content, model reasoning, credentials and tool payloads stay in
     # their actual authorized stores; activity packets describe the work.
     counts = {"generation", "episodes", "facts", "pending", "events", "entities", "vectors",
-              "active_facts", "cpu_embeddings", "external_power", "battery_percent", "speaker_stream", "encoding_active",
+              "probability_finished", "probability_backchannel", "threshold", "active_facts", "cpu_embeddings", "external_power", "battery_percent", "speaker_stream", "encoding_active",
               "seq", "before_seq", "through_seq", "spectrum", "mean", "dry", "terse", "cruel", "sultry", "expressive", "restart",
               "prior_receipts", "completed_receipts", "retained_turns", "acoustic", "draft_review", "http_status", "thinking_enabled"}
     for key, value in fields.items():

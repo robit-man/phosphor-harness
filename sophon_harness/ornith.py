@@ -1739,20 +1739,6 @@ class OrnithBackplane:
             return "elsewhere"
         return "ambiguous"
 
-    def _acoustic_choice(self, pcm, instructions, evidence, options, *, stage):
-        schema = {"type": "object", "additionalProperties": False, "properties": {
-            "decision": {"type": "string", "enum": list(options)},
-        }, "required": ["decision"]}
-        response = self._chat([
-            {"role": "system", "content": instructions + " Return the selected decision as JSON."},
-            {"role": "user", "content": [_audio_part(pcm),
-             {"type": "text", "text": json.dumps(evidence, ensure_ascii=False)}]},
-        ], max_tokens=24, chat_template_kwargs={"enable_thinking": False},
-            response_format={"type": "json_schema", "json_schema": {
-                "name": stage, "strict": True, "schema": schema}})
-        value = _arguments(response.get("content")).get("decision")
-        return value if value in options else None
-
     def classify_interruption_audio(self, pcm, *, previous_request, task_active, cancelled, request_complete=False):
         """Determine whether newly heard speech actually interrupts a pending reply."""
         if cancelled.is_set() or not pcm:
@@ -1771,9 +1757,50 @@ class OrnithBackplane:
         options = ("background", "interrupt", "check_in", "waiting", "uncertain")
         if previous_request and not request_complete and not task_active:
             options += ("continue",)
-        return self._acoustic_choice(pcm, instructions, {"pending_request": previous_request,
-                                     "request_already_admitted": request_complete, "task_active": task_active},
-                                     options, stage="interruption_disposition")
+        schema = {"type": "object", "additionalProperties": False, "properties": {
+            "heard": {"type": "string"}, "decision": {"type": "string", "enum": list(options)},
+        }, "required": ["heard", "decision"]}
+        response = self._chat([
+            {"role": "system", "content": "First transcribe the actual words you hear in heard. " + instructions
+             + " Use the spoken words, the addressee, and the pending conversation to choose the decision. "
+               "A clear change of request directed to Phosphor is an interruption, even when it arrives before a reply. "
+               "Return the transcription and decision as JSON."},
+            {"role": "user", "content": [_audio_part(_condition_recognition_pcm(pcm)), {"type": "text", "text": json.dumps({
+                "pending_request": previous_request, "request_already_admitted": request_complete,
+                "task_active": task_active}, ensure_ascii=False)}]},
+        ], max_tokens=128, chat_template_kwargs={"enable_thinking": False},
+            response_format={"type": "json_schema", "json_schema": {
+                "name": "interruption_disposition", "strict": True, "schema": schema}})
+        answer = _arguments(response.get("content"))
+        if cancelled.is_set() or not isinstance(answer.get("heard"), str) or answer.get("decision") not in options:
+            return None
+        return answer["decision"]
+
+    def review_direct_acoustic_reply(self, caller, reply, tools, *, media, cancelled):
+        if cancelled.is_set():
+            return None
+        schema = {"type": "object", "additionalProperties": False, "properties": {
+            "decision": {"type": "string", "enum": ["accept", "task", "review"]},
+        }, "required": ["decision"]}
+        evidence = {"request": caller, "proposed_reply": reply,
+                    "available_tools": [tool["function"]["name"] for tool in tools],
+                    "observed_runtime_state": getattr(media, "runtime_state", None)}
+        response = self._chat([
+            {"role": "system", "content": "Verify whether the spoken reply can be grounded in the available evidence. "
+             "Accept an ordinary conversational reply, stable factual knowledge, or creative answer that fulfills the request. "
+             "Choose task when the request needs checking the current device, live external facts, executing an action, "
+             "or verifying a concrete result. A plausible guess cannot establish current state. Available tools describe "
+             "what may be inspected or changed. Choose review for an ambiguous request, unsupported reply, parroting, "
+             "or other issue needing careful interpretation. Return JSON."},
+            {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)},
+        ], max_tokens=24, chat_template_kwargs={"enable_thinking": False},
+            response_format={"type": "json_schema", "json_schema": {
+                "name": "acoustic_reply_verification", "strict": True, "schema": schema}})
+        value = _arguments(response.get("content")).get("decision")
+        if value == "task":
+            self._admitted_conversation.set(None)
+        return value if value in ("accept", "task", "review") else None
+
 
     def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False):
         if not media.admission_pcm or cancelled.is_set():
@@ -1794,7 +1821,8 @@ class OrnithBackplane:
                 "a natural reply; a wake word is unnecessary. Choose respond and write the actual brief words to say. "
                 "Answer or react directly and finish the thought without generic offers of help or invitations for more work. "
                 "Choose task for a clear addressed request needing device actions, tools, current external evidence, or "
-                "verification; reply may be a short natural acknowledgment of work yet to begin. Choose review if the "
+                "verification; do not guess properties of the current device or external world that require inspection. "
+                "Reply may be a short natural acknowledgment of work yet to begin. Choose review if the "
                 "speech appears addressed to somebody else, competing transcripts materially disagree, the meaning is "
                 "unclear, the caller asks for exact quoted words, or further interpretation is needed. Leave reply empty "
                 "for review. Do not claim to have performed an action. Match the speaking preferences. Return JSON."
