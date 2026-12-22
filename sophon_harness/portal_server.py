@@ -109,7 +109,7 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         tool_workspace_root=workspace, file_delivery_roots=(workspace,),
         file_delivery_root=state / "deliveries", mcp_enabled=True, mcp_root=state / "mcp",
         session_log_dir=state / "diagnostics", episodic_memory_enabled=episodic_memory,
-        episodic_memory_root=episodic_root,
+        episodic_memory_root=episodic_root, external_tool_memory_enabled=False,
     )
     documents = SessionDocumentStore(ttl_s=profile.session_log_ttl_s)
     session_workspace = SessionWorkspaceStore(ttl_s=profile.session_log_ttl_s)
@@ -379,11 +379,9 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
                        or ("evidence" in call and (not isinstance(call["evidence"], dict)
                            or len(json.dumps(call["evidence"], ensure_ascii=False)) > 4000)) for call in calls)):
             abort(400)
-        capture = MemoryCapture(memory, owner, episode, live_turn=True, media={"has_audio_input": True})
+        capture = MemoryCapture(memory, owner, episode, live_turn=True, media={"has_audio_input": True},
+                                recorded_validation=data.get("recorded_validation", False))
         observation = {"transcript": words, "speech_addressee": "SELF"}
-        if data.get("recorded_validation"):
-            observation["evidence_provenance"] = {"current_media_modalities": ["audio"],
-                                                    "recorded_validation": True}
         capture.observation(observation)
         for call in calls:
             evidence = call.get("evidence", {})
@@ -393,9 +391,6 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
                          model_text=json.dumps(effects, ensure_ascii=False) if call["ok"] and effects else "")
         capture.response({"message": {"content": reply},
                           "adapter": {"speech_synthesized": bool(reply), "speech_addressee": "SELF"}})
-        if data.get("recorded_validation"):
-            memory.annotate_episode(owner, capture.generation, episode, {"recorded_validation": True},
-                                    producer="phosphor_recorded_input_evaluation")
         return jsonify({"recorded": True}), 201
 
     @app.post("/api/harness/terminal-password")

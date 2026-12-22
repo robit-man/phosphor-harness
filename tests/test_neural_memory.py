@@ -38,6 +38,16 @@ def test_procedure_discovery_is_reusable_across_new_objects():
     assert procedure_similarity("Inspect the gauge", fact()) == 0
 
 
+def test_recorded_validation_only_teaches_tool_supported_procedures():
+    test_source = {"event_id": 8, "quote": "Check the report and compare the count.",
+                   "authority": "tool_result", "provenance": {"recorded_validation": True}}
+    method = {**fact(), "subject": "report inspection", "predicate": "procedure",
+              "object": "Check the report and compare the count.", "support": [test_source]}
+    assert eligible_fact(method)
+    assert not eligible_fact({**method, "predicate": "preference"})
+    assert not eligible_fact({**method, "support": [{**test_source, "authority": "assistant_generated"}]})
+
+
 def test_voice_waits_for_native_learner_release_and_respects_cancellation(tmp_path):
     import fcntl
     from threading import Event, Thread

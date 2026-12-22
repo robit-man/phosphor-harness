@@ -227,7 +227,9 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
                                    "establish a reusable process. For such a record, use the predicate 'procedure', give the subject "
                                    "a general capability or workflow name, and retain a concise reusable method from the recorded evidence. "
                                    "The object should fit within 180 characters and be supported by a verbatim quotation. Preserve the exact evidence for each fact. "
-                                   "Do not infer completed work from assistant promises or treat an intended action as an observed effect.")
+                                   "Do not infer completed work from assistant promises or treat an intended action as an observed effect. "
+                                   "Sources marked recorded_validation are evaluation material. Retain only reusable procedures backed by "
+                                   "actual executed tool receipts from them; do not infer personal facts or operator preferences from test speech.")
         if manual_profile(root).get("learn", True):
             policy += (
                 f"\nFor clear, explicit feedback directed to this assistant about its response style, "

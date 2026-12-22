@@ -56,8 +56,11 @@ def eligible_fact(fact):
         return False
     if max(map(len, fields)) > 180 or not topics(fields[1]):
         return False
-    support = fact.get("support", [])
-    return any(fields[2].casefold() in str(entry.get("quote", "")).casefold() for entry in support if isinstance(entry, dict))
+    support = [entry for entry in fact.get("support", []) if isinstance(entry, dict)]
+    matches = [entry for entry in support if fields[2].casefold() in str(entry.get("quote", "")).casefold()]
+    if any(entry.get("provenance", {}).get("recorded_validation") is True for entry in support):
+        return is_procedure(fact) and any(entry.get("authority") == "tool_result" for entry in matches)
+    return bool(matches)
 
 
 class NativeBridgeBackend:
