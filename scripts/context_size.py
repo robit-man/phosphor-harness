@@ -96,7 +96,8 @@ def pressure_signature(model, projector, meminfo=Path("/proc/meminfo"),
     except (OSError, StopIteration):
         pass
     files = [(path.stat().st_size, path.stat().st_mtime_ns) for path in (model, projector)]
-    return hashlib.sha256(json.dumps([total, limits, files]).encode()).hexdigest()
+    effective_limit = min((int(limit) for limit in limits if limit.isdecimal()), default=None)
+    return hashlib.sha256(json.dumps([total, effective_limit, files]).encode()).hexdigest()
 
 
 def compile_jobs(available, maximum):
