@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 import re
-from threading import Lock
+from threading import Event, Lock
 from uuid import uuid4
 import time
 
@@ -217,9 +217,16 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
         idle_seconds = read_preferences(root).get("idle_seconds", 60)
         return last.get("phase") == "listening" and since >= idle_seconds
 
+    native_learning_pause = Event()
+
+    def encoding_idle():
+        return foreground_idle() and not native_learning_pause.is_set()
+
     def encode(_scope, packet, cancellation):
         policy = ENCODING_POLICY + ("\nRetain concise, source-supported procedural facts when actual verified actions and outcomes "
-                                   "establish a reusable process. Preserve the exact evidence for each fact. "
+                                   "establish a reusable process. For such a record, use the predicate 'procedure', give the subject "
+                                   "a general capability or workflow name, and retain a concise reusable method from the recorded evidence. "
+                                   "The object should fit within 180 characters and be supported by a verbatim quotation. Preserve the exact evidence for each fact. "
                                    "Do not infer completed work from assistant promises or treat an intended action as an observed effect.")
         if manual_profile(root).get("learn", True):
             policy += (
@@ -258,10 +265,10 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
         async def run():
             task = asyncio.create_task(request())
             try:
-                while not cancellation.is_set() and foreground_idle() and not budget.should_suspend():
+                while not cancellation.is_set() and encoding_idle() and not budget.should_suspend():
                     done, _ = await asyncio.wait((task,), timeout=0.05)
                     if done:
-                        if cancellation.is_set() or not foreground_idle() or budget.should_suspend():
+                        if cancellation.is_set() or not encoding_idle() or budget.should_suspend():
                             break
                         return task.result()
                 return None
@@ -295,10 +302,10 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
 
     memory = LocalMemory(
         state / "episodic-memory", owner_session=owner, generate=encode, embed=term_vector,
-        admit=foreground_idle, physical_tokens=physical_tokens, power_budget=budget,
+        admit=encoding_idle, physical_tokens=physical_tokens, power_budget=budget,
         legacy_archive=legacy_archive,
     )
     from .neural_memory import start_idle_learning
-    start_idle_learning(root, memory, owner, budget, foreground_idle)
+    start_idle_learning(root, memory, owner, budget, foreground_idle, encoding_pause=native_learning_pause, state=state)
     atexit.register(memory.close)
     return memory

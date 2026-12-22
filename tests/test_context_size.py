@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from scripts.context_size import (
     HOST_MEMORY_RESERVE, MIB, PRESSURE_SAMPLES, ModelMemory, available_host_bytes, compile_jobs,
-    context_growth_headroom, desktop_plans, jetson_plans, lower_context_tier, next_context_tier,
+    context_growth_headroom, desktop_plans, jetson_plans, lower_context_tier, next_context_tier, neural_sleep_seconds,
     select_orin_context, watch_context_growth, watch_host_memory,
 )
 
@@ -29,6 +29,12 @@ def test_desktop_context_can_place_cache_in_host_memory():
 def test_desktop_context_checks_the_training_window():
     model = ModelMemory(5000 * MIB, 800 * MIB, 32768, 16_384)
     assert desktop_plans(26_000 * MIB, 16_000 * MIB, model)[0] == (16_384, "gpu")
+
+
+def test_neural_idle_sleep_reserves_a_second_model_only_when_needed():
+    model = ModelMemory(6900 * MIB, 1600 * MIB, 69_632, 262_144)
+    assert neural_sleep_seconds(16_781 * MIB, model, 65_536, "gpu") == 60
+    assert neural_sleep_seconds(32_000 * MIB, model, 65_536, "gpu") == 0
 
 
 def test_host_memory_respects_a_parent_cgroup_limit(tmp_path):

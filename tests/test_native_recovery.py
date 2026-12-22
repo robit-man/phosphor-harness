@@ -212,6 +212,29 @@ def test_whole_speech_style_review_preserves_model_selected_substantive_sentence
     assert events[-1].text == 'The index was rebuilt. The new entry is ready.'
 
 
+def test_whole_speech_review_asks_the_model_for_a_substantive_replacement():
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        def classify_conversation(self, messages, choices, **options):
+            return 'respond' if 'respond' in choices else 'accept'
+
+        def complete_turn(self, messages, **options):
+            return NativeAssistantTurn('My category is different from yours.', ())
+
+        def review_speech_sentences(self, messages, *, cancelled, max_new_tokens):
+            return ['unrequested_commentary']
+
+        def rephrase_public_speech(self, messages, *, cancelled, max_new_tokens):
+            return 'I finished reviewing the index.'
+
+    events = list(NativeTurnRuntime(Backplane()).run_committed_turn([{'role': 'user', 'content': ''}],
+        media=SimpleNamespace(transcript_evidence='What were you working on?'), speak=False, conversation_disposition=True))
+    assert events[-1].text == 'I finished reviewing the index.'
+
+
 @pytest.mark.parametrize("inline", [True, False])
 def test_model_selected_task_acknowledgment_is_heard_before_main_tool_generation(inline):
     from types import SimpleNamespace

@@ -3,6 +3,7 @@
 
 import argparse
 from dataclasses import dataclass, replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -77,6 +78,27 @@ def available_host_bytes(meminfo, membership=Path("/proc/self/cgroup"), cgroups=
     return available
 
 
+def pressure_signature(model, projector, meminfo=Path("/proc/meminfo"),
+                       membership=Path("/proc/self/cgroup"), cgroups=Path("/sys/fs/cgroup")):
+    """Bind a measured pressure ceiling to the environment where it occurred."""
+    total = next(line for line in meminfo.read_text().splitlines() if line.startswith("MemTotal:"))
+    limits = []
+    try:
+        unified = next(line[3:] for line in membership.read_text().splitlines() if line.startswith("0::"))
+        group = cgroups / unified.lstrip("/")
+        for directory in (group, *group.parents):
+            if directory != cgroups and cgroups not in directory.parents:
+                break
+            try:
+                limits.append((directory / "memory.max").read_text().strip())
+            except OSError:
+                pass
+    except (OSError, StopIteration):
+        pass
+    files = [(path.stat().st_size, path.stat().st_mtime_ns) for path in (model, projector)]
+    return hashlib.sha256(json.dumps([total, limits, files]).encode()).hexdigest()
+
+
 def compile_jobs(available, maximum):
     # CUDA translation units can occupy several GiB during a parallel build.
     return min(maximum, max(0, available - HOST_MEMORY_RESERVE) // (3_072 * MIB))
@@ -121,11 +143,23 @@ def context_growth_headroom(current, next_context, model, placement):
 
 def backplane_idle(state):
     try:
+        import fcntl
         activity = json.loads((state / "voice-activity.json").read_text())
         if (activity.get("phase") != "listening" or time.monotonic() - float(activity["since"]) < GROW_IDLE_SECONDS
                 or not (state / "voice.ready").exists() or (state / "dreaming.active").exists()):
             return False
+        lock = state / "neural-learning.lock"
+        if lock.exists():
+            with lock.open("r") as stream:
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:18215/props", timeout=2) as response:
+            if json.load(response).get("is_sleeping"):
+                return False
         with opener.open("http://127.0.0.1:18215/slots", timeout=2) as response:
             slots = json.load(response)
         return bool(slots) and all(slot.get("is_processing") is False for slot in slots)
@@ -245,6 +279,18 @@ def jetson_plans(host_free, model, requested=None):
             for tokens in contexts if base + tokens * model.kv_per_token * kv_multiplier <= budget]
 
 
+def neural_sleep_seconds(host_free, model, tokens, placement):
+    """Enable idle unloading only when concurrent CPU learning will not fit."""
+    base = model.weights + 768 * MIB
+    multiplier = 1
+    if placement == "cpu-mmap":
+        base = model.projector + max(2_048 * MIB, (model.weights - model.projector) // 2) + 768 * MIB
+        multiplier = 2
+    remaining = host_free - base - tokens * model.kv_per_token * multiplier
+    learning_reserve = model.weights - model.projector + 2_048 * MIB
+    return 60 if remaining < learning_reserve else 0
+
+
 def talker_startup_bytes(speech):
     # The pinned Talker retains its model tensors and allocates transient conversion
     # buffers, CUDA libraries and the streaming audio workspace while loading.
@@ -259,6 +305,8 @@ def main():
     parser.add_argument("--gguf-path", type=Path)
     parser.add_argument("--gpu", default="")
     parser.add_argument("--unified-memory", action="store_true")
+    parser.add_argument("--neural-sleep-placement", choices=("gpu", "cpu-mmap"))
+    parser.add_argument("--pressure-signature", action="store_true")
     parser.add_argument("--context", type=int)
     parser.add_argument("--prefer-gpu", action="store_true")
     parser.add_argument("--max-context", type=int, choices=CONTEXT_TIERS)
@@ -272,6 +320,11 @@ def main():
     parser.add_argument("--grow-context", type=int)
     parser.add_argument("--placement", default="gpu")
     args = parser.parse_args()
+    if args.pressure_signature:
+        if args.model is None or args.projector is None:
+            parser.error("--pressure-signature requires the model and projector")
+        print(pressure_signature(args.model,args.projector))
+        return
     if args.lower_context is not None:
         print(lower_context_tier(args.lower_context))
         return
@@ -306,6 +359,11 @@ def main():
         model = read_model_memory(args.model, args.projector, args.gguf_path)
     except (ImportError, OSError, KeyError, TypeError, ValueError) as error:
         raise SystemExit(f"Phosphor could not read the backplane model metadata: {error}") from error
+    if args.neural_sleep_placement:
+        if args.context is None:
+            parser.error("--neural-sleep-placement requires the chosen --context")
+        print(neural_sleep_seconds(host_free, model, args.context, args.neural_sleep_placement))
+        return
     if args.max_context is not None:
         model = replace(model, training_context=min(args.max_context, model.training_context))
     try:

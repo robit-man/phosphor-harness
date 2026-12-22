@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from sophon_harness.neural_memory import NeuralMemory, eligible_fact, topics
+from sophon_harness.neural_memory import NeuralMemory, eligible_fact, topics, procedure_similarity, wait_for_learning
 
 
 def fact():
@@ -28,3 +28,33 @@ def test_neural_learning_only_queues_explicit_source_supported_facts(tmp_path):
 
 def test_neural_topics_are_scope_terms_not_entire_prompts():
     assert topics("pressure_limit") == ("pressure", "limit")
+
+
+def test_procedure_discovery_is_reusable_across_new_objects():
+    method = {**fact(), "subject": "inspection and gauge reporting", "predicate": "procedure",
+              "object": "Inspect the gauge, compare its reading to the reference, and record the result."}
+    assert procedure_similarity("Inspect the gauge in another room and compare the reading.", method) > .15
+    assert procedure_similarity("Tell me a joke about birds", method) == 0
+    assert procedure_similarity("Inspect the gauge", fact()) == 0
+
+
+def test_voice_waits_for_native_learner_release_and_respects_cancellation(tmp_path):
+    import fcntl
+    from threading import Event, Thread
+    from time import sleep
+
+    state = tmp_path / "state"
+    state.mkdir()
+    with (state / "neural-learning.lock").open("a") as worker:
+        fcntl.flock(worker.fileno(), fcntl.LOCK_EX)
+        cancel = Event()
+        cancel.set()
+        assert wait_for_learning(tmp_path, cancel) is False
+        result = []
+        request = Thread(target=lambda: result.append(wait_for_learning(tmp_path)))
+        request.start()
+        sleep(.1)
+        assert not result
+        fcntl.flock(worker.fileno(), fcntl.LOCK_UN)
+        request.join(timeout=2)
+        assert result == [True]

@@ -30,6 +30,23 @@ def topics(predicate):
     return tuple(dict.fromkeys(word for word in re.findall(r"[a-z0-9]+", predicate.casefold()) if len(word) >= 3))
 
 
+def is_procedure(fact):
+    return "procedure" in topics(fact.get("predicate", ""))
+
+
+def procedure_similarity(query, fact):
+    """Find a reusable method for a different instance of the same work."""
+    if not is_procedure(fact):
+        return 0.0
+    common_words = {"the", "and", "for", "with", "from", "that", "this", "what", "when", "how", "your", "you", "into", "then", "can", "please", "procedure"}
+    query_terms = set(topics(query)) - common_words
+    method_terms = set(topics(fact["subject"] + " " + fact["object"])) - common_words
+    overlap = len(query_terms & method_terms)
+    if overlap < 2:
+        return 0.0
+    return overlap / (len(query_terms) * len(method_terms))**.5
+
+
 def eligible_fact(fact):
     """Admit only explicit, source-linked text within the native readout's budget."""
     if fact.get("epistemic_status") != "explicit" or fact.get("valid_to") is not None:
@@ -48,17 +65,23 @@ class NativeBridgeBackend:
 
     kind = "phosphor-gguf-projector-v1"
 
-    def __init__(self, config, directory):
+    def __init__(self, config, directory, *, native_decoder=None):
         self.config = config
         self.directory = directory
         self.origin = config["origin"]
         self.model = config["model_alias"]
+        self.native_decoder = native_decoder
 
     def model_digest(self):
         from neural_commits_bridge.protocol import require, request_json
 
         model = Path(self.config["model"])
         require(fingerprint(model) == self.config["model_stat"], "Native model bytes may have changed", 409)
+        if self.native_decoder is not None:
+            # The fitting session has already verified the full GGUF digest.
+            # Its own native vocabulary can qualify a readout without waking
+            # a second copy of the same foundation on a unified-memory device.
+            return self.config["model_sha256"]
         props = request_json(self.origin, "/props", timeout=4)
         require(props.get("model_alias") == self.model and Path(props["model_path"]).resolve() == model.resolve(),
                 "Live native model binding changed", 409)
@@ -77,7 +100,10 @@ class NativeBridgeBackend:
                 "Learned projector digest differs", 409)
         with np.load(path, allow_pickle=False) as arrays:
             tokens = consensus(arrays["keys"], arrays["coefficients"], arrays["positions"], arrays["tokens"])
-        decoded = request_json(self.origin, "/detokenize", {"tokens": tokens}, timeout=4)["content"]
+        if self.native_decoder is not None:
+            decoded = self.native_decoder(tokens)
+        else:
+            decoded = request_json(self.origin, "/detokenize", {"tokens": tokens}, timeout=4)["content"]
         marker, separator, value = decoded.removesuffix("<|im_end|>").strip().partition(" ")
         status = {"VERIFIED": "verified", "UNVERIFIED": "reported"}.get(marker)
         require(separator and status == record["status"] and value == record["value"],
@@ -137,8 +163,9 @@ class NeuralMemory:
         if not self.available():
             return None
         with self.connection() as database:
-            row = database.execute("SELECT fact FROM learning WHERE active=1 AND status='pending' ORDER BY updated LIMIT 1").fetchone()
-            return json.loads(row["fact"]) if row else None
+            facts = [json.loads(row["fact"]) for row in database.execute(
+                "SELECT fact FROM learning WHERE active=1 AND status='pending' ORDER BY updated")]
+            return next((fact for fact in facts if is_procedure(fact)), facts[0] if facts else None)
 
     def set_status(self, fact_id, status, *, scope=None, error=None):
         with self.connection() as database:
@@ -165,10 +192,21 @@ class NeuralMemory:
         return {"available": True, "ready": counts.get("ready", 0), "pending": counts.get("pending", 0),
                 "failed": counts.get("failed", 0)}
 
-    def bridge(self, *, create=False):
+    def procedure_catalog(self, limit=12):
+        if not self.available() or not self.database.exists():
+            return []
+        try:
+            with self.connection() as database:
+                facts = [json.loads(row["fact"]) for row in database.execute(
+                    "SELECT fact FROM learning WHERE active=1 AND status='ready' ORDER BY updated DESC")]
+        except (OSError, sqlite3.Error, ValueError):
+            return []
+        return [{"subject": fact["subject"], "predicate": fact["predicate"]} for fact in facts if is_procedure(fact)][:limit]
+
+    def bridge(self, *, create=False, native_decoder=None):
         from neural_commits_bridge.store import Store
 
-        backend = NativeBridgeBackend(self.config, self.directory)
+        backend = NativeBridgeBackend(self.config, self.directory, native_decoder=native_decoder)
         home = self.directory / "bridge"
         if create and not home.exists():
             return Store.init_backend(home, backend=backend, port=18217)
@@ -184,13 +222,26 @@ class NeuralMemory:
         except (ImportError, OSError, sqlite3.Error):
             return []
         matches = {}
+        procedures = {}
         for row in rows:
             fact = json.loads(row["fact"])
             if Scope(fact["subject"], topics(fact["predicate"])).matches(query):
                 matches.setdefault(row["scope"], []).append(fact)
-        if len(matches) != 1:
+            elif (similarity := procedure_similarity(query, fact)) >= .15:
+                procedures.setdefault(row["scope"], []).append((similarity, fact))
+        if len(matches) > 1:
             return []
-        scope, candidates = next(iter(matches.items()))
+        selected = [(scope, candidates, "exact_scope") for scope, candidates in matches.items()]
+        if not selected:
+            ranked = sorted(procedures.items(), key=lambda item: max(pair[0] for pair in item[1]), reverse=True)
+            selected = [(scope, [pair[1] for pair in candidates], "related_procedure") for scope, candidates in ranked[:2]]
+        result = []
+        for scope, candidates, match in selected:
+            if readout := self.read_scope(scope, candidates, match):
+                result.append(readout)
+        return result
+
+    def read_scope(self, scope, candidates, match):
         started = time.monotonic()
         try:
             store = self.bridge()
@@ -200,32 +251,63 @@ class NeuralMemory:
             if fact is None:
                 # An approved revision whose source is no longer active must
                 # never supply stale knowledge to a subsequent session.
-                return []
+                return None
             result = store.backend.read(claim, ["value", "status"])
-            publish_runtime_event(self.root, {"event": "neural_memory_recalled", "status": "ok", "elapsed_s": round(time.monotonic()-started, 4)})
-            return [{**result, "subject": fact["subject"], "predicate": fact["predicate"], "source": claim["source"],
+            publish_runtime_event(self.root, {"event": "neural_memory_recalled", "status": "ok", "reason": match, "elapsed_s": round(time.monotonic()-started, 4)})
+            return {**result, "subject": fact["subject"], "predicate": fact["predicate"], "source": claim["source"],
                      "revision": revision["head"], "evidence_digest": claim["evidence_digest"],
-                     "provenance": "qualified learned token readout"}]
+                     "match": match, "provenance": "qualified learned token readout"}
         except Exception as error:
             LOGGER.warning("Neural readout unavailable: %s", type(error).__name__)
             publish_runtime_event(self.root, {"event": "neural_memory_recalled", "status": "error", "error_type": type(error).__name__})
-            return []
+            return None
 
 
-def start_idle_learning(root, memory_service, owner, budget, foreground_idle):
+def wait_for_learning(root, cancelled=None):
+    """Wait for a terminated idle CPU learner before admitting a wake request."""
+    import fcntl
+
+    path = root / "state/neural-learning.lock"
+    if not path.exists():
+        return True
+    deadline = time.monotonic() + 10
+    with path.open("a") as stream:
+        while time.monotonic() < deadline:
+            if cancelled is not None and cancelled.is_set():
+                return False
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                return True
+            except BlockingIOError:
+                time.sleep(.05)
+    raise RuntimeError("The idle native learner has not released its memory yet")
+
+
+def start_idle_learning(root, memory_service, owner, budget, foreground_idle, *, encoding_pause=None, state=None):
     """Fit a bounded claim on CPU only during the existing idle-memory window."""
+    import fcntl
     import os
     import subprocess
-    from threading import Thread
+    from threading import Event, Thread
     from scripts.context_size import available_host_bytes
 
     memory = NeuralMemory(root)
     if not memory.config:
         return
     stop = memory_service._stop
+    state = state if state is not None else root / "state"
+    encoding_pause = encoding_pause if encoding_pause is not None else Event()
+    try:
+        sleep_seconds = int(os.environ.get("PHOSPHOR_NEURAL_IDLE_SLEEP_SECONDS", "0"))
+    except ValueError:
+        sleep_seconds = 0
 
     def idle():
         return not stop.is_set() and foreground_idle() and budget.can_start()
+
+    def headroom_ready(reserve):
+        return not (state / "dreaming.active").exists() and available_host_bytes(Path("/proc/meminfo")) >= reserve
 
     def work():
         waiting = False
@@ -242,40 +324,58 @@ def start_idle_learning(root, memory_service, owner, budget, foreground_idle):
                 if not fact:
                     continue
                 reserve = Path(memory.config["model"]).stat().st_size + 2 * 1024**3
-                if available_host_bytes(Path("/proc/meminfo")) < reserve:
+                if available_host_bytes(Path("/proc/meminfo")) < reserve and sleep_seconds <= 0:
                     if not waiting:
                         publish_runtime_event(root, {"event": "neural_learning_waiting", "reason": "memory_pressure"})
                     waiting = True
                     continue
-                waiting = False
-                started = time.monotonic()
-                activity = hashlib.sha256((fact["fact_id"] + str(started)).encode()).hexdigest()[:24]
-                publish_runtime_event(root, {"event": "neural_learning_started", "phase": "start", "activity_id": activity})
-                config = memory.config
-                code = root / "current"
-                environment = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONNOUSERSITE": "1",
-                               "PYTHONPATH": os.pathsep.join(str(item) for item in (code, config["source"], config["tools"], config["bridge"]))}
-                log = memory.directory / "worker.log"
-                if log.exists() and log.stat().st_size > 4 * 1024**2:
-                    log.replace(log.with_suffix(".previous"))
-                interrupted = False
-                with log.open("ab") as stream:
-                    process = subprocess.Popen([config["voice_python"], str(code / "scripts/neural_commit_worker.py"), str(root)],
-                                               env=environment, stdout=stream, stderr=stream)
-                    try:
-                        while process.poll() is None:
-                            if (stop.wait(.25) or not foreground_idle() or budget.should_suspend()
-                                    or available_host_bytes(Path("/proc/meminfo")) < 900 * 1024**2):
-                                interrupted = True
-                                break
-                    finally:
-                        if process.poll() is None:
-                            process.terminate()
+                encoding_pause.set()
+                try:
+                    deadline = time.monotonic() + max(10, sleep_seconds + 20)
+                    if not headroom_ready(reserve):
+                        publish_runtime_event(root, {"event": "neural_learning_waiting", "reason": "idle_backplane_memory" if sleep_seconds else "encoding_active",
+                                                     "required_bytes": reserve, "available_bytes": available_host_bytes(Path("/proc/meminfo"))})
+                    while idle() and not headroom_ready(reserve) and time.monotonic() < deadline:
+                        stop.wait(.25)
+                    if not idle() or not headroom_ready(reserve):
+                        waiting = True
+                        continue
+                    waiting = False
+                    with (state / "neural-learning.lock").open("a") as gate:
+                        fcntl.flock(gate.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        if not idle() or not headroom_ready(reserve):
+                            continue
+                        started = time.monotonic()
+                        activity = hashlib.sha256((fact["fact_id"] + str(started)).encode()).hexdigest()[:24]
+                        publish_runtime_event(root, {"event": "neural_learning_started", "phase": "start", "activity_id": activity,
+                                                     "available_bytes": available_host_bytes(Path("/proc/meminfo"))})
+                        config = memory.config
+                        code = root / "current"
+                        environment = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONNOUSERSITE": "1",
+                                       "PYTHONPATH": os.pathsep.join(str(item) for item in (code, config["source"], config["tools"], config["bridge"]))}
+                        log = memory.directory / "worker.log"
+                        if log.exists() and log.stat().st_size > 4 * 1024**2:
+                            log.replace(log.with_suffix(".previous"))
+                        interrupted = False
+                        with log.open("ab") as stream:
+                            process = subprocess.Popen([config["voice_python"], str(code / "scripts/neural_commit_worker.py"), str(root)],
+                                                       env=environment, stdout=stream, stderr=stream, pass_fds=(gate.fileno(),))
                             try:
-                                process.wait(timeout=3)
-                            except subprocess.TimeoutExpired:
-                                process.kill()
-                                process.wait()
+                                while process.poll() is None:
+                                    if (stop.wait(.25) or not foreground_idle() or budget.should_suspend()
+                                            or available_host_bytes(Path("/proc/meminfo")) < 900 * 1024**2):
+                                        interrupted = True
+                                        break
+                            finally:
+                                if process.poll() is None:
+                                    process.terminate()
+                                    try:
+                                        process.wait(timeout=3)
+                                    except subprocess.TimeoutExpired:
+                                        process.kill()
+                                        process.wait()
+                finally:
+                    encoding_pause.clear()
                 budget.record_work(started)
                 if not interrupted and process.returncode:
                     # Import/startup failures can precede the worker's own queue update.

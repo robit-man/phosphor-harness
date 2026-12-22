@@ -184,6 +184,20 @@ for plan in "${plans[@]}"; do
             ;;
     esac
     printf 'Phosphor memory plan: %s tokens, placement %s\n' "$context" "$placement"
+    sleep_args=()
+    export PHOSPHOR_NEURAL_IDLE_SLEEP_SECONDS=0
+    if (( ${#jetson_args[@]} && ${#memory_args[@]} )) && [[ -f "$root/neural-commits-runtime.json" ]] &&
+            "$voice_python" -c 'import sys; from pathlib import Path; from sophon_harness.preferences import read_preferences; p=read_preferences(Path(sys.argv[1])); sys.exit(0 if p.get("neural_memory", p.get("memory", False)) else 1)' "$root"; then
+        if sleep_seconds=$("$voice_python" "$memory_tool" --model "$model" --projector "$projector" \
+                --gguf-path "$sources/llama_cpp/gguf-py" --context "$context" --neural-sleep-placement "$placement") &&
+                [[ "$sleep_seconds" =~ ^[0-9]+$ ]] && (( sleep_seconds > 0 )); then
+            if sleep_help=$(timeout --kill-after=1 10 "$llama" --help 2>&1) && [[ "$sleep_help" == *--sleep-idle-seconds* ]]; then
+                sleep_args=(--sleep-idle-seconds "$sleep_seconds")
+                export PHOSPHOR_NEURAL_IDLE_SLEEP_SECONDS=$sleep_seconds
+                printf 'Phosphor will release idle backplane memory after %s seconds for native learning.\n' "$sleep_seconds"
+            fi
+        fi
+    fi
     if [[ -n ${PHOSPHOR_CONTEXT_ATTEMPT_FILE:-} ]]; then
         printf '%s\n' "$context" > "$PHOSPHOR_CONTEXT_ATTEMPT_FILE"
     fi
@@ -206,7 +220,7 @@ for plan in "${plans[@]}"; do
             --alias phosphor --host 127.0.0.1 --port 18215 --no-webui --jinja \
             --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
             "${device_args[@]}" "${placement_args[@]}" --ctx-size "$context" \
-            --parallel 1 "${cache_args[@]}" "${profile_args[@]}"
+            --parallel 1 "${cache_args[@]}" "${profile_args[@]}" "${sleep_args[@]}"
         probe_status=0
         ready http://127.0.0.1:18215/health "${pids[-1]}" 200 "$backplane_deadline" "$backplane_limit" || probe_status=$?
         if ((probe_status == 0)) && kill -0 "$talker_pid" 2>/dev/null; then

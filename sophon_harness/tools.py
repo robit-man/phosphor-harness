@@ -51,7 +51,7 @@ RUNTIME_ACTIVITY_TOOL = {"type": "function", "function": {
 }}
 
 NEURAL_MEMORY_TOOL = {"type": "function", "function": {"name": "recall_learned_memory",
-    "description": "Read a uniquely scoped, source-linked fact or procedure detail from independently qualified neural readouts. The returned verification status and source are retained.",
+    "description": "Retrieve a uniquely scoped source-linked fact or a related reusable procedure from independently qualified neural readouts. Use related procedures as prior experience, adapting to the current task and verifying its actual effects. Verification status and source accompany every result.",
     "parameters": {"type": "object", "properties": {"query": {"type": "string", "maxLength": 500}},
                    "required": ["query"], "additionalProperties": False}}}
 
@@ -966,6 +966,8 @@ class PortalTools:
         if "recall_learned_memory" in names and media is not None:
             from .neural_memory import NeuralMemory
             neural = NeuralMemory(self.perception_root)
+            if catalog := neural.procedure_catalog():
+                observations["learned_procedure_catalog"] = catalog
             if hasattr(media, "learned_lookup"):
                 media.learned_lookup = neural.recall
             elif reference:

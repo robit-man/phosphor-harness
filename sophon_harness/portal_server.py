@@ -433,6 +433,8 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
                 if callable(history) and (recent := history()):
                     observations["memory_state"]["latest_completed_consolidation"] = {
                         key: recent[0][key] for key in ("encoded_at", "elapsed_s") if key in recent[0]}
+                from .neural_memory import NeuralMemory
+                observations["memory_state"]["learned_memory"] = NeuralMemory(dreaming_root or state.parent).status()
             except (OSError, ValueError, KeyError, TypeError):
                 observations["memory_state"] = {"status": "unavailable"}
         else:

@@ -93,9 +93,10 @@ def compile_one(memory, fact):
         np.savez(candidate, **arrays)
         projector = sha_file(candidate)
         candidate.replace(projectors / (projector.removeprefix("sha256:") + ".npz"))
-        # The stock bridge's independent approval operates on the projected
-        # readout, using the actual deployed GGUF tokenizer for detokenization.
-        bridge = memory.bridge(create=True)
+        # The exact native fitting session owns a verified copy of the same
+        # vocabulary. Qualify the projected token sequence there so a sleeping
+        # GPU backplane does not reload while the CPU model is resident.
+        bridge = memory.bridge(create=True, native_decoder=session.runner.decode)
         claim = {**authority, "projector": projector}
         staged = bridge.stage(claim)
         published = bridge.approve(staged["candidate"], authority)

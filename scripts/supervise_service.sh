@@ -5,6 +5,31 @@ worker="$(dirname "$0")/run_service.sh"
 delay=30
 recovering=0
 context_cap=""
+cap_file=""
+cap_signature=""
+if [[ -f ${1:-} ]]; then
+    source "$1"
+    if [[ ${context:-} == auto && -n ${weights:-} && -d ${state:-} ]]; then
+        cap_file=$state/context-pressure-cap
+        cap_signature=$(python3 "$(dirname "$worker")/context_size.py" --pressure-signature \
+            --model "$weights/backplane/model-q4_k_m.gguf" --projector "$weights/backplane/mmproj-bf16.gguf" 2>/dev/null || :)
+        if [[ -n "$cap_signature" && -f "$cap_file" ]]; then
+            read -r saved_signature saved_cap < "$cap_file" || :
+            if [[ ${saved_signature:-} == "$cap_signature" && ${saved_cap:-} =~ ^[0-9]+$ ]] && ((saved_cap >= 4096)); then
+                context_cap=$saved_cap
+                recovering=1
+            fi
+        fi
+    fi
+fi
+remember_cap() {
+    if [[ -n "$cap_signature" && -n "$context_cap" ]]; then
+        local temporary
+        temporary=$(mktemp "$cap_file.XXXXXX")
+        printf '%s %s\n' "$cap_signature" "$context_cap" > "$temporary"
+        mv "$temporary" "$cap_file"
+    fi
+}
 context_attempt=$(mktemp)
 context_growth=$(mktemp)
 trap 'rm -f "$context_attempt" "$context_growth"' EXIT
@@ -18,6 +43,7 @@ while true; do
         bash "$worker" "$@" || status=$?
     if ((status == 76)) && [[ -s "$context_growth" ]]; then
         read -r context_cap < "$context_growth"
+        remember_cap
         printf 'Phosphor will expand to up to %s tokens after sustained idle headroom.\n' "$context_cap" >&2
         recovering=1
         delay=30
@@ -29,6 +55,7 @@ while true; do
     if [[ -s "$context_attempt" ]]; then
         read -r attempted < "$context_attempt"
         context_cap=$(python3 "$(dirname "$worker")/context_size.py" --lower-context "$attempted")
+        remember_cap
         printf 'Phosphor recovery will consider up to %s tokens using current memory.\n' "$context_cap" >&2
     fi
     printf 'Phosphor released its workers for memory pressure. Checking capacity again in %s seconds.\n' "$delay" >&2

@@ -342,7 +342,8 @@ def start(args):
                     reference.start(wait=0.2)
             except (ImportError, OSError, ValueError):
                 pass
-        with OrnithBackplane(args.ornith_url, args.ornith_model, transcription_url=transcription_url, reference=reference) as backplane:
+        with OrnithBackplane(args.ornith_url, args.ornith_model, transcription_url=transcription_url, reference=reference,
+                             learning_root=getattr(args, "preferences_root", None)) as backplane:
             run_voice(args, profile, backplane, embed, {
                 "backplane": args.ornith_model,
                 "audio_path": "configured_transcription_worker" if transcription_url else "trained_transcript_bridge",

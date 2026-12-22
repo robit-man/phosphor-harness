@@ -84,7 +84,8 @@ class Observation:
                 "observed_face_count": len(self.face_evidence) if self.face_status == "observed" else None,
                 "visual_coverage": "captured_frames" if self.face_status == "observed" else "unavailable",
                 "voice": self.voice_evidence, "voice_coverage": "current_utterance" if self.voice_evidence else "unavailable",
-                "room_occupancy": "unmeasured"}
+                "room_occupancy": "unmeasured", "coverage_note": "Face counts describe only the captured camera frames. "
+                "The voice match describes one current utterance. The number and identities of people outside those observations remain unknown."}
 
     def identified_people(self):
         return list(dict.fromkeys(item["person_id"] for item in [*self.face_evidence, self.voice_evidence or {}]
