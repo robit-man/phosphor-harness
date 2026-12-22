@@ -246,7 +246,10 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
                    "response_format": {"type": "json_schema", "json_schema": {
                        "name": "episodic_memory_encoding", "strict": True, "schema": ENCODING_SCHEMA}}}
         async def request():
-            async with httpx.AsyncClient(base_url=backplane_url, timeout=httpx.Timeout(30, connect=3),
+            # The read timeout measures time without streamed data. An active
+            # encoding can take longer than a fixed wall limit on a slower
+            # device, especially after waking the backplane from sleep.
+            async with httpx.AsyncClient(base_url=backplane_url, timeout=httpx.Timeout(60, connect=3),
                                          trust_env=False) as client:
                 parts = []
                 size = 0
@@ -279,9 +282,6 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
-        async def bounded():
-            return await asyncio.wait_for(run(), timeout=45)
-
         marker = state / "dreaming.active"
         activity_id = uuid4().hex
         started = time.monotonic()
@@ -290,7 +290,7 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
         emit("memory_encoding_started", activity_id=activity_id, phase="start")
         try:
             write_file(marker, "encoding\n")
-            result = asyncio.run(bounded())
+            result = asyncio.run(run())
             status = "ok" if result is not None else "interrupted"
             return result
         except Exception as error:
