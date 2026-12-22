@@ -1478,9 +1478,9 @@ class OrnithBackplane:
     review_capability_completion = True
 
     def _resolve_recognition_conflict(self, media, data, cancelled):
-        """Ask the model to resolve competing speech hypotheses before choosing device work."""
+        """Ask the model to resolve competing material speech hypotheses."""
         review = media.recognition_review or {}
-        if not review.get("independent_transcript") or cancelled.is_set():
+        if not review.get("independent_transcript") or review.get("resolution") or cancelled.is_set():
             return
         schema = {"type": "object", "additionalProperties": False, "properties": {
             "resolution": {"type": "string", "enum": ["understood", "clarify"]},
@@ -1489,8 +1489,8 @@ class OrnithBackplane:
         }, "required": ["resolution", "interpreted_request", "clarifying_question"]}
         instructions = (
             "Two speech recognizers produced different hypotheses from the same utterance. Determine the speaker's likely "
-            "meaning before any device action. Consider the whole request, the phonetic alternatives and recent conversation. "
-            "If their difference changes the requested object, name, destination or action, and the context does not clearly "
+            "meaning before answering or acting. Consider the whole utterance, the phonetic alternatives and recent conversation. "
+            "If their difference materially changes the intended meaning, reference, time, object or action, and the context does not clearly "
             "establish which one is intended, choose clarify and ask the caller a single specific question about the unclear part. "
             "Do not accept an out-of-context word as an actual task target merely because a recognizer returned it. "
             "A natural question can offer a plausible interpretation or ask what the speaker meant. "
@@ -1636,7 +1636,8 @@ class OrnithBackplane:
                     and data.get("available_tool_interfaces") and hasattr(self, "_native_retry")):
                 self._native_retry.set(True)
             return "accept" if decision["adequacy"] == "fulfills_request" else "retry"
-        if media is not None and task_speech and decision["intent"] == "task":
+        if media is not None and task_speech and (decision["intent"] == "task" or
+                (media.recognition_review or {}).get("interpretation") in {"uncertain", "supported_alternative"}):
             try:
                 self._resolve_recognition_conflict(media, data, cancelled)
             except (ValueError, RuntimeError):
@@ -1711,6 +1712,18 @@ class OrnithBackplane:
                                  "name": "public_speech_style", "strict": True, "schema": schema,
                              }})
         return _arguments(message.get("content"))["act"]
+
+    def review_speech_sentences(self, messages, *, cancelled, max_new_tokens):
+        if cancelled.is_set():
+            return None
+        schema = {"type": "object", "additionalProperties": False, "properties": {
+            "omit": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+        }, "required": ["omit"]}
+        message = self._chat(messages, max_tokens=max_new_tokens,
+                             chat_template_kwargs={"enable_thinking": False}, temperature=0.0,
+                             response_format={"type": "json_schema", "json_schema": {
+                                 "name": "spoken_sentence_review", "strict": True, "schema": schema}})
+        return _arguments(message.get("content"))["omit"]
 
     def complete_turn(self, messages, *, media=None, tools=None, audio_index=None, max_new_tokens, cancelled):
         if cancelled.is_set():
