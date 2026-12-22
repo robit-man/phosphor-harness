@@ -1682,6 +1682,9 @@ class OrnithBackplane:
             if hasattr(self, "_review_feedback"):
                 reason = decision.get("revision_reason", "").strip()[:300] if decision["adequacy"] == "needs_revision" else ""
                 self._review_feedback.set(reason if reason and not contains_prompt_echo(reason, instructions) else None)
+                if diagnostics := self._diagnostics.get():
+                    diagnostics(review_decision=decision["adequacy"], revision_mode=decision.get("revision_mode"),
+                                revision_reason=self._review_feedback.get())
             if (decision["adequacy"] == "needs_revision" and decision.get("revision_mode") == "tools"
                     and data.get("available_tool_interfaces") and hasattr(self, "_native_retry")):
                 self._native_retry.set(True)
