@@ -26,9 +26,10 @@ def fingerprint(path):
         return digest.hexdigest()
 
 
-def frontend_assets(directory):
+def frontend_assets(directory, names=None):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for name, (size, expected) in ASSETS.items():
+    for name in names or ASSETS:
+        size, expected = ASSETS[name]
         path = directory / name
         if path.is_file() and path.stat().st_size == size and fingerprint(path) == expected:
             continue

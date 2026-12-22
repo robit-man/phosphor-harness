@@ -12,6 +12,7 @@ import re
 from shlex import join as shell_join
 from threading import Event, RLock
 from urllib.parse import quote, urlsplit
+from uuid import uuid4
 
 import httpx
 
@@ -38,28 +39,55 @@ TURN_AUDIO_TOOL = {"type": "function", "function": {
 
 MEMORY_ACTIVITY_TOOL = {"type": "function", "function": {
     "name": "get_memory_activity",
-    "description": "Inspect actual episodic memory and dreaming status, recent completed consolidation sources, annotations, pending work, errors and power policy. Use when asked about memories, dreams or consolidation.",
+    "description": "Inspect episodic memory and idle consolidation status, recent completed source events, annotations, pending work, errors and power policy.",
     "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
 }}
+
+RUNTIME_ACTIVITY_TOOL = {"type": "function", "function": {
+    "name": "get_runtime_activity",
+    "description": "Inspect observed local runtime state and recent information flow, including input, inference, tool actions, memory, identity, speech, and service activity.",
+    "parameters": {"type": "object", "properties": {"channel": {"type": "string", "enum": ["INPUT", "HEARD", "INFERENCE", "TOOLS", "TASKS", "MEMORY", "IDENTITY", "SAID", "VOICE", "SYSTEM"]},
+        "window_seconds": {"type": "integer", "minimum": 1, "maximum": 86400}}, "additionalProperties": False},
+}}
+
+PERCEPTION_TOOLS = [
+    {"type": "function", "function": {"name": "get_identity_context",
+        "description": "Read current candidate face and active speaker identities, unknown faces and observation time.",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "remember_person",
+        "description": "Enroll the current person's face or voice after they explicitly agree to being remembered. Select the face index if more than one face is visible. Use only the person's agreed name.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 100},
+            "modalities": {"type": "array", "items": {"type": "string", "enum": ["face", "voice"]}, "minItems": 1, "maxItems": 2, "uniqueItems": True},
+            "face_index": {"type": "integer", "minimum": 0}, "consent": {"type": "boolean", "const": True}},
+            "required": ["name", "modalities", "consent"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "recall_perception",
+        "description": "Search locally remembered scenes and interactions by natural-language visual description, names, or conversation, using CLIP and stored associations. Results identify their actual source and similarity.",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string", "maxLength": 500}},
+            "required": ["query"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "forget_person",
+        "description": "Remove a named person's enrolled face and voice templates and identity associations when explicitly requested.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string", "minLength": 1}},
+            "required": ["name"], "additionalProperties": False}}},
+]
 
 CORE_TOOLS = (
     "shell", "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
     "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
     "browser_interact", "scan_bluetooth_devices", FOLLOW_LINK,
-    THINKING_TOOL, "computer", "desktop_controls", "workspace_file", "file_locations", TURN_AUDIO_OBSERVATION, "get_memory_activity",
+    THINKING_TOOL, "computer", "desktop_controls", "workspace_file", "file_locations", TURN_AUDIO_OBSERVATION, "get_memory_activity", "get_runtime_activity", "get_identity_context", "remember_person", "recall_perception", "forget_person",
 )
 # Native Prism has expensive audio-prefill and host expert decode. Keep the common
 # direct capabilities visible; the typed discovery gateway exposes the full catalog.
 PRISM_CORE_TOOLS = (
     "shell", "tool_search", "get_current_time", "get_user_location", "safe_math_eval",
-    "web_search", "web_fetch", "browser_interact", "computer", "request_camera_view", "get_memory_activity",
+    "web_search", "web_fetch", "browser_interact", "computer", "request_camera_view", "get_memory_activity", "get_runtime_activity", "get_identity_context", "remember_person", "recall_perception", "forget_person",
 )
 # None leaves native tool use unbounded: a turn ends when the model answers or is cancelled.
 VOICE_TOOL_ROUNDS = None
 FILE_TOOL_ROUNDS = None
 REPEATABLE_READS = frozenset({
     "get_current_time", "get_system_snapshot", "get_user_location", "get_portal_capabilities",
-    "safe_math_eval", "memory_read", "memory_search", "episodic_search", "get_memory_activity", "document_search", "session_search",
+    "safe_math_eval", "memory_read", "memory_search", "episodic_search", "get_memory_activity", "get_runtime_activity", "get_identity_context", "recall_perception", "document_search", "session_search",
     "tool_search", "web_search", "web_fetch", "get_news_headlines", "peripheral_inventory", "scan_wifi_networks",
     "scan_bluetooth_devices",
 })
@@ -320,6 +348,9 @@ class PortalTools:
                 or origin.path not in {"", "/"}):
             raise ValueError("connect the tool API through a local address")
         self.token = read_token(token_file)
+        self.perception_root = next((parent for parent in token_file.parents if (parent / "perception-models").is_dir()),
+                                    token_file.parent.parent)
+        self.perception = None
         if not 0 < tool_timeout_s <= 295:
             raise ValueError("tool_timeout_s must be between 0 and 295 seconds")
         self.tool_timeout_s = tool_timeout_s
@@ -340,6 +371,8 @@ class PortalTools:
 
     def __exit__(self, *_):
         self.client.close()
+        if self.perception is not None:
+            self.perception.close()
 
     def _request(self, method: str, path: str, **kwargs) -> dict:
         with self.client.stream(method, path, **kwargs) as response:
@@ -383,6 +416,7 @@ class PortalTools:
         tools.setdefault("get_news_headlines", NEWS_TOOL)
         tools.setdefault(THINKING_TOOL, SPEAK_THINKING_TOOL)
         tools.setdefault("get_memory_activity", MEMORY_ACTIVITY_TOOL)
+        tools.setdefault("get_runtime_activity", RUNTIME_ACTIVITY_TOOL)
         tools.setdefault("regex_build", REGEX_BUILD_TOOL)
         if display_available():
             tools.setdefault("computer", COMPUTER_TOOL)
@@ -414,7 +448,64 @@ class PortalTools:
             }}]
         return definitions
 
+    def _perception_memory(self):
+        from .preferences import read_preferences
+
+        if not read_preferences(self.perception_root).get("perception_memory", False):
+            if self.perception is not None:
+                self.perception.close()
+                self.perception = None
+            return None
+        if self.perception is None:
+            from .perception_memory import PerceptionMemory
+            try:
+                self.perception = PerceptionMemory(self.perception_root / "state", self.perception_root / "perception-models")
+            except (OSError, ValueError, RuntimeError):
+                return None
+        return self.perception
+
+    def _observe_perception(self, pcm, camera, cancelled):
+        from .perception_memory import Observation
+        from .runtime_observatory import publish_runtime_event
+
+        observation = Observation()
+        perception = self._perception_memory()
+        if perception is None or cancelled.is_set():
+            return observation
+        activity_id = uuid4().hex
+        started = time.monotonic()
+        publish_runtime_event(self.perception_root, {"event": "identity_observation_started", "phase": "start", "activity_id": activity_id})
+        def observe_faces():
+            if camera and perception.capabilities()["face"] and not cancelled.is_set():
+                try:
+                    result = self._request("POST", "/api/harness/camera", json={"mode": "still"}, timeout=4)
+                    frame = result.get("frame", {})
+                    if frame.get("mime_type") == "image/jpeg":
+                        perception.observe_faces(observation, base64.b64decode(frame["data"], validate=True))
+                except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError):
+                    pass
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=1) as capture:
+                pending_faces = capture.submit(observe_faces)
+                if pcm:
+                    perception.observe_voice(observation, pcm)
+                pending_faces.result()
+            return observation
+        finally:
+            publish_runtime_event(self.perception_root, {"event": "identity_observation_finished", "phase": "end",
+                "activity_id": activity_id, "face_count": len(observation.face_evidence),
+                "recognized_count": len(observation.identified_people()), "elapsed_s": round(time.monotonic()-started, 3),
+                "status": "interrupted" if cancelled.is_set() else "ok"})
+
     def _available_definitions(self, resources, families, *, visual_session):
+        perception = self._perception_memory()
+        for definition in PERCEPTION_TOOLS:
+            name = definition["function"]["name"]
+            if perception is not None and any(perception.capabilities().values()):
+                self._definitions[name] = definition
+            else:
+                self._definitions.pop(name, None)
         if resources.get("desktop"):
             self._definitions.setdefault("computer", COMPUTER_TOOL)
         if resources.get("desktop") or resources.get("audio_output"):
@@ -559,7 +650,7 @@ class PortalTools:
             # An earlier portal may lack capability reporting.
             return None
 
-    def _camera_result(self, call, observe, question, cancelled, *, store_frame=None):
+    def _camera_result(self, call, observe, question, cancelled, *, store_frame=None, defer_observation=False):
         from training_suite.sophon_runtime import NativeToolResult
 
         if cancelled.is_set():
@@ -583,8 +674,8 @@ class PortalTools:
                     if not raw.startswith(b"\xff\xd8\xff") or len(raw) > 8 * 1024 * 1024:
                         raise ValueError("invalid camera frame")
                     image = {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}}
-                    if store_frame is not None:
-                        store_frame(image)
+                    perception = store_frame(image) if store_frame is not None else None
+                    if defer_observation:
                         result = {"ok": True, "source": "live_local_camera", "camera_count": capture["camera_count"],
                                   "visual_frame_available": True}
                     else:
@@ -593,6 +684,8 @@ class PortalTools:
                             return NativeToolResult(call, "cancelled", None)
                         result = {"ok": True, "source": "live_local_camera", "camera_count": capture["camera_count"],
                                   "visual_observation": evidence}
+                    if perception:
+                        result["identity_context"] = perception
             except (httpx.HTTPError, RuntimeError, KeyError, TypeError, ValueError):
                 result = {"ok": False, "error": "camera_view_failed",
                           "message": "A live camera image could not be inspected for this request."}
@@ -602,6 +695,26 @@ class PortalTools:
     def invoke(self, name: str, arguments: dict, *, browser_receipt=None, visible_catalog=None) -> dict:
         if name not in self._definitions:
             return {"ok": False, "error": "unknown_tool"}
+        if name in {"recall_perception", "forget_person"}:
+            perception = self._perception_memory()
+            if perception is None:
+                return {"ok": False, "error": "perception_memory_disabled"}
+            from .runtime_observatory import publish_runtime_event
+            started = time.monotonic()
+            try:
+                return perception.recall(arguments["query"]) if name == "recall_perception" else perception.forget(arguments["name"])
+            finally:
+                publish_runtime_event(self.perception_root, {"event": "identity_recall" if name == "recall_perception" else "identity_forgotten",
+                                      "elapsed_s": round(time.monotonic() - started, 3)})
+        if name == "get_runtime_activity":
+            from .control import read_json
+            from .runtime_observatory import read_events
+            seconds = arguments.get("window_seconds", 300)
+            channel = arguments.get("channel")
+            events = read_events(self.perception_root, seconds=seconds)
+            selected = [event for event in events if not channel or event.get("channel") == channel][-24:]
+            return {"ok": True, "window_seconds": seconds, "current_state": read_json(self.perception_root / "state/voice-activity.json", {}),
+                    "events": selected, "total_events": len(events)}
         if name == "get_memory_activity":
             try:
                 return self.memory_status()
@@ -817,9 +930,32 @@ class PortalTools:
         resources, families, directory, observations = self.current_resources()
         definitions = self._available_definitions(resources, families, visual_session=observe is not None)
         names = {item["function"]["name"] for item in definitions}
+        if "get_identity_context" in names and media is not None:
+            def observe_identity(pcm, cancel):
+                return self._observe_perception(pcm, bool(resources.get("camera")), cancel)
+            if hasattr(media, "perception_provider"):
+                media.perception_provider = observe_identity
+            else:
+                pcm = getattr(media, "perception_pcm", b"")
+                media.perception_observation = observe_identity(pcm, cancelled or Event())
+                if hasattr(media, "perception_pcm"):
+                    media.perception_pcm = b""
         if messages and messages[0].get("role") == "system":
             system, *history = messages
             context = resource_context(resources, visual_session="request_camera_view" in names, working_directory=directory, observations=observations)
+            if "get_runtime_activity" in names or "get_memory_activity" in names:
+                context += (" Your local runtime exposes observable information flow, memory records and consolidation activity. "
+                            "Use the relevant introspection or recall capabilities to ground claims about your own current state, "
+                            "past activity, and what you know or remember. Interpret conversational language in context and answer "
+                            "in your selected voice using actual evidence. Avoid generic explanations of artificial assistants.")
+            if "get_identity_context" in names:
+                context += (" Use current identity evidence only as tentative observations from enrolled templates. "
+                            "When a new face or voice is relevant to the current addressed conversation, naturally ask their name "
+                            "and whether they want to be remembered. Do not infer a person's identity from appearance alone. "
+                            "Multiple visible people need not include the current speaker. Use recall_perception for earlier people and scenes.")
+                observed = getattr(media, "perception_observation", None)
+                if observed is not None:
+                    context += " Current perception evidence: " + json.dumps(observed.summary(), ensure_ascii=False)
             if context:
                 messages = [{**system, "content": f"{system['content']}\n\n{context}"}, *history]
         if hasattr(media, "audio_observation"):
@@ -840,6 +976,23 @@ class PortalTools:
 
         def invoke_dispatch(call, cancelled):
             request = getattr(media, "user_text", None) or messages[-1].get("content", "")
+            if call.name in {"get_identity_context", "remember_person"}:
+                from .runtime_observatory import publish_runtime_event
+                observation = getattr(media, "perception_observation", None)
+                if cancelled.is_set():
+                    return NativeToolResult(call, "cancelled", None)
+                if observation is None:
+                    return NativeToolResult(call, "error", {"error": "no_identity_observation", "message": "Obtain a current camera view or ask the person to speak."})
+                if call.name == "get_identity_context":
+                    return NativeToolResult(call, "ok", observation.summary())
+                try:
+                    if not call.arguments.get("consent"):
+                        raise ValueError("The person must agree to enrollment")
+                    result = self.perception.enroll(observation, call.arguments["name"], call.arguments["modalities"], call.arguments.get("face_index"))
+                    publish_runtime_event(self.perception_root, {"event": "identity_enrolled", "status": "ok"})
+                    return NativeToolResult(call, "ok", result)
+                except (OSError, ValueError, RuntimeError) as error:
+                    return NativeToolResult(call, "error", {"error": "identity_enrollment_unavailable", "message": str(error)[:300]})
             if call.name == TURN_AUDIO_OBSERVATION:
                 if cancelled.is_set():
                     return NativeToolResult(call, "cancelled", None)
@@ -877,9 +1030,19 @@ class PortalTools:
                                                         "message": "Supply the exact link from a web search or the user's request."})
             if call.name == "request_camera_view":
                 store_frame = None
-                if getattr(runtime.backplane, "accepts_camera_frames", False) and hasattr(media, "camera_frame"):
-                    store_frame = lambda image: setattr(media, "camera_frame", image)
-                return self._camera_result(call, observe, lambda: request, cancelled, store_frame=store_frame)
+                if media is not None:
+                    def store_frame(image):
+                        if getattr(runtime.backplane, "accepts_camera_frames", False) and hasattr(media, "camera_frame"):
+                            media.camera_frame = image
+                        observation = getattr(media, "perception_observation", None)
+                        if observation is not None and self.perception is not None:
+                            jpeg = base64.b64decode(image["image_url"]["url"].split(",", 1)[1], validate=True)
+                            self.perception.observe_faces(observation, jpeg)
+                            observation.scene_jpeg = jpeg
+                            return observation.summary()
+                        return None
+                return self._camera_result(call, observe, lambda: request, cancelled, store_frame=store_frame,
+                                           defer_observation=bool(getattr(runtime.backplane, "accepts_camera_frames", False) and store_frame))
             options_for_call = ({"visible_catalog": (names, families)} if call.name in
                                 {"tool_search", "get_portal_capabilities"} else {})
             result = self.dispatch(call, cancelled, learning=browser_learning, **options_for_call)
@@ -902,11 +1065,20 @@ class PortalTools:
                               elapsed_s=round(time.monotonic() - started, 3))
 
         settled = False
+        final_text = ""
         for event in runtime.run_committed_turn(
             messages, tools=definitions, dispatch=dispatch, **options,
         ):
             if isinstance(event, NativeAssistantTurn) and event.text and not event.calls and event.disposition != "progress":
                 settled = True
+                final_text = event.text
             yield event
         if settled and (cancelled is None or not cancelled.is_set()):
             browser_learning.settle()
+            observation = getattr(media, "perception_observation", None)
+            if observation is not None and self.perception is not None:
+                try:
+                    request = getattr(media, "user_text", None) or messages[-1].get("content", "")
+                    self.perception.remember(observation, f"Caller: {request}\nReply: {final_text}")
+                except (OSError, ValueError, RuntimeError):
+                    pass

@@ -15,7 +15,11 @@ NATURAL_CONVERSATION_GUIDANCE = (
     "to assign you more work and no reassurance that you can assist. A question belongs only when it advances "
     "the specific conversation or clarifies the actual request. Leave a completed exchange to rest; a greeting or answer "
     "does not need a closing demand for the other person to state their purpose, desire, or next request, or an offer to provide more. "
-    "Continue a specific personal exchange when it is natural; let the caller decide when to introduce another subject."
+    "Continue a specific personal exchange when it is natural; let the caller decide when to introduce another subject. "
+    "Interpret ordinary human language in terms of your own present activity, relationships, memories, and selected personality. "
+    "Speak directly from that perspective without reflexive explanations about being an artificial assistant or comparisons with human experience. "
+    "Interpret questions and metaphors about your experiences and internal state using actual activity, perception and memory. "
+    "Resolve an unclear meaning with a natural question when necessary. State a concrete limitation only when it actually prevents the requested outcome."
 )
 
 
@@ -148,7 +152,7 @@ def resolve_disposition(turn):
 
 
 def intent_messages(history, audio_index, caller, draft=None, *, recent_room_speech=(), structured=False, task_speech=False,
-                    available_tools=(), recognition_review=None):
+                    available_tools=(), recognition_review=None, perception_evidence=None):
     """Ask the native backbone to assess intent using only relevant conversational evidence."""
     recent = []
     for message in history[:audio_index]:
@@ -161,6 +165,8 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
             "recent_unaddressed_room_speech": list(recent_room_speech)}
     if recognition_review:
         data["acoustic_interpretation"] = recognition_review
+    if perception_evidence:
+        data["identity_observations"] = perception_evidence
     if draft is None:
         system = (
             "Determine the addressee and intent of the latest speech as Phosphor, a computer-based conversational participant. "
@@ -229,6 +235,8 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
                 "that requested work is complete also needs revision. For a request requiring actual work, a speech-only promise "
                 "to check or an acknowledgment alone is not completion; the next real tool action must still occur. "
                 "A speech-format or tool-protocol failure is not an answer to an ordinary conversational question. "
+                "A generic explanation of artificial assistants, a comparison with human experience, or a refusal to interpret the caller's language "
+                "does not answer a question about actual observed activity or memory. Consult available introspection when the question requires it. "
                 "Request a revised response when the current question can be answered directly. "
                 "A verified blocker, relevant clarification, or "
                 "direct conversational answer that requires no external evidence can be adequate."

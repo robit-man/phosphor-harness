@@ -15,7 +15,7 @@ else:
 
 RANGES = {"volume": (0, 100), "silence_ms": (100, 2000), "buffer_ms": (0, 2000),
           "idle_seconds": (15, 3600)}
-TOGGLES = {"interrupt", "echo_cancel", "memory"}
+TOGGLES = {"interrupt", "echo_cancel", "memory", "perception_memory"}
 POWER_MODES = {"plugged_in": "Plugged in only", "adaptive": "Battery-aware", "off": "Pause dreaming"}
 
 

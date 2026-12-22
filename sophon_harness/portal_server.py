@@ -409,6 +409,7 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         observations = {}
         resources = host_resources(camera_count=len(current_cameras()), observations=observations)
         resources["memory_status"] = 1
+        resources["runtime_status"] = 1
         if memory is not None:
             resources["episodic_memory"] = 1
         return jsonify({"resources": resources, "observations": observations,

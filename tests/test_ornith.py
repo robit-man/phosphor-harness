@@ -257,6 +257,24 @@ class OrnithTests(unittest.TestCase):
         assert turn.text == "Which connection do you mean by Glen?"
         assert not turn.calls
 
+    def test_typed_conversation_survives_draft_review_retry(self):
+        text = "How are you today?"
+        media = AudioTurn(b"", user_text=text)
+        history = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": text}]
+        requests = []
+        drafts = iter(["Feeling relaxed today.", "I'm enjoying a quiet moment."])
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content=json.dumps({"decision": "speak", "reply": next(drafts), "delivery": "none"}))
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            model._admitted_conversation.set(text)
+            first = model.complete_turn(history, media=media, tools=[], audio_index=1,
+                                        max_new_tokens=128, cancelled=Event())
+            second = model.complete_turn(history, media=media, tools=[], audio_index=1,
+                                         max_new_tokens=128, cancelled=Event())
+        assert first.text != second.text and first.text and second.text
+        assert all(item["response_format"]["json_schema"]["name"] == "public_speech" for item in requests)
+
     def test_copied_caller_prefix_is_recognized_as_a_draft_error(self):
         from sophon_harness.conversation_recovery import prefixed_caller_reply
 

@@ -13,7 +13,7 @@ from threading import Lock
 import time
 
 
-CHANNELS = ("INPUT", "HEARD", "INFERENCE", "TOOLS", "TASKS", "MEMORY", "SAID", "VOICE", "SYSTEM")
+CHANNELS = ("INPUT", "HEARD", "INFERENCE", "TOOLS", "TASKS", "MEMORY", "IDENTITY", "SAID", "VOICE", "SYSTEM")
 DEFAULT_HUE = 37
 EVENT_CHANNEL = {
     "speech_detected": "INPUT", "draft_started": "INPUT", "draft_revised": "INPUT",
@@ -81,7 +81,9 @@ def event_packet(fields, timestamp=None):
     channel = EVENT_CHANNEL.get(event)
     if channel is None:
         prefix = event.replace(".", "_")
-        if prefix.startswith(("memory_", "episodic_", "dreaming_", "personality_")):
+        if prefix.startswith(("identity_", "perception_")):
+            channel = "IDENTITY"
+        elif prefix.startswith(("memory_", "episodic_", "dreaming_", "personality_")):
             channel = "MEMORY"
         elif prefix.startswith(("voice_model_", "conversation_assessment_", "conversation_acknowledgment_", "conversation_style_review_", "backend_decode_", "backend_model_")):
             channel = "INFERENCE"

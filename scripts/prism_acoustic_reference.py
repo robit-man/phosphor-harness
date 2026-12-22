@@ -165,18 +165,18 @@ def worker(model, language):
 
 def install_acoustic_reference(profile):
     model_path = os.environ.get("PHOSPHOR_PRISM_REFERENCE_MODEL")
-    if not model_path:
-        return
-    model = Path(model_path)
+    model = Path(model_path) if model_path else None
     language = profile.get("language", "en")
-    if not model.is_dir() or language not in {"en", "ja", "zh"}:
-        print("Prism: acoustic reference model or language unavailable; using native audio.", file=sys.stderr, flush=True)
-        return
     from training_suite import sophon_native_server
+    from sophon_harness.preferences import read_preferences
 
-    reference = AcousticReference(model, os.environ.get("PHOSPHOR_PRISM_REFERENCE_PYTHON", "/usr/bin/python3"), language)
-    if not reference.start():
-        print("Prism: CPU acoustic reference is not ready; will retry on later turns.", file=sys.stderr, flush=True)
+    token = Path(profile["phosphor_harness"]["token_file"])
+    root = next((parent for parent in token.parents if (parent / "perception-models").is_dir()), token.parent.parent)
+    reference = None
+    if model is not None and model.is_dir() and language in {"en", "ja", "zh"}:
+        reference = AcousticReference(model, os.environ.get("PHOSPHOR_PRISM_REFERENCE_PYTHON", "/usr/bin/python3"), language)
+        if not reference.start():
+            print("Prism: CPU acoustic reference is not ready; will retry on later turns.", file=sys.stderr, flush=True)
     original_load = sophon_native_server.load_acoustic_stack
 
     def load_with_reference(*args, **kwargs):
@@ -185,6 +185,10 @@ def install_acoustic_reference(profile):
         def embed_with_reference(pcm, cancelled):
             media = embed(pcm, cancelled)
             if media is None or cancelled.is_set():
+                return media
+            if read_preferences(root).get("perception_memory", False):
+                media.perception_pcm = pcm
+            if reference is None:
                 return media
             started = time.monotonic()
             text = reference.recognize(pcm, cancelled)
@@ -195,7 +199,7 @@ def install_acoustic_reference(profile):
                               "available": bool(text), "worker_ready": reference.ready}), flush=True)
             return media
 
-        return backplane, embed_with_reference, {**metadata, "acoustic_reference": "cpu"}
+        return backplane, embed_with_reference, {**metadata, **({"acoustic_reference": "cpu"} if reference else {})}
 
     sophon_native_server.load_acoustic_stack = load_with_reference
 

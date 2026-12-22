@@ -460,6 +460,17 @@ else
     echo "Phosphor CPU recognition reference is unsupported on this environment; using native recognition." >&2
 fi
 
+# Locally enrolled face/voice recognition and cross-modal scene recall run
+# on CPU. These pinned assets are optional when the host cannot provide the
+# required runtime; the ordinary voice and tools service remains usable.
+if ! "$voice_python" -c 'import cv2; assert hasattr(cv2, "FaceDetectorYN") and hasattr(cv2, "FaceRecognizerSF")' 2>/dev/null && \
+        ! "$voice_python" -m pip install 'opencv-python-headless==4.10.0.84'; then
+    echo "Face recognition runtime unavailable; ordinary voice and camera tools remain enabled." >&2
+fi
+if ! PYTHONPATH="$here" "$voice_python" -m sophon_harness.perception_memory "$root/perception-models"; then
+    echo "Some Phosphor perception assets are unavailable; available modalities remain usable." >&2
+fi
+
 if [[ -n "$weights" && "$(realpath -m "$weights")" != "$(realpath -m "$root/weights")" ]]; then
     weights=$(realpath "$weights")
     "$tools_python" "$here/scripts/fetch_phosphor.py" "$weights" --verify-only
