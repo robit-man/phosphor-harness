@@ -99,3 +99,16 @@ def test_bounded_consolidation_annotations_accept_actual_mapping():
 
     assert bounded_annotations({"source": "actual", "tags": ["memory"]}) == {"source": "actual", "tags": ["memory"]}
     assert bounded_annotations(list(range(8))) == list(range(5))
+
+
+def test_compact_encoding_schema_bounds_derived_records_without_mutating_adapter_schema():
+    from sophon_harness.dreaming import compact_encoding_schema
+    from portal.episodic_memory import ENCODING_SCHEMA
+
+    compact = compact_encoding_schema(ENCODING_SCHEMA)["properties"]
+    assert ENCODING_SCHEMA["properties"]["facts"]["maxItems"] == 8
+    assert compact["facts"]["maxItems"] == 4
+    assert compact["summary"]["maxLength"] == 320
+    fact = compact["facts"]["items"]["properties"]
+    assert fact["object"]["maxLength"] == 180
+    assert fact["support"]["items"]["properties"]["quote"]["maxLength"] == 320

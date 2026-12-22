@@ -1,6 +1,7 @@
 """Admit the adapter's idle memory work on the local Phosphor backplane."""
 
 import asyncio
+from copy import deepcopy
 from hashlib import blake2b
 import json
 import math
@@ -20,6 +21,30 @@ from .runtime_observatory import publish_runtime_event
 
 SUPPLIES = Path("/sys/class/power_supply")
 RESERVE = 50
+
+
+def compact_encoding_schema(schema):
+    """Bound one source's derived graph packet while retaining the source itself."""
+    compact = deepcopy(schema)
+    properties = compact["properties"]
+    properties["summary"]["maxLength"] = 320
+    entities = properties["entities"]
+    entities["maxItems"] = 4
+    entity = entities["items"]["properties"]
+    entity["name"]["maxLength"] = 128
+    entity["aliases"]["maxItems"] = 2
+    entity["aliases"]["items"]["maxLength"] = 96
+    facts = properties["facts"]
+    facts["maxItems"] = 4
+    fact = facts["items"]["properties"]
+    for name, limit in (("subject", 128), ("predicate", 128), ("object", 180)):
+        fact[name]["maxLength"] = limit
+    fact["supersedes"]["maxItems"] = 2
+    fact["supersedes"]["items"]["maxLength"] = 48
+    for support in (properties["summary_support"], entity["support"], fact["support"]):
+        support["maxItems"] = 2
+        support["items"]["properties"]["quote"]["maxLength"] = 320
+    return compact
 
 
 def power_facts(supplies=SUPPLIES):
@@ -223,10 +248,16 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
         return foreground_idle() and not native_learning_pause.is_set()
 
     def encode(_scope, packet, cancellation):
+        current = json.loads(packet).get("current", {})
+        if (current.get("provenance", {}).get("recorded_validation") is True
+                and current.get("authority") != "tool_result"):
+            # Preserve the recorded source and its vector, but synthetic test
+            # speech is not evidence about the operator's personal history.
+            return {"summary": "", "summary_support": [], "entities": [], "facts": []}
         policy = ENCODING_POLICY + ("\nRetain concise, source-supported procedural facts when actual verified actions and outcomes "
                                    "establish a reusable process. For such a record, use the predicate 'procedure', give the subject "
                                    "a general capability or workflow name, and retain a concise reusable method from the recorded evidence. "
-                                   "The object should fit within 180 characters and be supported by a verbatim quotation. Preserve the exact evidence for each fact. "
+                                   "A procedure object must be a verbatim substring of an executed tool result quotation, at most 180 characters. Preserve the exact evidence for each fact. "
                                    "Do not infer completed work from assistant promises or treat an intended action as an observed effect. "
                                    "Sources marked recorded_validation are evaluation material. Retain only reusable procedures backed by "
                                    "actual executed tool receipts from them; do not infer personal facts or operator preferences from test speech.")
@@ -241,10 +272,10 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
             )
         payload = {"messages": [{"role": "system", "content": policy},
                                 {"role": "user", "content": packet}],
-                   "stream": True, "max_tokens": 1024, "temperature": 0,
+                   "stream": True, "max_tokens": 2048, "temperature": 0,
                    "chat_template_kwargs": {"enable_thinking": False},
                    "response_format": {"type": "json_schema", "json_schema": {
-                       "name": "episodic_memory_encoding", "strict": True, "schema": ENCODING_SCHEMA}}}
+                       "name": "episodic_memory_encoding", "strict": True, "schema": compact_encoding_schema(ENCODING_SCHEMA)}}}
         async def request():
             # The read timeout measures time without streamed data. An active
             # encoding can take longer than a fixed wall limit on a slower
@@ -260,6 +291,8 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
                             continue
                         choices = json.loads(line[6:]).get("choices", [])
                         if choices:
+                            if choices[0].get("finish_reason") == "length":
+                                raise ValueError("Memory encoding reached its generation budget.")
                             piece = choices[0].get("delta", {}).get("content") or ""
                             size += len(piece)
                             if size > 64_000:
