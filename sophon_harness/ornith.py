@@ -166,6 +166,7 @@ class AudioTurn:
     grounded_task: GroundedTask | None = None
     admission_pcm: bytes = b""
     recognition_review: dict | None = None
+    reference_transcript: str | None = None
     camera_frame: dict | None = None
     conversational: bool = False
     admitted_public_reply: str | None = None
@@ -1493,6 +1494,7 @@ class OrnithBackplane:
                         started = time.monotonic()
                         alternate = self.reference.recognize(_condition_recognition_pcm(media.admission_pcm), cancelled)
                         if alternate and not cancelled.is_set():
+                            media.reference_transcript = alternate
                             normalized = lambda words: re.findall(r"\w+", words.casefold())
                             if normalized(alternate) != normalized(media.user_text):
                                 media.recognition_review = {"independent_transcript": alternate,
@@ -1827,23 +1829,30 @@ class OrnithBackplane:
             schema = {"type": "object", "additionalProperties": False, "properties": {
                 "decision": {"type": "string", "enum": decisions}, "reply": {"type": "string"},
             }, "required": ["decision", "reply"]}
+            evidence["native_transcript"] = media.user_text
+            if reference_transcript := getattr(media, "reference_transcript", None):
+                evidence["independent_transcript"] = reference_transcript
+            if observation := getattr(media, "audio_observation", None):
+                evidence["acoustic_observation"] = observation
             instructions = (
-                "You are taking part in a spoken conversation. Listen to the attached audio and use the transcript "
-                "and recent exchange as evidence. A clear question, greeting, or ordinary conversational remark invites "
-                "a natural reply; a wake word is unnecessary. Choose respond and write the actual brief words to say. "
-                "Answer or react directly and finish the thought without generic offers of help or invitations for more work. "
-                "Choose task for a clear addressed request needing device actions, tools, current external evidence, or "
-                "verification; do not guess properties of the current device or external world that require inspection. "
-                "Reply may be a short natural acknowledgment of work yet to begin. Choose review if the "
-                "speech appears addressed to somebody else, competing transcripts materially disagree, the meaning is "
-                "unclear, the caller asks for exact quoted words, or further interpretation is needed. Leave reply empty "
-                "for review. Do not claim to have performed an action. Match the speaking preferences. Return JSON."
+                "You are taking part in a spoken conversation. Interpret the actual recognized speech and recent dialogue. "
+                "If two recognition hypotheses are provided, use the shared meaning and consider a difference important "
+                "only when it changes the request; repeated recognition of the same phrase and punctuation can be harmless. "
+                "A clear question, greeting, or ordinary conversational remark invites a natural reply unless there is "
+                "positive evidence of another addressee. A wake word is unnecessary. Choose respond and write the actual "
+                "brief words to say. Answer or react directly and finish the thought without generic offers of help or "
+                "invitations for more work. Choose task for a clear addressed request needing device actions, tools, "
+                "current external evidence, or verification; do not guess properties of the current device or external "
+                "world that require inspection. Reply may be a short natural acknowledgment of work yet to begin. "
+                "Choose review if speech appears addressed to somebody else, competing transcripts materially disagree, "
+                "the meaning is unclear, the caller asks for exact quoted words, or further acoustic interpretation is "
+                "needed. Leave reply empty for review. Do not claim to have performed an action. Match the speaking "
+                "preferences. Return JSON."
             )
             try:
                 response = self._chat([
                     {"role": "system", "content": instructions},
-                    {"role": "user", "content": [_audio_part(media.admission_pcm),
-                     {"type": "text", "text": json.dumps(evidence, ensure_ascii=False)}]},
+                    {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)},
                 ], max_tokens=192, chat_template_kwargs={"enable_thinking": False},
                     response_format={"type": "json_schema", "json_schema": {
                         "name": "acoustic_admission", "strict": True, "schema": schema}})
