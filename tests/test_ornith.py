@@ -34,7 +34,7 @@ class OrnithTests(unittest.TestCase):
         requests = []
         def handler(request):
             requests.append(json.loads(request.content))
-            return completion(content=json.dumps({"decision": "respond"}))
+            return completion(content=json.dumps({"decision": "respond", "reply": "Good morning to you."}))
 
         history = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": ""}]
         prompt, choices = intent_messages(history, 1, "Good morning.", structured=True, task_speech=True)
@@ -45,7 +45,7 @@ class OrnithTests(unittest.TestCase):
                                                            cancelled=Event())
         self.assertEqual(result, "respond")
         self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0]["max_tokens"], 24)
+        self.assertEqual(requests[0]["max_tokens"], 192)
         self.assertFalse(requests[0]["chat_template_kwargs"]["enable_thinking"])
         self.assertTrue(any(part["type"] == "input_audio" for part in requests[0]["messages"][-1]["content"]))
 

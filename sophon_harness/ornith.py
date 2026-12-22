@@ -168,6 +168,7 @@ class AudioTurn:
     recognition_review: dict | None = None
     camera_frame: dict | None = None
     conversational: bool = False
+    admitted_public_reply: str | None = None
     clarification_emitted: bool = False
     perception_provider: object = None
     perception_observation: object = None
@@ -1772,23 +1773,45 @@ class OrnithBackplane:
         if not media.admission_pcm or cancelled.is_set():
             return None
         if (os.environ.get("PHOSPHOR_FAST_ACOUSTIC_ADMISSION") == "1" and "respond" in choices
-                and not action_review and not media.recognition_review):
+                and not action_review):
             data = json.loads(messages[-1]["content"])
             evidence = {key: data[key] for key in ("latest_room_speech", "recent_conversation",
-                                                   "ongoing_addressed_conversation", "recent_unaddressed_room_speech") if key in data}
+                        "ongoing_addressed_conversation", "recent_unaddressed_room_speech", "acoustic_interpretation",
+                        "speaking_preferences", "identity_observations", "observed_runtime_state") if key in data}
+            decisions = ["respond", "review"] + (["task"] if "task" in choices else [])
+            schema = {"type": "object", "additionalProperties": False, "properties": {
+                "decision": {"type": "string", "enum": decisions}, "reply": {"type": "string"},
+            }, "required": ["decision", "reply"]}
+            instructions = (
+                "You are taking part in a spoken conversation. Listen to the attached audio and use the transcript "
+                "and recent exchange as evidence. A clear question, greeting, or ordinary conversational remark invites "
+                "a natural reply; a wake word is unnecessary. Choose respond and write the actual brief words to say. "
+                "Answer or react directly and finish the thought without generic offers of help or invitations for more work. "
+                "Choose task for a clear addressed request needing device actions, tools, current external evidence, or "
+                "verification; reply may be a short natural acknowledgment of work yet to begin. Choose review if the "
+                "speech appears addressed to somebody else, competing transcripts materially disagree, the meaning is "
+                "unclear, the caller asks for exact quoted words, or further interpretation is needed. Leave reply empty "
+                "for review. Do not claim to have performed an action. Match the speaking preferences. Return JSON."
+            )
             try:
-                decision = self._acoustic_choice(media.admission_pcm,
-                    "Listen to the caller and check the supplied transcript against the actual audio. "
-                    "Choose respond only for a clear addressed conversational question, greeting, statement, or answerable factual request. "
-                    "Choose task for an unmistakable addressed request needing actual device work or external evidence. "
-                    "Choose review for uncertain addressee, possible background speech, requested verbatim repetition, "
-                    "material recognition uncertainty, ambiguity, or a request that needs careful interpretation.",
-                    evidence, ("respond", "task", "review"), stage="acoustic_admission")
-            except (ValueError, RuntimeError):
-                decision = None
-            if not cancelled.is_set() and decision in choices and decision in {"respond", "task"}:
-                self._admitted_conversation.set(data["latest_room_speech"] if decision == "respond" else None)
-                return decision
+                response = self._chat([
+                    {"role": "system", "content": instructions},
+                    {"role": "user", "content": [_audio_part(media.admission_pcm),
+                     {"type": "text", "text": json.dumps(evidence, ensure_ascii=False)}]},
+                ], max_tokens=192, chat_template_kwargs={"enable_thinking": False},
+                    response_format={"type": "json_schema", "json_schema": {
+                        "name": "acoustic_admission", "strict": True, "schema": schema}})
+                answer = _arguments(response.get("content"))
+                decision, reply = answer.get("decision"), answer.get("reply")
+                if not cancelled.is_set() and decision in choices and isinstance(reply, str):
+                    if decision == "respond" and reply.strip():
+                        media.admitted_public_reply = _spoken_turn(NativeAssistantTurn(reply, ())).text
+                        self._admitted_conversation.set(data["latest_room_speech"])
+                        return decision
+                    if decision == "task":
+                        return decision, reply.strip()
+            except (ValueError, RuntimeError, httpx.HTTPError):
+                pass
         system, user = messages
         prompt = [{**system, "content": system["content"] + (
             " Listen to the original attached audio to resolve recognition uncertainty and who is addressed."
