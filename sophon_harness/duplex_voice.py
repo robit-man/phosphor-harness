@@ -73,6 +73,7 @@ class _Turn:
     committed_at: float | None = None
     pcm: bytes = b""
     heard: str = ""
+    media: object | None = None
     password: tuple | None = None
     launched_tools: bool = False
     messages: list = field(default_factory=list)
@@ -238,7 +239,7 @@ class DuplexVoice:
                         yield NativeSpeechFrame(pcm)
                 return
             user = {"role": "user", "content": ""}
-            model_audio = self.embed(turn.pcm, cancelled)
+            model_audio = turn.media = self.embed(turn.pcm, cancelled)
             try:
                 native_options = {"activity_observer": lambda **fields: self.log(generation=turn.generation, **fields)}
                 if isinstance(self.runtime.backplane, OrnithBackplane):
@@ -313,7 +314,7 @@ class DuplexVoice:
             return
         self.interruption = candidate
         classifier = self.runtime.backplane.classify_interruption_audio
-        previous = old.heard
+        previous = old.heard or getattr(old.media, "user_text", "") or ""
         task_active = old.launched_tools
 
         def decide():
@@ -324,7 +325,8 @@ class DuplexVoice:
                 options = {"timing": timing} if isinstance(self.runtime.backplane, OrnithBackplane) else {}
                 with self.runtime.backplane.interruptible(candidate.cancelled, **options):
                     decision = classifier(candidate.pcm, previous_request=previous,
-                                          task_active=task_active, cancelled=candidate.cancelled)
+                                          task_active=task_active, cancelled=candidate.cancelled,
+                                          request_complete=bool(getattr(old.media, "request_complete", False)))
             except (ValueError, RuntimeError, OSError, httpx.HTTPError) as error:
                 self.log(event="interruption_assessment_failed", generation=candidate.generation,
                          error_type=type(error).__name__)
@@ -369,6 +371,10 @@ class DuplexVoice:
         if old is None or old.generation != candidate.generation:
             self.pending_interruption = None
             return
+        if decision == "continue" and getattr(old.media, "request_complete", False):
+            # Admission may finish while the interruption assessment is in flight.
+            # Keep that already-understood reply unless the new request explicitly changes it.
+            decision = "waiting"
         self.log(event="interruption_disposition", generation=candidate.generation,
                  decision=decision or "uncertain", elapsed_s=round(time.monotonic()-candidate.started, 3))
         if decision in {"interrupt", "continue"}:

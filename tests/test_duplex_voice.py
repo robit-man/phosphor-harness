@@ -108,6 +108,7 @@ class DuplexVoiceTests(unittest.TestCase):
         release = Event()
         started = Event()
         captured = []
+        previous_requests = []
         original = backplane.complete_turn
 
         def complete(*args, **kwargs):
@@ -117,6 +118,7 @@ class DuplexVoiceTests(unittest.TestCase):
 
         def classify(pcm, **kwargs):
             captured.append(pcm)
+            previous_requests.append(kwargs["previous_request"])
             return "background"
 
         backplane.complete_turn = complete
@@ -131,7 +133,40 @@ class DuplexVoiceTests(unittest.TestCase):
         self.play_until(loop, lambda: any(e["event"] == "interruption_disposition" for e in events))
         self.assertIs(loop.turn, prior)
         self.assertEqual(captured, [b"".join(frame(seq + 1) for seq in range(6, 29))])
+        self.assertEqual(previous_requests, ["Audible input."])
         self.assertFalse(any(e["event"] == "barge_in" for e in events))
+        release.set()
+        self.play_until(loop, lambda: loop.player is not None)
+
+    def test_late_continuation_assessment_preserves_already_admitted_request(self):
+        loop, backplane, _, _, events = self.make_loop({
+            0: [SpeechBoundary("speech_started", 0)],
+            1: [SpeechBoundary("draft", 1, 1), SpeechBoundary("commit", 1, 1)],
+            25: [SpeechBoundary("speech_started", 25)],
+            28: [SpeechBoundary("draft", 28, 28), SpeechBoundary("commit", 28, 28)],
+        }, with_tool=False)
+        started, release = Event(), Event()
+        original = backplane.complete_turn
+
+        def complete(*args, **kwargs):
+            started.set()
+            release.wait(2)
+            return original(*args, **kwargs)
+
+        backplane.complete_turn = complete
+        backplane.classify_interruption_audio = lambda pcm, **kwargs: "continue"
+        self.addCleanup(release.set)
+        loop.feed(0, frame(1))
+        loop.feed(1, frame(2))
+        self.assertTrue(started.wait(1))
+        prior = loop.turn
+        for seq in range(2, 29):
+            loop.feed(seq, frame(seq + 1))
+        prior.media.request_complete = True
+        self.play_until(loop, lambda: any(e["event"] == "interruption_disposition" for e in events))
+        self.assertIs(loop.turn, prior)
+        self.assertFalse(any(e["event"] == "barge_in" for e in events))
+        self.assertEqual(next(e["decision"] for e in events if e["event"] == "interruption_disposition"), "waiting")
         release.set()
         self.play_until(loop, lambda: loop.player is not None)
 

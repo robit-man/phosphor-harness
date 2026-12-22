@@ -169,6 +169,7 @@ class AudioTurn:
     camera_frame: dict | None = None
     conversational: bool = False
     admitted_public_reply: str | None = None
+    request_complete: bool = False
     clarification_emitted: bool = False
     perception_provider: object = None
     perception_observation: object = None
@@ -1752,7 +1753,7 @@ class OrnithBackplane:
         value = _arguments(response.get("content")).get("decision")
         return value if value in options else None
 
-    def classify_interruption_audio(self, pcm, *, previous_request, task_active, cancelled):
+    def classify_interruption_audio(self, pcm, *, previous_request, task_active, cancelled, request_complete=False):
         """Determine whether newly heard speech actually interrupts a pending reply."""
         if cancelled.is_set() or not pcm:
             return None
@@ -1760,14 +1761,19 @@ class OrnithBackplane:
             "Listen to the attached new utterance while Phosphor is already preparing a response. "
             "Choose background for noise, unrelated conversation, or speech addressed to another person. "
             "Choose interrupt for an unmistakable new request, correction, or cancellation directed at Phosphor. "
-            "Choose continue if the caller is finishing the same unfinished utterance. "
+            "Choose continue only when the pending request is actually unfinished and the new words complete that same utterance. "
+            "If the pending request has not yet been recognized, do not assume the new utterance is its continuation. "
+            "Choose waiting for a backchannel or repetition of the same already-pending request while waiting for the answer. "
             "Choose check_in for a question specifically about progress of its existing work. "
             "If the utterance is unintelligible or the addressee is uncertain, choose uncertain. "
             "Do not treat merely hearing a voice as a request to abandon ongoing work."
         )
+        options = ("background", "interrupt", "check_in", "waiting", "uncertain")
+        if previous_request and not request_complete and not task_active:
+            options += ("continue",)
         return self._acoustic_choice(pcm, instructions, {"pending_request": previous_request,
-                                     "task_active": task_active},
-                                     ("background", "interrupt", "continue", "check_in", "uncertain"), stage="interruption_disposition")
+                                     "request_already_admitted": request_complete, "task_active": task_active},
+                                     options, stage="interruption_disposition")
 
     def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False):
         if not media.admission_pcm or cancelled.is_set():
@@ -1807,8 +1813,10 @@ class OrnithBackplane:
                     if decision == "respond" and reply.strip():
                         media.admitted_public_reply = _spoken_turn(NativeAssistantTurn(reply, ())).text
                         self._admitted_conversation.set(data["latest_room_speech"])
+                        media.request_complete = True
                         return decision
                     if decision == "task":
+                        media.request_complete = True
                         return decision, reply.strip()
             except (ValueError, RuntimeError, httpx.HTTPError):
                 pass
