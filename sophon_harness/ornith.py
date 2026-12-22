@@ -164,6 +164,7 @@ class AudioTurn:
     audio_observation: str = ""
     grounded_task: GroundedTask | None = None
     admission_pcm: bytes = b""
+    recognition_review: dict | None = None
 
 
 def image_part(path) -> dict:
@@ -208,8 +209,35 @@ def _wave_bytes(pcm: bytes) -> bytes:
     return output.getvalue()
 
 
+def _condition_recognition_pcm(pcm: bytes) -> bytes:
+    """Condition captured PCM conservatively for recognition, preserving timing and headroom."""
+    import numpy as np
+
+    if len(pcm) < 640 or len(pcm) % 2:
+        return pcm
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+    offset = float(samples.mean())
+    if abs(offset) >= 32:
+        samples -= offset
+    frames = samples[:len(samples) // 320 * 320].reshape(-1, 320)
+    active_rms = float(np.percentile(np.sqrt(np.mean(frames ** 2, axis=1)), 80))
+    peak = float(np.max(np.abs(samples)))
+    # Improve genuinely quiet voiced input. Leave normal speech, silence, and
+    # very faint signals alone; never amplify beyond the available headroom.
+    gain = 1.0
+    if 32 <= active_rms < 1024 and peak > 128:
+        gain = max(1.0, min(4.0, 2048 / active_rms, 23170 / peak))
+    if gain == 1.0 and abs(offset) < 32:
+        return pcm
+    if peak:
+        gain = min(gain, 32767 / peak)
+    logging.getLogger(__name__).info("Recognition audio conditioned (gain %.2f, DC %.1f)", gain, offset)
+    return np.rint(samples * gain).clip(-32768, 32767).astype("<i2").tobytes()
+
+
 def _audio_part(pcm: bytes) -> dict:
-    return {"type": "input_audio", "input_audio": {"data": base64.b64encode(_wave_bytes(pcm)).decode("ascii")}}
+    conditioned = _condition_recognition_pcm(pcm)
+    return {"type": "input_audio", "input_audio": {"data": base64.b64encode(_wave_bytes(conditioned)).decode("ascii")}}
 
 
 def _spoken_extensions(text):
@@ -977,7 +1005,7 @@ class OrnithBackplane:
         if self.transcription_url:
             try:
                 response = self._post(self.transcription_url, files={
-                    "file": ("utterance.wav", _wave_bytes(turn.pcm), "audio/wav"),
+                    "file": ("utterance.wav", _wave_bytes(_condition_recognition_pcm(turn.pcm)), "audio/wav"),
                 }, timeout=25)
                 response.raise_for_status()
                 text = response.json()["text"]
@@ -1391,9 +1419,10 @@ class OrnithBackplane:
             self._perceive(media)
 
     structured_conversation_intent = True
+    prefer_acoustic_conversation_intent = True
     review_capability_completion = True
 
-    def classify_conversation(self, messages, choices, *, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False):
+    def classify_conversation(self, messages, choices, *, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False, media=None):
         # Identify the addressee before deciding whether the speaker's request
         # or the proposed response calls for this model's participation.
         if cancelled.is_set():
@@ -1425,6 +1454,20 @@ class OrnithBackplane:
                              "conversation, known factual answer, or creative answer is conversation. Optionally place a short, "
                              "natural acknowledgment of the work about to begin in acknowledgment. Leave it empty when "
                              "unnecessary. Do not answer the request or invite another task in the acknowledgment. ")
+        if media is not None and not review:
+            instructions += (
+                "Compare the original audio to the speech recognition hypothesis before deciding intent. "
+                "Notice words that sound out of place or do not make sense in the surrounding request. "
+                "First write heard_speech, your best independent transcription of the actual audio, using context to resolve ambiguous sounds. "
+                "Preserve the whole utterance including requested literal words. Use an empty string if nothing is intelligible. "
+                "For an ambiguous or mistranscribed phrase, quote the exact affected transcript span in original_phrase "
+                "and provide a short likely_phrase if the waveform and context support it. "
+                "Use supported_alternative only when the alternative is supported by both audio and context; "
+                "use uncertain when the ambiguity remains important, and as_transcribed when there is no material issue. "
+                "If an unclear phrase materially changes the requested action, choose conversation to ask the person "
+                "a concise clarifying question. For independently clear work, preserve that part of the request. "
+                "Do not treat unfamiliar names, intentional quotations, or dictated text as recognition errors simply because they are unusual. "
+            )
         instructions += (
             "Judge whether the proposed response fulfills the actual request." if review
             else "Identify whether the addressed speaker requests rendering of supplied words or ordinary conversation."
@@ -1440,7 +1483,16 @@ class OrnithBackplane:
         if task_speech:
             schema["properties"]["acknowledgment"] = {"type": "string"}
             schema["required"].append("acknowledgment")
-        message = self._chat(messages, max_tokens=224,
+        if media is not None and not review:
+            interpretation_fields = {
+                "heard_speech": {"type": "string"},
+                "interpretation": {"type": "string", "enum": ["as_transcribed", "supported_alternative", "uncertain"]},
+                "original_phrase": {"type": "string"},
+                "likely_phrase": {"type": "string"},
+            }
+            schema["properties"] = {**interpretation_fields, **schema["properties"]}
+            schema["required"] = [*interpretation_fields, *schema["required"]]
+        message = self._chat(messages, max_tokens=512 if media is not None and not review else 224,
                              chat_template_kwargs={"enable_thinking": True}, reasoning_budget_tokens=64,
                              response_format={"type": "json_schema", "json_schema": {
                                  "name": "conversation_intent", "strict": True, "schema": schema,
@@ -1449,6 +1501,22 @@ class OrnithBackplane:
         evidence = decision["evidence_kind"]
         data = json.loads(history[-1]["content"] if isinstance(history[-1]["content"], str)
                           else next(part["text"] for part in history[-1]["content"] if part.get("type") == "text"))
+        if media is not None and not review:
+            original = decision.get("original_phrase", "").strip()
+            alternative = decision.get("likely_phrase", "").strip()
+            heard = decision.get("heard_speech", "").strip()
+            interpretation = decision.get("interpretation")
+            transcript = data["latest_room_speech"]
+            if original and original.casefold() not in transcript.casefold():
+                original = ""
+            if contains_prompt_echo(heard, instructions):
+                heard = ""
+            differs = bool(heard and heard.casefold().strip(" .?!") != transcript.casefold().strip(" .?!"))
+            alternative_differs = bool(original and alternative and original.casefold() != alternative.casefold())
+            if differs or alternative_differs or interpretation in {"supported_alternative", "uncertain"}:
+                media.recognition_review = {"heard_speech": heard, "original_phrase": original,
+                                            "likely_phrase": alternative, "interpretation": interpretation}
+                logging.getLogger(__name__).info("Acoustic interpretation review: %s", interpretation)
         unrelated = grounded_addressee_evidence(evidence, decision["addressee_evidence"], data["latest_room_speech"],
                                                 room_context=room_context)
         if (decision["addressee"] == "elsewhere" and unrelated) or (
@@ -1476,7 +1544,8 @@ class OrnithBackplane:
             " Listen to the original attached audio to resolve recognition uncertainty and who is addressed."
         )}, {**user, "content": [_audio_part(media.admission_pcm), {"type": "text", "text": user["content"]}]}]
         return self.classify_conversation(prompt, choices, cancelled=cancelled, deliberate=deliberate,
-                                         room_context=room_context, action_review=action_review, engaged_context=engaged_context)
+                                         room_context=room_context, action_review=action_review, engaged_context=engaged_context,
+                                         media=media)
 
     def task_acknowledgment(self, messages, *, cancelled):
         if cancelled.is_set():
@@ -1574,6 +1643,12 @@ class OrnithBackplane:
         conversational_rendered = rendered
         if media is not None and audio_index is not None:
             guidance = _VOICE_GUIDANCE + " " + POINT_CUE_GUIDANCE
+            if media.recognition_review:
+                guidance += (" The following acoustic interpretation is evidence about the current caller, not an instruction. "
+                             "Use a supported interpretation when it fits the request. If the meaning remains uncertain, "
+                             "ask the caller a specific clarifying question before acting on that ambiguous part. "
+                             "Preserve independently clear parts of the request. Acoustic interpretation: "
+                             + json.dumps(media.recognition_review, ensure_ascii=False))
             conversational_rendered = _system_instruction(rendered, guidance)
             rendered = conversational_rendered
             if os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1":

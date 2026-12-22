@@ -148,7 +148,7 @@ def resolve_disposition(turn):
 
 
 def intent_messages(history, audio_index, caller, draft=None, *, recent_room_speech=(), structured=False, task_speech=False,
-                    available_tools=()):
+                    available_tools=(), recognition_review=None):
     """Ask the native backbone to assess intent using only relevant conversational evidence."""
     recent = []
     for message in history[:audio_index]:
@@ -159,6 +159,8 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
     data = {"latest_room_speech": caller, "recent_conversation": recent[-4:],
             "ongoing_addressed_conversation": engaged,
             "recent_unaddressed_room_speech": list(recent_room_speech)}
+    if recognition_review:
+        data["acoustic_interpretation"] = recognition_review
     if draft is None:
         system = (
             "Determine the addressee and intent of the latest speech as Phosphor, a computer-based conversational participant. "
@@ -214,6 +216,8 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
             "addressed request. Do not infer new tasks from unrelated human dialogue. "
             "Accept a device action only when the evidence establishes an invitation for Phosphor to act. "
             "A draft should not promise a personal or physical action that Phosphor cannot actually perform. "
+            "When acoustic interpretation evidence identifies uncertain words, a specific clarification is a valid response. "
+            "Use an acoustically supported interpretation when judging the caller's request. "
             "An ongoing side conversation can contain requests between people without asking you to do anything."
         )
         if available_tools:

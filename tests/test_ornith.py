@@ -194,6 +194,44 @@ class OrnithTests(unittest.TestCase):
         assert _spoken_extensions("Good morning.&nbsp;") == "Good morning."
         assert _spoken_extensions("Write &nbsp; verbatim") == "Write &nbsp; verbatim"
 
+    def test_recognition_conditioning_preserves_healthy_pcm_and_improves_quiet_input(self):
+        import numpy as np
+        from sophon_harness.ornith import _condition_recognition_pcm
+
+        time = np.arange(16000) / 16000
+        healthy = (8000 * np.sin(2 * np.pi * 230 * time)).astype("<i2").tobytes()
+        quiet = (250 * np.sin(2 * np.pi * 230 * time) + 80).astype("<i2").tobytes()
+        silent = bytes(len(quiet))
+        assert _condition_recognition_pcm(healthy) == healthy
+        assert _condition_recognition_pcm(silent) == silent
+        conditioned = _condition_recognition_pcm(quiet)
+        samples = np.frombuffer(conditioned, dtype="<i2")
+        assert len(conditioned) == len(quiet)
+        assert abs(samples.mean()) < 2
+        assert 900 < np.max(np.abs(samples)) < 1200
+
+    def test_acoustic_interpretation_keeps_original_and_explains_uncertainty(self):
+        from sophon_harness.conversation_recovery import intent_messages
+
+        media = AudioTurn(b"", user_text="Check the blorn status.", admission_pcm=bytes(640))
+        decision = {"addressee_evidence": "", "addressee": "phosphor", "invitation": "invited",
+                    "evidence_kind": "engaged", "intent": "conversation", "acknowledgment": "",
+                    "heard_speech": "Check the blorn status.", "original_phrase": "blorn", "likely_phrase": "", "interpretation": "uncertain"}
+        requests = []
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content=json.dumps(decision))
+        history = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": media.user_text}]
+        prompt, choices = intent_messages(history, 1, media.user_text, structured=True, task_speech=True)
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            assert model.classify_conversation_audio(prompt, choices, media=media, cancelled=Event()) == "respond"
+        assert media.user_text == "Check the blorn status."
+        assert media.recognition_review == {"heard_speech": "Check the blorn status.", "original_phrase": "blorn", "likely_phrase": "", "interpretation": "uncertain"}
+        assert any(part["type"] == "input_audio" for part in requests[0]["messages"][-1]["content"])
+        review, _ = intent_messages(history, 1, media.user_text, draft="Which status did you mean?",
+                                    structured=True, recognition_review=media.recognition_review)
+        assert json.loads(review[-1]["content"])["acoustic_interpretation"] == media.recognition_review
+
     def test_copied_caller_prefix_is_recognized_as_a_draft_error(self):
         from sophon_harness.conversation_recovery import prefixed_caller_reply
 
