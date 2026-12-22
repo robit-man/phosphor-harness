@@ -458,6 +458,24 @@ class OrnithTests(unittest.TestCase):
         self.assertTrue(all(tool in tools for tool in supplied))
         self.assertIn("tool_search to discover", json.dumps(requests[-1]["messages"]))
 
+    def test_review_receipts_preserve_native_action_and_verified_output(self):
+        from sophon_harness.conversation_recovery import intent_messages
+
+        command = "wc -l /tmp/inspection.txt"
+        history = [{"role": "system", "content": "Keep evidence."},
+                   {"role": "user", "content": "Count the lines in the inspection document."},
+                   {"role": "assistant", "content": "", "tool_calls": [{"id": "call-1", "type": "function",
+                       "function": {"name": "shell", "arguments": json.dumps({"command": command})}}]},
+                   {"role": "tool", "tool_call_id": "call-1", "name": "shell", "content": json.dumps({
+                       "status": "ok", "data": {"metadata": "x" * 2600, "exit_code": 0, "stdout": "24 /tmp/inspection.txt\n"}})}]
+        prompt, _ = intent_messages(history, 1, history[1]["content"], draft={"speech": "It has 24 lines."}, structured=True)
+        receipt = json.loads(prompt[-1]["content"])["current_task_receipts"][0]
+        self.assertEqual(receipt["id"], "call-1")
+        self.assertEqual(receipt["call"]["command"], command)
+        self.assertEqual(receipt["status"], "ok")
+        self.assertEqual(receipt["result"]["stdout"], "24 /tmp/inspection.txt\n")
+        self.assertEqual(receipt["result"]["exit_code"], 0)
+
     def test_completion_audit_can_request_remaining_native_work(self):
         from sophon_harness.desktop_controls import DESKTOP_CONTROL_TOOL
         from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall

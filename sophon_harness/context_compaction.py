@@ -61,7 +61,7 @@ def _preview(value, limit=400):
     return text[:head] + " … " + text[-(limit - head):]
 
 
-def _receipt_previews(messages):
+def receipt_previews(messages, *, full_result_limit=0, call_limit=260, result_limit=450):
     calls = {}
     previews = []
     for message in messages:
@@ -84,17 +84,19 @@ def _receipt_previews(messages):
         if not isinstance(envelope, dict):
             envelope = {"data": envelope}
         result = envelope.get("data")
-        step = {"id": message.get("tool_call_id"), "tool": name, "call": _preview(arguments, 260),
+        step = {"id": message.get("tool_call_id"), "tool": name, "call": _preview(arguments, call_limit),
                 "status": envelope.get("status")}
-        if isinstance(result, dict):
+        if full_result_limit and len(json.dumps(result, ensure_ascii=False)) <= full_result_limit:
+            step["result"] = result
+        elif isinstance(result, dict):
             important = ("path", "destination", "cwd", "exit_code", "error", "message", "cause", "retry_mode",
                          "effect_verified", "filesystem_change_verified", "full_output", "output_artifacts",
                 "title", "final_url", "playback_status", "available_tools", "stdout", "stderr", "content")
             step["result"] = {key: _preview(result[key], 220) for key in important if key in result}
             if not step["result"]:
-                step["result"] = _preview(result, 450)
+                step["result"] = _preview(result, result_limit)
         else:
-            step["result"] = _preview(result, 450)
+            step["result"] = _preview(result, result_limit)
         previews.append(step)
     return previews
 
@@ -197,7 +199,7 @@ def compact_active_turn(messages, *, keep_groups=2, preview_budget=3200):
     path = _archive(removed)
     if path is None:
         return messages
-    previews = _receipt_previews(removed)
+    previews = receipt_previews(removed)
     graph, reused = _checkpoint_graph(messages[request], removed, remaining, path, previews)
     retained = []
     def priority(pair):

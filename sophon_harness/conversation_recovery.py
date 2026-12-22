@@ -3,6 +3,7 @@ from difflib import SequenceMatcher
 import json
 
 from training_suite.sophon_speech import MARKUP
+from .context_compaction import receipt_previews
 
 
 NATURAL_CONVERSATION_GUIDANCE = (
@@ -203,10 +204,13 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
         data["proposed_response"] = draft
         if available_tools:
             data["available_tool_interfaces"] = list(available_tools)
-        receipts = [message for message in history[audio_index + 1:] if message.get("role") == "tool"]
+        # Bind each observation to the native action that produced it. A raw
+        # truncated JSON prefix can omit stdout or the command that establishes
+        # what a returned number, path or status actually means.
+        receipts = receipt_previews(history[audio_index + 1:], full_result_limit=2400,
+                                    call_limit=600, result_limit=1200)
         if receipts:
-            data["current_task_receipts"] = [{"name": message.get("name"), "receipt": message.get("content", "")[:1200]}
-                                             for message in receipts[-4:]]
+            data["current_task_receipts"] = receipts[-4:]
         system = (
             "Evaluate whether this proposed speech or native action fulfills the latest speaker's actual intent. "
             "The speech recognition may be imperfect. Consider recent unaddressed room dialogue and whether "
