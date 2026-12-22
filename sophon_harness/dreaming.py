@@ -248,12 +248,19 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
         return foreground_idle() and not native_learning_pause.is_set()
 
     def encode(_scope, packet, cancellation):
-        current = json.loads(packet).get("current", {})
+        evidence = json.loads(packet)
+        current = evidence.get("current", {})
         if (current.get("provenance", {}).get("recorded_validation") is True
                 and current.get("authority") != "tool_result"):
             # Preserve the recorded source and its vector, but synthetic test
             # speech is not evidence about the operator's personal history.
             return {"summary": "", "summary_support": [], "entities": [], "facts": []}
+        from .neural_memory import observed_procedure
+        if procedure := observed_procedure(current, evidence.get("historical_context", [])):
+            # This is an explicit observation of actual execution, not an
+            # inferred semantic success claim. Its quotations come directly
+            # from the immutable source packet and need no generative repair.
+            return {"summary": "", "summary_support": [], "entities": [], "facts": [procedure]}
         policy = ENCODING_POLICY + ("\nRetain concise, source-supported procedural facts when actual verified actions and outcomes "
                                    "establish a reusable process. For such a record, use the predicate 'procedure', give the subject "
                                    "a general capability or workflow name, and retain a concise reusable method from the recorded evidence. "

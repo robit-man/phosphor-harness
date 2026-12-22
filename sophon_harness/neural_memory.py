@@ -34,6 +34,60 @@ def is_procedure(fact):
     return "procedure" in topics(fact.get("predicate", ""))
 
 
+def observed_procedure(source, context):
+    """Represent an executed, verified action sequence as source-linked evidence."""
+    if source.get("authority") != "tool_result":
+        return None
+    try:
+        receipt = json.loads(source["text"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not isinstance(receipt, dict):
+        return None
+    execution = receipt.get("executor_receipt", {})
+    if (not isinstance(execution, dict) or receipt.get("tool") != "shell"
+            or receipt.get("returned_ok") is not True or execution.get("exit_code") != 0
+            or execution.get("filesystem_change_verified") is not True):
+        return None
+    forms = execution.get("observed_command_forms", [])
+    method = execution.get("procedure_observation")
+    if not method and isinstance(forms, list) and forms and all(isinstance(form, str) for form in forms):
+        method = json.dumps(forms, ensure_ascii=False)
+    if not isinstance(method, str) or not method or len(method) > 180 or method not in source["text"]:
+        return None
+    request = next((entry for entry in reversed(context) if entry.get("episode") == source.get("episode")
+                    and entry.get("authority") in {"user_statement", "unattributed"}
+                    and entry.get("modality") in {"speech", "text"} and entry.get("text")), None)
+    if request is None:
+        return None
+    subject = request["text"].strip()[:160].rstrip()
+    if len(request["text"].strip()) > 160 and " " in subject:
+        subject = subject.rsplit(" ", 1)[0].rstrip()
+    if not subject or subject not in request["text"]:
+        return None
+    return {"subject": subject, "predicate": "observed procedure", "object": method,
+            "relation_type": "semantic", "epistemic_status": "explicit", "supersedes": [],
+            "support": [{"event_id": source["event_id"], "quote": method},
+                        {"event_id": request["event_id"], "quote": subject}]}
+
+
+def reconcile_observed_procedures(store, facts):
+    """Recover exact action observations from older source-linked interpretations."""
+    recorded = {entry["event_id"] for fact in facts if fact.get("predicate") == "observed procedure"
+                and fact.get("epistemic_status") == "explicit" for entry in fact.get("support", [])
+                if entry.get("authority") == "tool_result"}
+    sources = list(dict.fromkeys(entry["event_id"] for fact in facts if is_procedure(fact)
+                                for entry in fact.get("support", []) if entry.get("authority") == "tool_result"
+                                and entry["event_id"] not in recorded))
+    for offset in range(0, len(sources), 16):
+        for source in store.events(sources[offset:offset+16]):
+            context = store.context([source["event_id"]], limit=8)
+            procedure = observed_procedure(source, context)
+            if procedure is not None:
+                store.apply_encoding([source["event_id"]], {"facts": [procedure]},
+                                     context_event_ids=[entry["event_id"] for entry in context], complete=False)
+
+
 def procedure_similarity(query, fact):
     """Find a reusable method for a different instance of the same work."""
     if not is_procedure(fact):
@@ -335,6 +389,8 @@ def start_idle_learning(root, memory_service, owner, budget, foreground_idle, *,
                 if current is not None:
                     with current.lock:
                         if not current.closed:
+                            facts = current.store.facts(limit=128, active_only=False)
+                            reconcile_observed_procedures(current.store, facts)
                             memory.enqueue(current.store.facts(limit=128, active_only=False))
                 fact = memory.next_job()
                 if not fact:

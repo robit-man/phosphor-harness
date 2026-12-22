@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from sophon_harness.neural_memory import NeuralMemory, eligible_fact, topics, procedure_similarity, wait_for_learning
+from sophon_harness.neural_memory import NeuralMemory, eligible_fact, observed_procedure, reconcile_observed_procedures, topics, procedure_similarity, wait_for_learning
 
 
 def fact():
@@ -46,6 +46,36 @@ def test_recorded_validation_only_teaches_tool_supported_procedures():
     assert eligible_fact(method)
     assert not eligible_fact({**method, "predicate": "preference"})
     assert not eligible_fact({**method, "support": [{**test_source, "authority": "assistant_generated"}]})
+
+
+def test_observed_verified_receipts_create_explicit_source_grounded_procedures(tmp_path):
+    from qwen_omni_adapters.episodic_memory import EpisodicMemory
+
+    store = EpisodicMemory(tmp_path / "memory.sqlite3")
+    try:
+        request = "Inspect the readings and copy the selected report into the results directory."
+        user_id = store.append(event_key="request", episode="episode", modality="speech", authority="unattributed",
+                               actor="speaker", text=request, provenance={"recorded_validation":True})
+        receipt = {"tool":"shell","returned_ok":True,"executor_receipt":{
+            "observed_command_forms":["wc -l","cp","cmp"],"exit_code":0,"filesystem_change_verified":True}}
+        text = json.dumps(receipt)
+        tool_id = store.append(event_key="receipt", episode="episode", modality="tool", authority="tool_result",
+                               actor="shell", text=text, provenance={"recorded_validation":True})
+        source = store.events([tool_id])[0]
+        observed = observed_procedure(source, store.context([tool_id]))
+        assert observed["object"] == '["wc -l", "cp", "cmp"]'
+        store.apply_encoding([tool_id], {"facts":[{**observed,"object":"copy a report","predicate":"procedure",
+            "epistemic_status":"uncertain"}]}, context_event_ids=[user_id])
+        reconcile_observed_procedures(store, store.facts())
+        facts = store.facts()
+        assert len(facts) == 2
+        assert sum(eligible_fact(item) for item in facts) == 1
+        reconcile_observed_procedures(store, facts)
+        assert len(store.facts()) == 2
+        assert observed_procedure({**source, "text":text.replace('"filesystem_change_verified": true', '"filesystem_change_verified": false')},
+                                  store.context([tool_id])) is None
+    finally:
+        store.close()
 
 
 def test_voice_waits_for_native_learner_release_and_respects_cancellation(tmp_path):
