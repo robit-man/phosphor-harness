@@ -366,8 +366,12 @@ def start_idle_learning(root, memory_service, owner, budget, foreground_idle, *,
     def idle():
         return not stop.is_set() and foreground_idle() and budget.can_start()
 
+    def encoding_active():
+        with memory_service._lock:
+            return memory_service._active_cancel is not None
+
     def headroom_ready(reserve):
-        if (state / "dreaming.active").exists() or available_host_bytes(Path("/proc/meminfo")) < reserve:
+        if encoding_active() or (state / "dreaming.active").exists() or available_host_bytes(Path("/proc/meminfo")) < reserve:
             return False
         if sleep_seconds <= 0:
             return True
@@ -408,11 +412,17 @@ def start_idle_learning(root, memory_service, owner, budget, foreground_idle, *,
                     # Allow an already admitted episodic encoding to finish
                     # before the backplane's idle clock starts. New encodings
                     # are held at admission until the learner releases its slot.
-                    deadline = time.monotonic() + max(55, sleep_seconds + 60)
+                    deadline = None
                     if not headroom_ready(reserve):
                         publish_runtime_event(root, {"event": "neural_learning_waiting", "reason": "idle_backplane_memory" if sleep_seconds else "encoding_active",
                                                      "required_bytes": reserve, "available_bytes": available_host_bytes(Path("/proc/meminfo"))})
-                    while idle() and not headroom_ready(reserve) and time.monotonic() < deadline:
+                    while idle() and not headroom_ready(reserve):
+                        if encoding_active():
+                            deadline = None
+                        elif deadline is None:
+                            deadline = time.monotonic() + max(55, sleep_seconds + 60)
+                        elif time.monotonic() >= deadline:
+                            break
                         stop.wait(.25)
                     if not idle() or not headroom_ready(reserve):
                         waiting = True
