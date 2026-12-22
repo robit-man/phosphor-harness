@@ -1,7 +1,7 @@
 {
   "fine_tuning_suite": {
     "repository": "https://github.com/robit-man/fine_tuning_suite",
-    "commit": "40f74410f05ad774b9716e0cea2d12d0e4ae328a"
+    "commit": "9662225cf06dc2cf4ec429a3549e3f0b9bb70c80"
   },
   "qwen_omni_adapters": {
     "repository": "https://github.com/robit-man/qwen-omni-adapters",
@@ -78,7 +78,7 @@
   },
   "prism_client": {
     "repository": "https://github.com/robit-man/fine_tuning_suite",
-    "commit": "40f74410f05ad774b9716e0cea2d12d0e4ae328a"
+    "commit": "9662225cf06dc2cf4ec429a3549e3f0b9bb70c80"
   },
   "neural_commits": {
     "repository": "https://github.com/robit-man/neural-commits",

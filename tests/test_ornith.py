@@ -47,8 +47,7 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0]["max_tokens"], 192)
         self.assertFalse(requests[0]["chat_template_kwargs"]["enable_thinking"])
-        self.assertEqual(json.loads(requests[0]["messages"][-1]["content"])["native_transcript"], "Good morning.")
-        self.assertEqual(json.loads(requests[0]["messages"][-1]["content"])["independent_transcript"], "Good morning.")
+        self.assertEqual(json.loads(requests[0]["messages"][-1]["content"])["heard_words"], "Good morning.")
 
     def test_interruption_uses_independent_recognition_and_native_semantic_decision(self):
         from types import SimpleNamespace

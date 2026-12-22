@@ -1822,30 +1822,36 @@ class OrnithBackplane:
         if (os.environ.get("PHOSPHOR_FAST_ACOUSTIC_ADMISSION") == "1" and "respond" in choices
                 and not action_review):
             data = json.loads(messages[-1]["content"])
-            evidence = {key: data[key] for key in ("latest_room_speech", "recent_conversation",
-                        "ongoing_addressed_conversation", "recent_unaddressed_room_speech", "acoustic_interpretation",
-                        "speaking_preferences", "identity_observations", "observed_runtime_state") if key in data}
+            evidence = {key: data[key] for key in ("recent_conversation", "ongoing_addressed_conversation",
+                        "recent_unaddressed_room_speech", "speaking_preferences", "identity_observations",
+                        "observed_runtime_state") if key in data}
+            reference_transcript = getattr(media, "reference_transcript", None)
+            primary = reference_transcript or media.user_text or data["latest_room_speech"]
+            evidence["heard_words"] = primary
+            if reference_transcript and media.user_text != reference_transcript:
+                evidence["generative_acoustic_hypothesis"] = media.user_text
             decisions = ["respond", "review"] + (["task"] if "task" in choices else [])
             schema = {"type": "object", "additionalProperties": False, "properties": {
                 "decision": {"type": "string", "enum": decisions}, "reply": {"type": "string"},
             }, "required": ["decision", "reply"]}
-            evidence["native_transcript"] = media.user_text
-            if reference_transcript := getattr(media, "reference_transcript", None):
-                evidence["independent_transcript"] = reference_transcript
             if observation := getattr(media, "audio_observation", None):
                 evidence["acoustic_observation"] = observation
             instructions = (
                 "You are taking part in a spoken conversation. Interpret the actual recognized speech and recent dialogue. "
-                "If two recognition hypotheses are provided, use the shared meaning and consider a difference important "
-                "only when it changes the request; repeated recognition of the same phrase and punctuation can be harmless. "
+                "Heard words come from the dedicated speech recognizer when available. The separately supplied generative "
+                "acoustic hypothesis can contain repeated or extrapolated words. Use the dedicated recognition for what "
+                "was heard and consult the alternative for ambiguous names, commands or materially uncertain details. "
+                "A clear complete question in heard words can be answered directly even when the alternative contains "
+                "additional unsupported language. "
                 "A clear question, greeting, or ordinary conversational remark invites a natural reply unless there is "
                 "positive evidence of another addressee. A wake word is unnecessary. Choose respond and write the actual "
                 "brief words to say. Answer or react directly and finish the thought without generic offers of help or "
                 "invitations for more work. Choose task for a clear addressed request needing device actions, tools, "
                 "current external evidence, or verification; do not guess properties of the current device or external "
                 "world that require inspection. Reply may be a short natural acknowledgment of work yet to begin. "
-                "Choose review if speech appears addressed to somebody else, competing transcripts materially disagree, "
-                "the meaning is unclear, the caller asks for exact quoted words, or further acoustic interpretation is "
+                "Choose review if speech appears addressed to somebody else, the dedicated transcript is unclear, "
+                "there is a material ambiguity in a referenced object or goal, the caller asks for exact quoted words, "
+                "or further acoustic interpretation is "
                 "needed. Leave reply empty for review. Do not claim to have performed an action. Match the speaking "
                 "preferences. Return JSON."
             )
@@ -1861,10 +1867,14 @@ class OrnithBackplane:
                 if not cancelled.is_set() and decision in choices and isinstance(reply, str):
                     if decision == "respond" and reply.strip():
                         media.admitted_public_reply = _spoken_turn(NativeAssistantTurn(reply, ())).text
-                        self._admitted_conversation.set(data["latest_room_speech"])
+                        if reference_transcript:
+                            media.user_text = reference_transcript
+                        self._admitted_conversation.set(media.user_text)
                         media.request_complete = True
                         return decision
                     if decision == "task":
+                        if reference_transcript:
+                            media.user_text = reference_transcript
                         media.request_complete = True
                         return decision, reply.strip()
             except (ValueError, RuntimeError, httpx.HTTPError):
