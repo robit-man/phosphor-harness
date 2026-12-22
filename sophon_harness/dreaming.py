@@ -104,6 +104,14 @@ class DreamPower:
                 "external_power": facts["external"], "battery_percent": facts.get("percentage") if facts["available"] else None}
 
 
+def bounded_annotations(annotations):
+    if isinstance(annotations, dict):
+        return dict(list(annotations.items())[:5])
+    if isinstance(annotations, list):
+        return annotations[:5]
+    return {}
+
+
 def term_vector(text):
     """Index term overlap on the CPU. Typed facts supply semantic links."""
     vector = [0.0] * 512
@@ -153,7 +161,7 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
                 event = events.get(record["event_id"])
                 if event and event["episode"] == record["episode"] and event.get("encoded"):
                     result.append({**record, "source": event["text"][:700],
-                                   "annotations": event.get("annotations", [])[:5]})
+                                   "annotations": bounded_annotations(event.get("annotations"))})
             return result[:6]
 
         def _encode_one(self, key, current):

@@ -713,8 +713,16 @@ class PortalTools:
             channel = arguments.get("channel")
             events = read_events(self.perception_root, seconds=seconds)
             selected = [event for event in events if not channel or event.get("channel") == channel][-24:]
-            return {"ok": True, "window_seconds": seconds, "current_state": read_json(self.perception_root / "state/voice-activity.json", {}),
-                    "events": selected, "total_events": len(events)}
+            result = {"ok": True, "window_seconds": seconds, "current_state": read_json(self.perception_root / "state/voice-activity.json", {}),
+                      "events": selected, "total_events": len(events)}
+            if channel in (None, "MEMORY"):
+                try:
+                    memory = self.memory_status()
+                    result["memory"] = {key: memory[key] for key in ("enabled", "encoding_active", "pending", "episodes",
+                                                                    "active_facts", "last_encoding_error", "idle_power") if key in memory}
+                except (httpx.HTTPError, ValueError):
+                    result["memory"] = {"status": "unavailable"}
+            return result
         if name == "get_memory_activity":
             try:
                 return self.memory_status()

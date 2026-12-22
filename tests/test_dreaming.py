@@ -92,3 +92,10 @@ def test_personality_spectrum_traits_and_native_cues(tmp_path):
 
 def test_personality_defaults_do_not_change_unconfigured_native_prompt(tmp_path):
     assert prompt_suffix(tmp_path, affect_available=True) == ""
+
+
+def test_bounded_consolidation_annotations_accept_actual_mapping():
+    from sophon_harness.dreaming import bounded_annotations
+
+    assert bounded_annotations({"source": "actual", "tags": ["memory"]}) == {"source": "actual", "tags": ["memory"]}
+    assert bounded_annotations(list(range(8))) == list(range(5))
