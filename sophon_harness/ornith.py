@@ -1588,8 +1588,9 @@ class OrnithBackplane:
             field: {"type": "string", "enum": decisions},
         }, "required": ["addressee_evidence", "addressee", "invitation", "evidence_kind", field]}
         if review:
+            schema["properties"]["addressee_evidence"]["maxLength"] = 160
             schema["properties"]["revision_mode"] = {"type": "string", "enum": ["speech", "tools"]}
-            schema["properties"]["revision_reason"] = {"type": "string"}
+            schema["properties"]["revision_reason"] = {"type": "string", "maxLength": 160}
             schema["required"].extend(["revision_mode", "revision_reason"])
             messages[0]["content"] += (" If the response needs revision, choose tools when an actual available interface is needed "
                                         "to obtain the user's requested evidence or outcome. Choose speech for a conversational wording correction. "
@@ -1607,8 +1608,14 @@ class OrnithBackplane:
             }
             schema["properties"] = {**interpretation_fields, **schema["properties"]}
             schema["required"] = [*interpretation_fields, *schema["required"]]
-        message = self._chat(messages, max_tokens=384 if media is not None and not review else 224,
-                             chat_template_kwargs={"enable_thinking": True}, reasoning_budget_tokens=64,
+        # The review is a bounded classification of a complete draft and its
+        # receipts. Keep its structured answer budget available for JSON rather
+        # than exhausting it in a second deliberation about the same task.
+        generation = {"chat_template_kwargs": {"enable_thinking": not review}}
+        if not review:
+            generation["reasoning_budget_tokens"] = 64
+        message = self._chat(messages, max_tokens=384 if review or media is not None else 224,
+                             **generation,
                              response_format={"type": "json_schema", "json_schema": {
                                  "name": "conversation_intent", "strict": True, "schema": schema,
                              }})

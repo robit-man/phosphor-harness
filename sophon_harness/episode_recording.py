@@ -104,8 +104,11 @@ class EpisodeRecorder:
         # A reusable process is grounded in the ordered return receipts of an
         # actual episode. The learner can abstract from these bounded command
         # forms without retaining potentially sensitive operands or raw output.
-        if shell_receipts and any(item["filesystem_change_verified"] for item in shell_receipts) and any(
-                item["evidence_authority"] == "verification" for item in shell_receipts):
+        if shell_receipts and any(item["filesystem_change_verified"] for item in shell_receipts):
+            # A composite shell invocation can perform and inspect a mutation
+            # together. The executor's verified filesystem effect establishes
+            # an observed process even without a separate verification call.
+            # The sequence itself makes no claim about semantic task success.
             forms = [form for item in shell_receipts for form in item["observed_command_forms"]]
             observation = "Observed action sequence: " + "; ".join(forms)
             if forms and len(observation) <= 180:

@@ -26,3 +26,14 @@ def test_recorded_learning_episode_retains_actual_redacted_workflow_receipts():
     observation=episode["tools"][-1]["evidence"]["executor_receipt"]["procedure_observation"]
     assert observation == "Observed action sequence: wc -l; zip -q; unzip -l"
     assert "result.zip" not in observation
+
+
+def test_verified_composite_shell_effect_retains_actual_process():
+    recorder = EpisodeRecorder(None,lambda **_: None,recorded_validation=True)
+    recorder.record([{"role": "user", "content": "Prepare the reports."},
+        {"role": "tool", "name": "shell", "content": json.dumps({"status":"ok","data":{
+            "command":"cp source.txt output.txt && cmp source.txt output.txt", "intent":"mutate_filesystem",
+            "exit_code":0,"evidence_authority":"mutation","effect_receipt":{"filesystem_change_verified":True}}})}])
+    evidence = recorder.pending.get_nowait()["tools"][0]["evidence"]["executor_receipt"]
+    assert evidence["procedure_observation"] == "Observed action sequence: cp; cmp"
+    assert evidence["filesystem_change_verified"] is True

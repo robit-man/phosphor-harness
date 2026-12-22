@@ -309,6 +309,9 @@ class OrnithTests(unittest.TestCase):
         assert turn.calls[0].name == "get_system_snapshot"
         assert requests[1]["tools"] == tools
         assert "Inspect the current measured device state." in requests[1]["messages"][0]["content"]
+        assert requests[0]["chat_template_kwargs"]["enable_thinking"] is False
+        assert requests[0]["max_tokens"] == 384
+        assert requests[0]["response_format"]["json_schema"]["schema"]["properties"]["revision_reason"]["maxLength"] == 160
 
     def test_learned_readout_is_retained_across_conversational_retries(self):
         text = "What is the station limit?"
@@ -1406,7 +1409,8 @@ def test_native_intent_uses_addressee_independently_of_the_speech_act():
 
     def chat(messages, **options):
         assert "tools" not in options
-        assert options["chat_template_kwargs"]["enable_thinking"] is True
+        review = "adequacy" in options["response_format"]["json_schema"]["schema"]["properties"]
+        assert options["chat_template_kwargs"]["enable_thinking"] is not review
         return {"content": json.dumps(next(responses))}
 
     backplane._chat = chat
