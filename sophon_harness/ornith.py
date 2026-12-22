@@ -1622,6 +1622,34 @@ class OrnithBackplane:
             return "task", decision.get("acknowledgment", "")
         return "repeat" if decision["intent"] == "requested_words" else "respond"
 
+    def classify_address_evidence(self, messages, *, media, cancelled):
+        if cancelled.is_set() or not media.admission_pcm:
+            return None
+        _, user = messages
+        data = json.loads(user["content"])
+        schema = {"type": "object", "additionalProperties": False, "properties": {
+            "decision": {"type": "string", "enum": ["elsewhere", "ambiguous"]},
+            "evidence_kind": {"type": "string", "enum": ["other_address", "side_exchange", "uncertain"]},
+            "quote": {"type": "string"},
+        }, "required": ["decision", "evidence_kind", "quote"]}
+        instructions = (
+            "Determine whether the latest speech is clearly directed to another person or continues an established unrelated exchange. "
+            "Listen to the original audio and consider the recognized words and recent conversational context. "
+            "Only choose elsewhere when positive evidence establishes a different addressee. Quote the actual words that establish it. "
+            "Lack of a wake word, an ordinary question addressed to you, pronouns alone, unfamiliar subject matter, or uncertainty "
+            "about the speaker do not establish another addressee. If the evidence is insufficient, choose ambiguous. Return JSON."
+        )
+        answer = self._chat([{"role": "system", "content": instructions}, {"role": "user", "content": [
+            _audio_part(media.admission_pcm), {"type": "text", "text": user["content"]}]}],
+            max_tokens=160, chat_template_kwargs={"enable_thinking": True}, reasoning_budget_tokens=48,
+            response_format={"type": "json_schema", "json_schema": {"name": "address_evidence", "strict": True, "schema": schema}})
+        decision = _arguments(answer.get("content"))
+        if (not cancelled.is_set() and decision.get("decision") == "elsewhere"
+                and grounded_addressee_evidence(decision.get("evidence_kind"), decision.get("quote", ""),
+                                                data["latest_room_speech"], room_context=bool(data.get("recent_unaddressed_room_speech")))):
+            return "elsewhere"
+        return "ambiguous"
+
     def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False):
         if not media.admission_pcm or cancelled.is_set():
             return None

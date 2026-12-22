@@ -275,6 +275,16 @@ class OrnithTests(unittest.TestCase):
         assert first.text != second.text and first.text and second.text
         assert all(item["response_format"]["json_schema"]["name"] == "public_speech" for item in requests)
 
+    def test_address_evidence_cannot_suppress_without_grounded_other_addressee(self):
+        from sophon_harness.conversation_recovery import intent_messages
+
+        media = AudioTurn(b"", user_text="What are you reading?", admission_pcm=bytes(640))
+        prompt, _ = intent_messages([{"role": "user", "content": media.user_text}], 0, media.user_text)
+        answer = {"decision": "elsewhere", "evidence_kind": "other_address", "quote": "Alex"}
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(
+                lambda request: completion(content=json.dumps(answer)))) as model:
+            assert model.classify_address_evidence(prompt, media=media, cancelled=Event()) == "ambiguous"
+
     def test_copied_caller_prefix_is_recognized_as_a_draft_error(self):
         from sophon_harness.conversation_recovery import prefixed_caller_reply
 
