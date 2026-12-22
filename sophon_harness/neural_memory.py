@@ -344,7 +344,10 @@ def start_idle_learning(root, memory_service, owner, budget, foreground_idle, *,
                     continue
                 encoding_pause.set()
                 try:
-                    deadline = time.monotonic() + max(10, sleep_seconds + 20)
+                    # Allow an already admitted episodic encoding to finish
+                    # before the backplane's idle clock starts. New encodings
+                    # are held at admission until the learner releases its slot.
+                    deadline = time.monotonic() + max(55, sleep_seconds + 60)
                     if not headroom_ready(reserve):
                         publish_runtime_event(root, {"event": "neural_learning_waiting", "reason": "idle_backplane_memory" if sleep_seconds else "encoding_active",
                                                      "required_bytes": reserve, "available_bytes": available_host_bytes(Path("/proc/meminfo"))})

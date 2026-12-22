@@ -618,7 +618,9 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
     capture_channels, capture_channel = (1, 0) if with_aec else (channels, channel)
     waiting = False
     validation_audio = profile.get("live_validation_audio") is True
-    recording = (EpisodeRecorder(tools, log) if profile.get("episodic_memory", False) and not validation_audio
+    validation_recording = validation_audio and profile.get("live_validation_record_memory") is True
+    recording = (EpisodeRecorder(tools, log, recorded_validation=validation_recording)
+                 if profile.get("episodic_memory", False) and (not validation_audio or validation_recording)
                  else nullcontext())
     with _stop_on_signal(), recording as recorder, _live_validation_audio(validation_audio, log) as replay:
         while True:

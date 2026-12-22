@@ -1,7 +1,10 @@
 """Persist settled voice history through the local adapter's episodic store."""
 
 import json
+from pathlib import PurePosixPath
 from queue import Empty, Full, Queue
+import re
+import shlex
 from threading import Event, Thread
 import time
 from uuid import uuid4
@@ -9,10 +12,42 @@ from uuid import uuid4
 import httpx
 
 
+def shell_action_forms(command):
+    """Retain executable/flag shapes, never operands, stdin or inline scripts."""
+    if not isinstance(command, str):
+        return []
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return []
+    forms = []
+    current = []
+    for token in tokens:
+        if token.startswith("<<"):
+            break
+        if token and all(char in ";&|\n" for char in token):
+            if current:
+                forms.append(" ".join(current))
+            current = []
+        elif not current:
+            name = PurePosixPath(token).name
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,31}", name):
+                current = [name]
+        elif re.fullmatch(r"(?:-[A-Za-z0-9]|--[a-z][a-z-]{0,23})", token) and len(current)<8:
+            current.append(token)
+    if current:
+        forms.append(" ".join(current))
+    return forms[:16]
+
+
 class EpisodeRecorder:
-    def __init__(self, tools, log):
+    def __init__(self, tools, log, *, recorded_validation=False):
         self.tools = tools
         self.log = log
+        self.recorded_validation = recorded_validation
         self.pending = Queue(maxsize=16)
         self.stop = Event()
         self.worker = Thread(target=self._write, name="phosphor-episodic-recording", daemon=True)
@@ -35,6 +70,7 @@ class EpisodeRecorder:
         reply = " ".join(message["content"] for message in messages[1:]
                          if message["role"] == "assistant" and message.get("content"))
         receipts = []
+        shell_receipts = []
         for message in messages[1:]:
             if message["role"] == "tool":
                 receipt = json.loads(message["content"])
@@ -48,15 +84,45 @@ class EpisodeRecorder:
                     else:
                         evidence = {key: result[key] for key in ("executor_receipt", "mutation_receipt", "verification_receipt",
                                     "source_receipt", "task_evidence", "verified_effect", "action", "exit_code") if key in result}
+                    if message["name"] == "shell" and type(result.get("exit_code")) is int:
+                        forms = shell_action_forms(result.get("command"))
+                        effect = result.get("effect_receipt") or {}
+                        if not isinstance(effect, dict):
+                            effect = {}
+                        execution = {
+                            "observed_command_forms": forms,
+                            "intent": result.get("intent"), "exit_code": result["exit_code"],
+                            "evidence_authority": result.get("evidence_authority"),
+                            "filesystem_change_verified": effect.get("filesystem_change_verified") is True,
+                        }
+                        evidence["executor_receipt"] = execution
+                        if entry["ok"] and result["exit_code"] == 0:
+                            shell_receipts.append(execution)
                     if evidence and len(json.dumps(evidence, ensure_ascii=False)) <= 4000:
                         entry["evidence"] = evidence
                 receipts.append(entry)
+        # A reusable process is grounded in the ordered return receipts of an
+        # actual episode. The learner can abstract from these bounded command
+        # forms without retaining potentially sensitive operands or raw output.
+        if shell_receipts and any(item["filesystem_change_verified"] for item in shell_receipts) and any(
+                item["evidence_authority"] == "verification" for item in shell_receipts):
+            forms = [form for item in shell_receipts for form in item["observed_command_forms"]]
+            observation = "Observed action sequence: " + "; ".join(forms)
+            if forms and len(observation) <= 180:
+                shell_receipts[-1]["procedure_observation"] = observation
+                for receipt in receipts:
+                    evidence = receipt.get("evidence", {})
+                    if len(json.dumps(evidence,ensure_ascii=False)) > 4000:
+                        evidence.pop("executor_receipt",None)
         if not transcript.strip():
             return
         try:
             episode_id = str(uuid4())
-            self.pending.put_nowait({"id": episode_id, "transcript": transcript[:16_384], "reply": reply[:18_000],
-                                     "tools": receipts[:32]})
+            episode = {"id": episode_id, "transcript": transcript[:16_384], "reply": reply[:18_000],
+                       "tools": receipts[:32]}
+            if self.recorded_validation:
+                episode["recorded_validation"] = True
+            self.pending.put_nowait(episode)
             self.log(event="episodic_memory_queued", activity_id=episode_id, pending=self.pending.qsize(),
                      completed_receipts=len(receipts))
         except Full:

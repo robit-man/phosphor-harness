@@ -362,7 +362,9 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         if not request.content_length or request.content_length > 262_144:
             abort(400)
         data = request.get_json(silent=True)
-        if not isinstance(data, dict) or set(data) != {"id", "transcript", "reply", "tools"}:
+        if (not isinstance(data, dict) or not {"id", "transcript", "reply", "tools"} <= set(data) <=
+                {"id", "transcript", "reply", "tools", "recorded_validation"} or
+                ("recorded_validation" in data and type(data["recorded_validation"]) is not bool)):
             abort(400)
         try:
             episode = str(UUID(data["id"]))
@@ -378,7 +380,11 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
                            or len(json.dumps(call["evidence"], ensure_ascii=False)) > 4000)) for call in calls)):
             abort(400)
         capture = MemoryCapture(memory, owner, episode, live_turn=True, media={"has_audio_input": True})
-        capture.observation({"transcript": words, "speech_addressee": "SELF"})
+        observation = {"transcript": words, "speech_addressee": "SELF"}
+        if data.get("recorded_validation"):
+            observation["evidence_provenance"] = {"current_media_modalities": ["audio"],
+                                                    "recorded_validation": True}
+        capture.observation(observation)
         for call in calls:
             evidence = call.get("evidence", {})
             family = next((name for name, item in TOOL_FAMILIES.items() if call["name"] in item["tools"]), None)
@@ -387,6 +393,9 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
                          model_text=json.dumps(effects, ensure_ascii=False) if call["ok"] and effects else "")
         capture.response({"message": {"content": reply},
                           "adapter": {"speech_synthesized": bool(reply), "speech_addressee": "SELF"}})
+        if data.get("recorded_validation"):
+            memory.annotate_episode(owner, capture.generation, episode, {"recorded_validation": True},
+                                    producer="phosphor_recorded_input_evaluation")
         return jsonify({"recorded": True}), 201
 
     @app.post("/api/harness/terminal-password")

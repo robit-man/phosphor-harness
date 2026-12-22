@@ -265,10 +265,10 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
         async def run():
             task = asyncio.create_task(request())
             try:
-                while not cancellation.is_set() and encoding_idle() and not budget.should_suspend():
+                while not cancellation.is_set() and foreground_idle() and not budget.should_suspend():
                     done, _ = await asyncio.wait((task,), timeout=0.05)
                     if done:
-                        if cancellation.is_set() or not encoding_idle() or budget.should_suspend():
+                        if cancellation.is_set() or not foreground_idle() or budget.should_suspend():
                             break
                         return task.result()
                 return None

@@ -32,7 +32,7 @@ from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
-from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, contains_prompt_echo, copied_caller_reply, control_present, grounded_addressee_evidence, prefixed_caller_reply, CONTROL_NAME
+from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, contains_prompt_echo, copied_caller_reply, control_present, grounded_addressee_evidence, prefixed_caller_reply, prior_turn_outcomes, CONTROL_NAME
 from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, compact_active_turn, estimated_prompt_tokens,
                                  fit_tool_menu, operator_request, recent_tool_names)
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
@@ -1503,6 +1503,8 @@ class OrnithBackplane:
             "meaning before answering or acting. Consider the whole utterance, the phonetic alternatives and recent conversation. "
             "If their difference materially changes the intended meaning, reference, time, object or action, and the context does not clearly "
             "establish which one is intended, choose clarify and ask the caller a single specific question about the unclear part. "
+            "Use the conventional written form when two hypotheses differ only in ordinary punctuation, casing or spacing of the same spoken expression. "
+            "Reserve clarification for differences that change the actual target or requested outcome. "
             "Do not accept an out-of-context word as an actual task target merely because a recognizer returned it. "
             "A natural question can offer a plausible interpretation or ask what the speaker meant. "
             "Choose understood only when the alternatives have the same meaning or the intended request is strongly supported by context. "
@@ -1844,6 +1846,9 @@ class OrnithBackplane:
         conversational_rendered = rendered
         if media is not None and audio_index is not None:
             guidance = _VOICE_GUIDANCE + " " + POINT_CUE_GUIDANCE
+            if outcomes := prior_turn_outcomes(messages[:audio_index]):
+                guidance += (" Recent recorded task outcomes: " + json.dumps(outcomes,ensure_ascii=False) +
+                             " Use these receipts for claims about past task actions and distinguish discussion or a clarifying exchange from observed work.")
             if media.perception_observation is not None:
                 guidance += (" Current local identity evidence from explicitly enrolled templates: "
                              + json.dumps(media.perception_observation.summary(), ensure_ascii=False)

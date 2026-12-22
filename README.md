@@ -408,7 +408,12 @@ before speech or external action. These controls apply to the native acoustic
 and Ornith paths. In recorded-input qualification, fixture PCM and silence
 drive the real capture clock; physical microphone speech cannot accidentally
 mix with frozen input. Local recorded-input validation leaves the persistent
-owner episode store untouched, and the normal microphone path is restored after testing.
+owner episode store untouched by default. For an explicitly authorized learning
+qualification, `live_validation_record_memory` enables actual episode recording
+with recorded-input provenance. Successful shell actions retain bounded executable
+and option shapes, observed mutation/verification receipts and reusable process
+evidence; raw command operands and stream contents stay out of these added
+receipts. The normal microphone path is restored after testing.
 
 The Personality dialog provides a continuous spectrum from malevolent and caustic
 through deadpan, neutral, playful and sultry to intensely flirtatious delivery.

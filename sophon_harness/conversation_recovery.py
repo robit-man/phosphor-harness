@@ -157,6 +157,8 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
     data = {"latest_room_speech": caller, "recent_conversation": recent[-4:],
             "ongoing_addressed_conversation": engaged,
             "recent_unaddressed_room_speech": list(recent_room_speech)}
+    if outcomes := prior_turn_outcomes(history[:audio_index]):
+        data["recent_turn_outcomes"] = outcomes
     if recognition_review:
         data["acoustic_interpretation"] = recognition_review
     if perception_evidence:
@@ -222,6 +224,9 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
             "Check claims about the speaker, visible people, activity and memory against the available observations. "
             "Keep the draft within each observation's recorded coverage. Unknown identities and unmeasured occupancy remain uncertain. "
             "Current runtime state is evidence; claims about earlier activity require relevant recorded sources. "
+            "Use recent_turn_outcomes to assess retrospective claims about work. The caller's presupposition, a plan, or an earlier promise "
+            "does not establish an executed effect. If earlier work required actions and there are no corresponding receipts, seek evidence "
+            "or report what actually happened before claiming a completed method or result. "
             "Use an acoustically supported interpretation when judging the caller's request. "
             "An ongoing side conversation can contain requests between people without asking you to do anything."
         )
@@ -247,3 +252,25 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
     return [{"role": "system", "content": system}, {
         "role": "user", "content": json.dumps(data, ensure_ascii=False),
     }], choices
+
+
+def prior_turn_outcomes(history):
+    """Preserve the distinction between completed conversational and device work."""
+    from .tool_workflows import tool_evidence
+
+    turns = []
+    for message in history:
+        if message.get("role") == "user":
+            turns.append([message])
+        elif turns:
+            turns[-1].append(message)
+    outcomes = []
+    for turn in turns[-4:]:
+        user = turn[0]
+        content = user.get("content")
+        if not isinstance(content,str):
+            continue
+        tools = tool_evidence(turn)
+        outcomes.append({"request":content[-220:],"interrupted":bool(user.get("_phosphor_interrupted")),
+                         "recorded_tool_outcomes":[{key:step[key] for key in ("tool","status","action","effect_verified","filesystem_change_verified","skill_effect_verified","final_action","exit_code") if key in step} for step in tools[-8:]]})
+    return outcomes

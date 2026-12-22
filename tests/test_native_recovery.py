@@ -239,6 +239,20 @@ def test_whole_speech_review_asks_the_model_for_a_substantive_replacement():
     assert events[-1].text == 'I finished reviewing the index.'
 
 
+def test_retrospective_review_exposes_missing_and_actual_tool_receipts():
+    from sophon_harness.conversation_recovery import prior_turn_outcomes
+    import json
+
+    history = [{"role":"user","content":"Please inspect the report."},
+               {"role":"assistant","content":"Which report?"},
+               {"role":"user","content":"The daily report."},
+               {"role":"assistant","content":"", "tool_calls":[{"id":"c1","function":{"name":"shell","arguments":{}}}]},
+               {"role":"tool","tool_call_id":"c1","name":"shell","content":json.dumps({"status":"ok","data":{"exit_code":0}})}]
+    evidence = prior_turn_outcomes(history)
+    assert evidence[0]["recorded_tool_outcomes"] == []
+    assert evidence[1]["recorded_tool_outcomes"][0]["tool"] == "shell"
+
+
 @pytest.mark.parametrize("inline", [True, False])
 def test_model_selected_task_acknowledgment_is_heard_before_main_tool_generation(inline):
     from types import SimpleNamespace
