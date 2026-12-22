@@ -1458,8 +1458,7 @@ class OrnithBackplane:
             instructions += (
                 "Compare the original audio to the speech recognition hypothesis before deciding intent. "
                 "Notice words that sound out of place or do not make sense in the surrounding request. "
-                "First write heard_speech, your best independent transcription of the actual audio, using context to resolve ambiguous sounds. "
-                "Preserve the whole utterance including requested literal words. Use an empty string if nothing is intelligible. "
+                "Listen for the most plausible acoustically supported interpretation in context. "
                 "For an ambiguous or mistranscribed phrase, quote the exact affected transcript span in original_phrase "
                 "and provide a short likely_phrase if the waveform and context support it. "
                 "Use supported_alternative only when the alternative is supported by both audio and context; "
@@ -1485,14 +1484,13 @@ class OrnithBackplane:
             schema["required"].append("acknowledgment")
         if media is not None and not review:
             interpretation_fields = {
-                "heard_speech": {"type": "string"},
-                "interpretation": {"type": "string", "enum": ["as_transcribed", "supported_alternative", "uncertain"]},
                 "original_phrase": {"type": "string"},
                 "likely_phrase": {"type": "string"},
+                "interpretation": {"type": "string", "enum": ["as_transcribed", "supported_alternative", "uncertain"]},
             }
             schema["properties"] = {**interpretation_fields, **schema["properties"]}
             schema["required"] = [*interpretation_fields, *schema["required"]]
-        message = self._chat(messages, max_tokens=512 if media is not None and not review else 224,
+        message = self._chat(messages, max_tokens=384 if media is not None and not review else 224,
                              chat_template_kwargs={"enable_thinking": True}, reasoning_budget_tokens=64,
                              response_format={"type": "json_schema", "json_schema": {
                                  "name": "conversation_intent", "strict": True, "schema": schema,
@@ -1504,18 +1502,16 @@ class OrnithBackplane:
         if media is not None and not review:
             original = decision.get("original_phrase", "").strip()
             alternative = decision.get("likely_phrase", "").strip()
-            heard = decision.get("heard_speech", "").strip()
             interpretation = decision.get("interpretation")
             transcript = data["latest_room_speech"]
             if original and original.casefold() not in transcript.casefold():
                 original = ""
-            if contains_prompt_echo(heard, instructions):
-                heard = ""
-            differs = bool(heard and heard.casefold().strip(" .?!") != transcript.casefold().strip(" .?!"))
+            if contains_prompt_echo(alternative, instructions):
+                alternative = ""
             alternative_differs = bool(original and alternative and original.casefold() != alternative.casefold())
-            if differs or alternative_differs or interpretation in {"supported_alternative", "uncertain"}:
-                media.recognition_review = {"heard_speech": heard, "original_phrase": original,
-                                            "likely_phrase": alternative, "interpretation": interpretation}
+            if alternative_differs or interpretation in {"supported_alternative", "uncertain"}:
+                media.recognition_review = {"original_phrase": original, "likely_phrase": alternative,
+                                            "interpretation": interpretation}
                 logging.getLogger(__name__).info("Acoustic interpretation review: %s", interpretation)
         unrelated = grounded_addressee_evidence(evidence, decision["addressee_evidence"], data["latest_room_speech"],
                                                 room_context=room_context)

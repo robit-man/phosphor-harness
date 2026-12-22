@@ -216,7 +216,7 @@ class OrnithTests(unittest.TestCase):
         media = AudioTurn(b"", user_text="Check the blorn status.", admission_pcm=bytes(640))
         decision = {"addressee_evidence": "", "addressee": "phosphor", "invitation": "invited",
                     "evidence_kind": "engaged", "intent": "conversation", "acknowledgment": "",
-                    "heard_speech": "Check the blorn status.", "original_phrase": "blorn", "likely_phrase": "", "interpretation": "uncertain"}
+                    "original_phrase": "blorn", "likely_phrase": "", "interpretation": "uncertain"}
         requests = []
         def handler(request):
             requests.append(json.loads(request.content))
@@ -226,7 +226,7 @@ class OrnithTests(unittest.TestCase):
         with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
             assert model.classify_conversation_audio(prompt, choices, media=media, cancelled=Event()) == "respond"
         assert media.user_text == "Check the blorn status."
-        assert media.recognition_review == {"heard_speech": "Check the blorn status.", "original_phrase": "blorn", "likely_phrase": "", "interpretation": "uncertain"}
+        assert media.recognition_review == {"original_phrase": "blorn", "likely_phrase": "", "interpretation": "uncertain"}
         assert any(part["type"] == "input_audio" for part in requests[0]["messages"][-1]["content"])
         review, _ = intent_messages(history, 1, media.user_text, draft="Which status did you mean?",
                                     structured=True, recognition_review=media.recognition_review)
