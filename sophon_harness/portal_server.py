@@ -330,8 +330,13 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         history = getattr(memory, "consolidation_history", None)
         recent = history() if callable(history) else []
         activity = [event for event in read_events(dreaming_root or state.parent, seconds=86400)
-                    if event.get("event", "").startswith(("memory_consolidation_", "memory_encoding_", "memory_personality_"))][-12:]
-        return jsonify({"enabled": True, "cpu_embeddings": episodic_embeddings_cpu,
+                    if event.get("event", "").startswith(("memory_consolidation_", "memory_encoding_", "memory_personality_", "neural_learning_"))][-12:]
+        from .neural_memory import NeuralMemory
+        try:
+            learned_status = NeuralMemory(dreaming_root or state.parent).status()
+        except (OSError, ValueError, RuntimeError):
+            learned_status = {"available": False}
+        return jsonify({"enabled": True, "cpu_embeddings": episodic_embeddings_cpu, "learned_memory": learned_status,
                         "encoding_active": report["encoding_active"], "idle_power": report["idle_power"],
                         "last_encoding_error": report["last_encoding_error"], "recent_consolidations": recent[:6],
                         "activity": activity, **{
@@ -366,14 +371,20 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         words, reply, calls = data["transcript"], data["reply"], data["tools"]
         if (not isinstance(words, str) or not 0 < len(words.strip()) <= 16_384
                 or not isinstance(reply, str) or len(reply) > 18_000 or not isinstance(calls, list) or len(calls) > 32
-                or any(not isinstance(call, dict) or set(call) != {"name", "ok"}
+                or any(not isinstance(call, dict) or not {"name", "ok"} <= set(call) <= {"name", "ok", "evidence"}
                        or not isinstance(call["name"], str) or not 1 <= len(call["name"]) <= 128
-                       or type(call["ok"]) is not bool for call in calls)):
+                       or type(call["ok"]) is not bool
+                       or ("evidence" in call and (not isinstance(call["evidence"], dict)
+                           or len(json.dumps(call["evidence"], ensure_ascii=False)) > 4000)) for call in calls)):
             abort(400)
         capture = MemoryCapture(memory, owner, episode, live_turn=True, media={"has_audio_input": True})
         capture.observation({"transcript": words, "speech_addressee": "SELF"})
         for call in calls:
-            capture.tool(call["name"], {}, ok=call["ok"])
+            evidence = call.get("evidence", {})
+            family = next((name for name, item in TOOL_FAMILIES.items() if call["name"] in item["tools"]), None)
+            effects = {key: evidence[key] for key in ("task_evidence", "verified_effect") if key in evidence}
+            capture.tool(call["name"], evidence, ok=call["ok"], family=family,
+                         model_text=json.dumps(effects, ensure_ascii=False) if call["ok"] and effects else "")
         capture.response({"message": {"content": reply},
                           "adapter": {"speech_synthesized": bool(reply), "speech_addressee": "SELF"}})
         return jsonify({"recorded": True}), 201
@@ -412,6 +423,16 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         resources["runtime_status"] = 1
         if memory is not None:
             resources["episodic_memory"] = 1
+            try:
+                report = memory.snapshot(owner)
+                device = report["device"]
+                observations["memory_state"] = {"enabled": True, "consolidating": report["encoding_active"],
+                    "pending": device.get("pending", 0), "episodes": device.get("episodes", 0),
+                    "last_error": report.get("last_encoding_error"), "idle_policy": report["idle_power"].get("status")}
+            except (OSError, ValueError, KeyError, TypeError):
+                observations["memory_state"] = {"status": "unavailable"}
+        else:
+            observations["memory_state"] = {"enabled": False}
         return jsonify({"resources": resources, "observations": observations,
                         "working_directory": str(workspace.expanduser().resolve()),
                         "families": {name: item["tools"] for name, item in TOOL_FAMILIES.items()}})

@@ -4,7 +4,7 @@ umask 077
 
 source "$1"
 root=${1%/*}
-export PYTHONPATH="$code${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$code:$sources/neural_commits/src:$sources/neural_commits_bridge/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUNBUFFERED=1
 export PYTHONNOUSERSITE=1
 mapfile -t user_preferences < <("$voice_python" -m sophon_harness.preferences "$root" "$profile")

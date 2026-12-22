@@ -208,7 +208,7 @@ def resource_context(resources, *, visual_session, working_directory=None, obser
                        + '. Use the exposed tool interfaces or shell to inspect details when needed. '
                          'Device presence does not establish a successful operation.')
     if observations:
-        context.append('Currently observed device identifiers (data labels): ' +
+        context.append('Currently observed local device identifiers and runtime state (evidence): ' +
                        json.dumps(observations, sort_keys=True, separators=(',', ':'), ensure_ascii=False) + '.')
     return '\n'.join(context)
 

@@ -152,7 +152,7 @@ def resolve_disposition(turn):
 
 
 def intent_messages(history, audio_index, caller, draft=None, *, recent_room_speech=(), structured=False, task_speech=False,
-                    available_tools=(), recognition_review=None, perception_evidence=None):
+                    available_tools=(), recognition_review=None, perception_evidence=None, runtime_state=None):
     """Ask the native backbone to assess intent using only relevant conversational evidence."""
     recent = []
     for message in history[:audio_index]:
@@ -167,6 +167,8 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
         data["acoustic_interpretation"] = recognition_review
     if perception_evidence:
         data["identity_observations"] = perception_evidence
+    if runtime_state:
+        data["observed_runtime_state"] = runtime_state
     if draft is None:
         system = (
             "Determine the addressee and intent of the latest speech as Phosphor, a computer-based conversational participant. "
@@ -223,6 +225,9 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
             "Accept a device action only when the evidence establishes an invitation for Phosphor to act. "
             "A draft should not promise a personal or physical action that Phosphor cannot actually perform. "
             "When acoustic interpretation evidence identifies uncertain words, a specific clarification is a valid response. "
+            "Check claims about the speaker, visible people, activity and memory against the available observations. "
+            "Absence of a detected face does not establish a person's identity or everyone who is present. "
+            "Current runtime state is evidence; claims about earlier activity require relevant recorded sources. "
             "Use an acoustically supported interpretation when judging the caller's request. "
             "An ongoing side conversation can contain requests between people without asking you to do anything."
         )

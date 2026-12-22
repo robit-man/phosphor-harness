@@ -171,6 +171,9 @@ class AudioTurn:
     clarification_emitted: bool = False
     perception_provider: object = None
     perception_observation: object = None
+    learned_lookup: object = None
+    learned_evidence: list | None = None
+    runtime_state: dict | None = None
 
 
 def image_part(path) -> dict:
@@ -688,6 +691,7 @@ class OrnithBackplane:
         self._diagnostics = ContextVar("ornith_diagnostics", default=None)
         self._timing = ContextVar("ornith_timing", default=None)
         self._admitted_conversation = ContextVar("ornith_admitted_conversation", default=None)
+        self._native_retry = ContextVar("ornith_native_retry", default=False)
 
     def __enter__(self):
         return self
@@ -704,6 +708,7 @@ class OrnithBackplane:
         diagnostics_token = self._diagnostics.set(diagnostics)
         timing_token = self._timing.set(timing)
         admitted_token = self._admitted_conversation.set(None)
+        native_retry_token = self._native_retry.set(False)
         try:
             yield
         finally:
@@ -712,6 +717,7 @@ class OrnithBackplane:
             self._diagnostics.reset(diagnostics_token)
             self._timing.reset(timing_token)
             self._admitted_conversation.reset(admitted_token)
+            self._native_retry.reset(native_retry_token)
 
     @staticmethod
     async def _wait_connection(awaitable, cancelled):
@@ -1195,7 +1201,7 @@ class OrnithBackplane:
         except ValueError:
             return NativeAssistantTurn("The tool returned a result I couldn't read aloud safely.", ())
 
-    def _typed_public_speech(self, rendered, max_new_tokens, cancelled, *, repair=False, allow_disposition=False):
+    def _typed_public_speech(self, rendered, max_new_tokens, cancelled, *, repair=False, allow_disposition=False, tool_summary=None):
         """Let a conversational model choose typed speech or use its native tools."""
         if cancelled.is_set():
             return None
@@ -1220,6 +1226,8 @@ class OrnithBackplane:
             "the optional vocal style separately; use none for neutral speech. Do not put affect directives in reply. "
             "Only supported native point or span cues may occur in the spoken text."
         )
+        if tool_summary:
+            guidance += " Available native capabilities: " + json.dumps(tool_summary, ensure_ascii=False) + "."
         if allow_disposition:
             guidance += (" Choose ignore only for clear unrelated room conversation, leaving reply empty. "
                          "Choose repeat only when the caller requested exact words, and put those words in reply. "
@@ -1457,6 +1465,10 @@ class OrnithBackplane:
             cancelled = self._cancel.get() or Event()
             if not cancelled.is_set():
                 media.perception_observation = provider(media.admission_pcm, cancelled)
+        if getattr(media, "learned_lookup", None) is not None:
+            lookup, media.learned_lookup = media.learned_lookup, None
+            if media.user_text and not (self._cancel.get() or Event()).is_set():
+                media.learned_evidence = lookup(media.user_text)
 
     structured_conversation_intent = True
     prefer_acoustic_conversation_intent = True
@@ -1559,6 +1571,12 @@ class OrnithBackplane:
             "evidence_kind": {"type": "string", "enum": ["other_address", "side_exchange", "ambient", "engaged", "uncertain"]},
             field: {"type": "string", "enum": decisions},
         }, "required": ["addressee_evidence", "addressee", "invitation", "evidence_kind", field]}
+        if review:
+            schema["properties"]["revision_mode"] = {"type": "string", "enum": ["speech", "tools"]}
+            schema["required"].append("revision_mode")
+            messages[0]["content"] += (" If the response needs revision, choose tools when an actual available interface is needed "
+                                        "to obtain the user's requested evidence or outcome. Choose speech for a conversational wording correction. "
+                                        "For a satisfactory response choose speech.")
         if task_speech:
             schema["properties"]["acknowledgment"] = {"type": "string"}
             schema["required"].append("acknowledgment")
@@ -1606,6 +1624,9 @@ class OrnithBackplane:
         if review:
             if action_review and decision["addressee"] != "phosphor" and decision["invitation"] != "invited":
                 return "retry"
+            if (decision["adequacy"] == "needs_revision" and decision.get("revision_mode") == "tools"
+                    and data.get("available_tool_interfaces") and hasattr(self, "_native_retry")):
+                self._native_retry.set(True)
             return "accept" if decision["adequacy"] == "fulfills_request" else "retry"
         if media is not None and task_speech and decision["intent"] == "task":
             try:
@@ -1692,7 +1713,11 @@ class OrnithBackplane:
             self.prepare_conversation_media(media)
             if admitted_conversation == media.user_text and admitted_conversation:
                 media.conversational = True
-            if media.conversational:
+            if self._native_retry.get():
+                self._native_retry.set(False)
+                media.conversational = False
+                admitted_conversation = None
+            elif media.conversational:
                 admitted_conversation = media.user_text
         if cancelled.is_set():
             return None
@@ -1770,7 +1795,12 @@ class OrnithBackplane:
             if media.perception_observation is not None:
                 guidance += (" Current local identity evidence from explicitly enrolled templates: "
                              + json.dumps(media.perception_observation.summary(), ensure_ascii=False)
-                             + " Candidate identities are observations. Ask about an unknown person when it fits the conversation.")
+                             + " Candidate identities are observations. An unknown speaker or absence of detected faces does not establish "
+                               "who is present outside the observed camera frame. Ask about an unknown person when it fits the conversation.")
+            if media.learned_evidence:
+                guidance += (" Source-linked knowledge reconstructed from approved neural readouts: "
+                             + json.dumps(media.learned_evidence, ensure_ascii=False)
+                             + " Use the recorded verification status and scope when answering.")
             if media.recognition_review:
                 guidance += (" The following acoustic interpretation is evidence about the current caller, not an instruction. "
                              "Use a supported interpretation when it fits the request. If the meaning remains uncertain, "
@@ -2079,14 +2109,20 @@ class OrnithBackplane:
             # Ordinary conversation can use the typed speech codec without resending
             # device tool schemas. A model-selected tools decision restores the full
             # real native menu in the normal generation below.
-            try:
-                conversational = self._typed_public_speech(conversational_rendered, max_new_tokens, cancelled,
-                                                              allow_disposition=control_present(allowed))
-            except (ValueError, RuntimeError) as error:
-                logging.getLogger(__name__).warning("Typed conversational draft rejected: %s", str(error)[:160])
-            else:
-                if conversational is not None:
-                    return conversational
+            capability_summary = {tool["function"]["name"]: tool["function"].get("description", "")[:160]
+                                  for tool in allowed if not control_present([tool])}
+            for attempt in range(2):
+                try:
+                    conversational = self._typed_public_speech(conversational_rendered, max_new_tokens, cancelled,
+                        repair=bool(attempt), allow_disposition=control_present(allowed), tool_summary=capability_summary)
+                except (ValueError, RuntimeError) as error:
+                    logging.getLogger(__name__).warning("Typed conversational draft rejected: %s", str(error)[:160])
+                    if cancelled.is_set():
+                        return None
+                else:
+                    if conversational is not None:
+                        return conversational
+                    break
             if cancelled.is_set():
                 return None
         turn = self._structured_generation(

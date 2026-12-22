@@ -326,6 +326,8 @@ class DesktopDialogs:
         handle.add("Remember conversations", enabled)
         perception = toggle(prefs.get("perception_memory", False))
         handle.add("Remember enrolled people and observed scenes", perception)
+        neural = toggle(prefs.get("neural_memory", prefs.get("memory", False)))
+        handle.add("Learn compact model-bound memories during idle time", neural)
         handle.add("Dreaming power policy", policy)
         handle.add("Idle time before dreaming (seconds)", minutes)
         handle.add("Battery-aware mode pauses below 50% charge and resumes as charge recovers.")
@@ -358,8 +360,10 @@ class DesktopDialogs:
                     phase = "Consolidating" if snapshot["encoding_active"] else power.get("status", "Idle")
                     battery = power.get("battery_percent")
                     charge = f" · {battery:g}% battery" if battery is not None and not power.get("external_power") else ""
+                    learned = snapshot.get("learned_memory", {})
+                    suffix = (f'\n{learned.get("ready", 0)} learned readouts · {learned.get("pending", 0)} pending learning') if learned.get("available") else ""
                     status.set_text(f'{phase}{charge} · {snapshot["pending"]} pending · {snapshot["episodes"]} episodes\n'
-                                    f'{snapshot["active_facts"]} active facts · {snapshot["entities"]} linked entities')
+                                    f'{snapshot["active_facts"]} active facts · {snapshot["entities"]} linked entities' + suffix)
                 self.background(lambda: request_memory(self.root), report)
 
             handle.poll(3, refresh)
@@ -386,7 +390,7 @@ class DesktopDialogs:
         def save():
             changed = enabled.get_active() != prefs.get("memory", False)
             self.apply(save_preferences, self.root, {
-                "memory": enabled.get_active(), "perception_memory": perception.get_active(), "dream_power": policy.get_active_id(),
+                "memory": enabled.get_active(), "perception_memory": perception.get_active(), "neural_memory": neural.get_active(), "dream_power": policy.get_active_id(),
                 "idle_seconds": minutes.get_value_as_int(),
             }, restart=changed)
 

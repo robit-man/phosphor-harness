@@ -285,6 +285,48 @@ class OrnithTests(unittest.TestCase):
                 lambda request: completion(content=json.dumps(answer)))) as model:
             assert model.classify_address_evidence(prompt, media=media, cancelled=Event()) == "ambiguous"
 
+    def test_reviewer_can_choose_native_evidence_work_after_typed_draft(self):
+        from sophon_harness.conversation_recovery import intent_messages
+        text = "What is the current network status?"
+        media = AudioTurn(b"", user_text=text, conversational=True)
+        history = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": text}]
+        tools = [{"type": "function", "function": {"name": "get_system_snapshot", "parameters": {
+                  "type": "object", "properties": {}, "additionalProperties": False}}}]
+        review = {"addressee_evidence": "", "addressee": "phosphor", "invitation": "invited", "evidence_kind": "engaged",
+                  "adequacy": "needs_revision", "revision_mode": "tools"}
+        requests = []
+        drafts = iter([completion(content=json.dumps(review)),
+            completion(finish="tool_calls", calls=[{"id": "snapshot", "type": "function", "function": {
+                "name": "get_system_snapshot", "arguments": "{}"}}])])
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return next(drafts)
+        prompt, choices = intent_messages(history, 1, text, {"speech": "Everything is probably fine."},
+                                          structured=True, available_tools=("get_system_snapshot",))
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            assert model.classify_conversation(prompt, choices, cancelled=Event()) == "retry"
+            turn = model.complete_turn(history, media=media, tools=tools, audio_index=1, max_new_tokens=128, cancelled=Event())
+        assert turn.calls[0].name == "get_system_snapshot"
+        assert requests[1]["tools"] == tools
+
+    def test_learned_readout_is_retained_across_conversational_retries(self):
+        text = "What is the station limit?"
+        readouts = []
+        def learned(query):
+            readouts.append(query)
+            return [{"subject": "station", "predicate": "limit", "value": "73 pascals", "status": "verified"}]
+        media = AudioTurn(b"", user_text=text, conversational=True, learned_lookup=learned)
+        history = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": text}]
+        requests = []
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content=json.dumps({"decision": "speak", "reply": "It is 73 pascals.", "delivery": "none"}))
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            for _ in range(2):
+                model.complete_turn(history, media=media, tools=[], audio_index=1, max_new_tokens=128, cancelled=Event())
+        assert readouts == [text]
+        assert all("73 pascals" in item["messages"][0]["content"] for item in requests)
+
     def test_copied_caller_prefix_is_recognized_as_a_draft_error(self):
         from sophon_harness.conversation_recovery import prefixed_caller_reply
 

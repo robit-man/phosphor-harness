@@ -218,7 +218,9 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
         return last.get("phase") == "listening" and since >= idle_seconds
 
     def encode(_scope, packet, cancellation):
-        policy = ENCODING_POLICY
+        policy = ENCODING_POLICY + ("\nRetain concise, source-supported procedural facts when actual verified actions and outcomes "
+                                   "establish a reusable process. Preserve the exact evidence for each fact. "
+                                   "Do not infer completed work from assistant promises or treat an intended action as an observed effect.")
         if manual_profile(root).get("learn", True):
             policy += (
                 f"\nFor clear, explicit feedback directed to this assistant about its response style, "
@@ -296,5 +298,7 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
         admit=foreground_idle, physical_tokens=physical_tokens, power_budget=budget,
         legacy_archive=legacy_archive,
     )
+    from .neural_memory import start_idle_learning
+    start_idle_learning(root, memory, owner, budget, foreground_idle)
     atexit.register(memory.close)
     return memory

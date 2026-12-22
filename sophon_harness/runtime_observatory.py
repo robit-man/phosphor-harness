@@ -83,7 +83,7 @@ def event_packet(fields, timestamp=None):
         prefix = event.replace(".", "_")
         if prefix.startswith(("identity_", "perception_")):
             channel = "IDENTITY"
-        elif prefix.startswith(("memory_", "episodic_", "dreaming_", "personality_")):
+        elif prefix.startswith(("memory_", "episodic_", "dreaming_", "personality_", "neural_")):
             channel = "MEMORY"
         elif prefix.startswith(("voice_model_", "conversation_assessment_", "conversation_acknowledgment_", "conversation_style_review_", "backend_decode_", "backend_model_")):
             channel = "INFERENCE"

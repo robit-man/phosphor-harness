@@ -50,6 +50,11 @@ RUNTIME_ACTIVITY_TOOL = {"type": "function", "function": {
         "window_seconds": {"type": "integer", "minimum": 1, "maximum": 86400}}, "additionalProperties": False},
 }}
 
+NEURAL_MEMORY_TOOL = {"type": "function", "function": {"name": "recall_learned_memory",
+    "description": "Read a uniquely scoped, source-linked fact or procedure detail from independently qualified neural readouts. The returned verification status and source are retained.",
+    "parameters": {"type": "object", "properties": {"query": {"type": "string", "maxLength": 500}},
+                   "required": ["query"], "additionalProperties": False}}}
+
 PERCEPTION_TOOLS = [
     {"type": "function", "function": {"name": "get_identity_context",
         "description": "Read current candidate face and active speaker identities, unknown faces and observation time.",
@@ -74,20 +79,20 @@ CORE_TOOLS = (
     "shell", "tool_search", "get_current_time", "get_user_location", "get_system_snapshot", "peripheral_inventory",
     "safe_math_eval", "scan_wifi_networks", "get_news_headlines", "web_search", "web_fetch", "request_camera_view",
     "browser_interact", "scan_bluetooth_devices", FOLLOW_LINK,
-    THINKING_TOOL, "computer", "desktop_controls", "workspace_file", "file_locations", TURN_AUDIO_OBSERVATION, "get_memory_activity", "get_runtime_activity", "get_identity_context", "remember_person", "recall_perception", "forget_person",
+    THINKING_TOOL, "computer", "desktop_controls", "workspace_file", "file_locations", TURN_AUDIO_OBSERVATION, "get_memory_activity", "get_runtime_activity", "get_identity_context", "remember_person", "recall_perception", "forget_person", "recall_learned_memory",
 )
 # Native Prism has expensive audio-prefill and host expert decode. Keep the common
 # direct capabilities visible; the typed discovery gateway exposes the full catalog.
 PRISM_CORE_TOOLS = (
     "shell", "tool_search", "get_current_time", "get_user_location", "safe_math_eval",
-    "web_search", "web_fetch", "browser_interact", "computer", "request_camera_view", "get_memory_activity", "get_runtime_activity", "get_identity_context", "remember_person", "recall_perception", "forget_person",
+    "web_search", "web_fetch", "browser_interact", "computer", "request_camera_view", "get_memory_activity", "get_runtime_activity", "get_identity_context", "remember_person", "recall_perception", "forget_person", "recall_learned_memory",
 )
 # None leaves native tool use unbounded: a turn ends when the model answers or is cancelled.
 VOICE_TOOL_ROUNDS = None
 FILE_TOOL_ROUNDS = None
 REPEATABLE_READS = frozenset({
     "get_current_time", "get_system_snapshot", "get_user_location", "get_portal_capabilities",
-    "safe_math_eval", "memory_read", "memory_search", "episodic_search", "get_memory_activity", "get_runtime_activity", "get_identity_context", "recall_perception", "document_search", "session_search",
+    "safe_math_eval", "memory_read", "memory_search", "episodic_search", "get_memory_activity", "get_runtime_activity", "get_identity_context", "recall_perception", "recall_learned_memory", "document_search", "session_search",
     "tool_search", "web_search", "web_fetch", "get_news_headlines", "peripheral_inventory", "scan_wifi_networks",
     "scan_bluetooth_devices",
 })
@@ -499,6 +504,12 @@ class PortalTools:
                 "status": "interrupted" if cancelled.is_set() else "ok"})
 
     def _available_definitions(self, resources, families, *, visual_session):
+        from .neural_memory import NeuralMemory
+        neural = NeuralMemory(self.perception_root)
+        if neural.status().get("ready"):
+            self._definitions["recall_learned_memory"] = NEURAL_MEMORY_TOOL
+        else:
+            self._definitions.pop("recall_learned_memory", None)
         perception = self._perception_memory()
         for definition in PERCEPTION_TOOLS:
             name = definition["function"]["name"]
@@ -695,6 +706,9 @@ class PortalTools:
     def invoke(self, name: str, arguments: dict, *, browser_receipt=None, visible_catalog=None) -> dict:
         if name not in self._definitions:
             return {"ok": False, "error": "unknown_tool"}
+        if name == "recall_learned_memory":
+            from .neural_memory import NeuralMemory
+            return {"ok": True, "results": NeuralMemory(self.perception_root).recall(arguments["query"])}
         if name in {"recall_perception", "forget_person"}:
             perception = self._perception_memory()
             if perception is None:
@@ -716,6 +730,8 @@ class PortalTools:
             result = {"ok": True, "window_seconds": seconds, "current_state": read_json(self.perception_root / "state/voice-activity.json", {}),
                       "events": selected, "total_events": len(events)}
             if channel in (None, "MEMORY"):
+                from .neural_memory import NeuralMemory
+                result["learned_memory"] = NeuralMemory(self.perception_root).status()
                 try:
                     memory = self.memory_status()
                     result["memory"] = {key: memory[key] for key in ("enabled", "encoding_active", "pending", "episodes",
@@ -725,7 +741,8 @@ class PortalTools:
             return result
         if name == "get_memory_activity":
             try:
-                return self.memory_status()
+                from .neural_memory import NeuralMemory
+                return {**self.memory_status(), "learned_memory": NeuralMemory(self.perception_root).status()}
             except (httpx.HTTPError, ValueError):
                 return {"ok": False, "error": "memory_status_unavailable", "message": "The local memory status could not be read."}
         if name == "get_news_headlines":
@@ -938,6 +955,15 @@ class PortalTools:
         resources, families, directory, observations = self.current_resources()
         definitions = self._available_definitions(resources, families, visual_session=observe is not None)
         names = {item["function"]["name"] for item in definitions}
+        if media is not None and observations.get("memory_state"):
+            media.runtime_state = {"memory": observations["memory_state"]}
+        if "recall_learned_memory" in names and media is not None:
+            from .neural_memory import NeuralMemory
+            neural = NeuralMemory(self.perception_root)
+            if hasattr(media, "learned_lookup"):
+                media.learned_lookup = neural.recall
+            elif reference:
+                media.learned_evidence = neural.recall(getattr(media, "transcript_evidence", ""))
         if "get_identity_context" in names and media is not None:
             def observe_identity(pcm, cancel):
                 return self._observe_perception(pcm, bool(resources.get("camera")), cancel)
@@ -964,6 +990,8 @@ class PortalTools:
                 observed = getattr(media, "perception_observation", None)
                 if observed is not None:
                     context += " Current perception evidence: " + json.dumps(observed.summary(), ensure_ascii=False)
+            if getattr(media, "learned_evidence", None):
+                context += " Source-linked learned readouts: " + json.dumps(media.learned_evidence, ensure_ascii=False)
             if context:
                 messages = [{**system, "content": f"{system['content']}\n\n{context}"}, *history]
         if hasattr(media, "audio_observation"):

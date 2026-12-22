@@ -307,7 +307,8 @@ cp "$here"/sophon_harness/*.py "$here/sophon_harness/observatory-icon.png" "$cod
 mkdir -p "$code/sophon_harness/voice_presets"
 cp "$here"/sophon_harness/voice_presets/*.safetensors "$code/sophon_harness/voice_presets/"
 cp "$here/scripts/supervise_service.sh" "$here/scripts/run_service.sh" "$here/scripts/context_size.py" "$here/scripts/performance_profile.py" "$here/scripts/benchmark_backplane.py" "$here/scripts/run_prism_backend.py" "$here/scripts/prism_acoustic_reference.py" \
-    "$here/scripts/fetch_phosphor.py" "$here/scripts/jetson_runtime.py" "$here/scripts/phosphor-weights.sha256" "$code/scripts/"
+    "$here/scripts/fetch_phosphor.py" "$here/scripts/jetson_runtime.py" "$here/scripts/prepare_neural_commits.py" \
+    "$here/scripts/neural_commit_worker.py" "$here/scripts/phosphor-weights.sha256" "$code/scripts/"
 cp "$here/ornith-profile.example.json" "$code/"
 profile=$(realpath "${profile:-$code/ornith-profile.example.json}")
 [[ -f "$profile" ]] || fail "profile file is missing"
@@ -537,6 +538,12 @@ if [[ -z "$llama" ]]; then
     fi
 fi
 llama=$(command -v "$llama") || fail "llama-server is missing"
+# Compile a CPU-only activation reader against the exact installed native GGUF runtime.
+if ! PYTHONPATH="$code:$sources/neural_commits/src:$sources/neural_commits_bridge/src" "$voice_python" \
+        "$code/scripts/prepare_neural_commits.py" --root "$root" --sources "$sources" --llama "$llama" \
+        --model "$weights/backplane/model-q4_k_m.gguf" --voice-python "$voice_python"; then
+    echo "Neural Commits native learning is unavailable on this runtime; normal episodic memory remains available." >&2
+fi
 if [[ "$prepare" == yes ]]; then
     printf 'Phosphor is prepared at %s\n' "$root"
     exit 0

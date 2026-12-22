@@ -38,7 +38,19 @@ class EpisodeRecorder:
         for message in messages[1:]:
             if message["role"] == "tool":
                 receipt = json.loads(message["content"])
-                receipts.append({"name": message["name"], "ok": receipt.get("status") == "ok"})
+                entry = {"name": message["name"], "ok": receipt.get("status") == "ok"}
+                result = receipt.get("data")
+                if isinstance(result, dict):
+                    # Keep the executor's source/verification evidence and
+                    # compact verified effects, rather than raw output or secrets.
+                    if message["name"] == "get_system_snapshot":
+                        evidence = result
+                    else:
+                        evidence = {key: result[key] for key in ("executor_receipt", "mutation_receipt", "verification_receipt",
+                                    "source_receipt", "task_evidence", "verified_effect", "action", "exit_code") if key in result}
+                    if evidence and len(json.dumps(evidence, ensure_ascii=False)) <= 4000:
+                        entry["evidence"] = evidence
+                receipts.append(entry)
         if not transcript.strip():
             return
         try:
