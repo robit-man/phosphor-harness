@@ -32,7 +32,21 @@ def runtime_root(destination, pins):
     return destination
 
 
-def fetch_one(destination, name, spec):
+def cached_revision(name, spec, roots, target):
+    for root in roots:
+        candidate = root / name
+        if not candidate.is_dir() or candidate.resolve() == target.resolve():
+            continue
+        try:
+            if (git("-C", candidate, "rev-parse", "HEAD") == spec["commit"]
+                    and git("-C", candidate, "remote", "get-url", "origin") == spec["repository"]):
+                return candidate
+        except (subprocess.SubprocessError, OSError):
+            continue
+    return None
+
+
+def fetch_one(destination, name, spec, cache_roots=()):
     target = destination / name
     revision = spec["commit"]
     if not target.exists():
@@ -48,19 +62,28 @@ def fetch_one(destination, name, spec):
             raise SystemExit(f"{target} already contains work at a different revision")
         if git("-C", target, "remote", "get-url", "origin") != spec["repository"]:
             raise SystemExit(f"{target} has an unexpected upstream")
-        git("-C", target, "fetch", "--quiet", "--depth=1", "origin", revision,
-            timeout=60 if spec.get("optional") else None)
+        cached = cached_revision(name, spec, cache_roots, target)
+        if cached is not None:
+            try:
+                # Import committed Git objects only. A previous runtime checkout
+                # may be in use, so leave its working tree and origin intact.
+                git("-C", target, "fetch", "--quiet", "--depth=1", cached, revision, timeout=60)
+            except (subprocess.SubprocessError, OSError):
+                cached = None
+        if cached is None:
+            git("-C", target, "fetch", "--quiet", "--depth=1", "origin", revision,
+                timeout=60 if spec.get("optional") else None)
         git("-C", target, "checkout", "--quiet", "--detach", revision)
     if git("-C", target, "rev-parse", "HEAD") != revision:
         raise SystemExit(f"{target} failed revision verification")
     print(f"{name} {revision}")
 
 
-def fetch(destination, pins):
+def fetch(destination, pins, cache_roots=()):
     destination.mkdir(parents=True, exist_ok=True)
     for name, spec in pins.items():
         try:
-            fetch_one(destination, name, spec)
+            fetch_one(destination, name, spec, cache_roots)
         except (subprocess.SubprocessError, OSError, SystemExit) as error:
             if not spec.get("optional"):
                 raise
@@ -77,8 +100,9 @@ def main():
             if "repository" in spec}
     if args.runtime_root:
         destination = runtime_root(args.destination, pins)
+        cache_roots = [args.destination, *sorted(args.destination.parent.glob(f"{args.destination.name}-*"))]
         with redirect_stdout(sys.stderr):
-            fetch(destination, pins)
+            fetch(destination, pins, cache_roots)
         print(destination.resolve())
     else:
         fetch(args.destination, pins)
