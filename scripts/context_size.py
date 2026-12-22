@@ -288,7 +288,9 @@ def neural_sleep_seconds(host_free, model, tokens, placement):
         base = model.projector + max(2_048 * MIB, (model.weights - model.projector) // 2) + 768 * MIB
         multiplier = 2
     remaining = host_free - base - tokens * model.kv_per_token * multiplier
-    learning_reserve = model.weights - model.projector + 2_048 * MIB
+    # Perception encoders and acoustic workspaces are initialized after the
+    # backplane plan. Allow their modest additional resident working set.
+    learning_reserve = model.weights - model.projector + 3_072 * MIB
     return 60 if remaining < learning_reserve else 0
 
 

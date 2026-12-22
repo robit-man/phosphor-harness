@@ -290,7 +290,7 @@ def start_idle_learning(root, memory_service, owner, budget, foreground_idle, *,
     import os
     import subprocess
     from threading import Event, Thread
-    from scripts.context_size import available_host_bytes
+    from scripts.context_size import HOST_MEMORY_RESERVE, MIB, available_host_bytes
 
     memory = NeuralMemory(root)
     if not memory.config:
@@ -363,7 +363,7 @@ def start_idle_learning(root, memory_service, owner, budget, foreground_idle, *,
                             try:
                                 while process.poll() is None:
                                     if (stop.wait(.25) or not foreground_idle() or budget.should_suspend()
-                                            or available_host_bytes(Path("/proc/meminfo")) < 900 * 1024**2):
+                                            or available_host_bytes(Path("/proc/meminfo")) < HOST_MEMORY_RESERVE + 512 * MIB):
                                         interrupted = True
                                         break
                             finally:
