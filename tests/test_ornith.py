@@ -32,9 +32,10 @@ class OrnithTests(unittest.TestCase):
         from sophon_harness.conversation_recovery import intent_messages
 
         requests = []
+        drafts = iter([{"decision": "addressed"}, {"decision": "respond"}, {"reply": "Good morning to you."}])
         def handler(request):
             requests.append(json.loads(request.content))
-            return completion(content=json.dumps({"decision": "respond", "reply": "Good morning to you."}))
+            return completion(content=json.dumps(next(drafts)))
 
         history = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": ""}]
         prompt, choices = intent_messages(history, 1, "Good morning.", structured=True, task_speech=True)
@@ -44,8 +45,9 @@ class OrnithTests(unittest.TestCase):
                 result = model.classify_conversation_audio(prompt, choices, media=AudioTurn(pcm, user_text="Good morning.", admission_pcm=pcm, reference_transcript="Good morning."),
                                                            cancelled=Event())
         self.assertEqual(result, "respond")
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0]["max_tokens"], 192)
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[0]["max_tokens"], 24)
+        self.assertEqual(requests[2]["max_tokens"], 192)
         self.assertFalse(requests[0]["chat_template_kwargs"]["enable_thinking"])
         self.assertEqual(json.loads(requests[0]["messages"][-1]["content"])["heard_words"], "Good morning.")
 

@@ -1830,53 +1830,59 @@ class OrnithBackplane:
             evidence["heard_words"] = primary
             if reference_transcript and media.user_text != reference_transcript:
                 evidence["generative_acoustic_hypothesis"] = media.user_text
-            decisions = ["respond", "review"] + (["task"] if "task" in choices else [])
-            schema = {"type": "object", "additionalProperties": False, "properties": {
-                "decision": {"type": "string", "enum": decisions}, "reply": {"type": "string"},
-            }, "required": ["decision", "reply"]}
-            if observation := getattr(media, "audio_observation", None):
-                evidence["acoustic_observation"] = observation
-            instructions = (
-                "You are taking part in a spoken conversation. Interpret the actual recognized speech and recent dialogue. "
-                "Heard words come from the dedicated speech recognizer when available. The separately supplied generative "
-                "acoustic hypothesis can contain repeated or extrapolated words. Use the dedicated recognition for what "
-                "was heard and consult the alternative for ambiguous names, commands or materially uncertain details. "
-                "A clear complete question in heard words can be answered directly even when the alternative contains "
-                "additional unsupported language. "
-                "A clear question, greeting, or ordinary conversational remark invites a natural reply unless there is "
-                "positive evidence of another addressee. A wake word is unnecessary. Choose respond and write the actual "
-                "brief words to say. Answer or react directly and finish the thought without generic offers of help or "
-                "invitations for more work. Choose task for a clear addressed request needing device actions, tools, "
-                "current external evidence, or verification; do not guess properties of the current device or external "
-                "world that require inspection. Reply may be a short natural acknowledgment of work yet to begin. "
-                "Choose review if speech appears addressed to somebody else, the dedicated transcript is unclear, "
-                "there is a material ambiguity in a referenced object or goal, the caller asks for exact quoted words, "
-                "or further acoustic interpretation is "
-                "needed. Leave reply empty for review. Do not claim to have performed an action. Match the speaking "
-                "preferences. Return JSON."
-            )
+            def choose(name, instruction, values):
+                schema = {"type": "object", "additionalProperties": False, "properties": {
+                    "decision": {"type": "string", "enum": values},
+                }, "required": ["decision"]}
+                result = self._chat([{"role": "system", "content": instruction + " Return JSON."},
+                                     {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)}],
+                                    max_tokens=24, chat_template_kwargs={"enable_thinking": False},
+                                    response_format={"type": "json_schema", "json_schema": {
+                                        "name": name, "strict": True, "schema": schema}})
+                return _arguments(result.get("content")).get("decision")
+
             try:
-                response = self._chat([
-                    {"role": "system", "content": instructions},
-                    {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)},
-                ], max_tokens=192, chat_template_kwargs={"enable_thinking": False},
-                    response_format={"type": "json_schema", "json_schema": {
-                        "name": "acoustic_admission", "strict": True, "schema": schema}})
-                answer = _arguments(response.get("content"))
-                decision, reply = answer.get("decision"), answer.get("reply")
-                if not cancelled.is_set() and decision in choices and isinstance(reply, str):
-                    if decision == "respond" and reply.strip():
-                        media.admitted_public_reply = _spoken_turn(NativeAssistantTurn(reply, ())).text
+                addressee = choose("acoustic_addressee", (
+                    "Identify the addressee of the actual heard words, independently of the question or request. "
+                    "The conversational participant is Phosphor. Speech explicitly addressing a different person, "
+                    "for example by their name or a demonstrated side conversation, is elsewhere. A normal question, "
+                    "greeting or conversational remark with no evidence of a different addressee may be addressed to "
+                    "Phosphor without a wake word. Use uncertain only when the addressee is genuinely unclear."
+                ), ["addressed", "elsewhere", "uncertain"])
+                if addressee == "addressed" and not cancelled.is_set():
+                    options = ["respond", "review"] + (["task"] if "task" in choices else [])
+                    decision = choose("acoustic_admission", (
+                        "Classify the actual caller utterance. TASK means device inspection, a real action, external "
+                        "current information or tool verification. RESPOND means ordinary conversation, a known fact "
+                        "or creative expression. REVIEW means material ambiguity or a request for verbatim repetition. "
+                        "Use heard_words as the primary speech recognition and the generative acoustic hypothesis only "
+                        "as evidence of genuinely ambiguous details. "
+                    ), options)
+                    if decision == "task" and not cancelled.is_set():
                         if reference_transcript:
                             media.user_text = reference_transcript
-                        self._admitted_conversation.set(media.user_text)
                         media.request_complete = True
-                        return decision
-                    if decision == "task":
-                        if reference_transcript:
-                            media.user_text = reference_transcript
-                        media.request_complete = True
-                        return decision, reply.strip()
+                        return "task"
+                    if decision == "respond" and not cancelled.is_set():
+                        reply_schema = {"type": "object", "additionalProperties": False,
+                                        "properties": {"reply": {"type": "string"}}, "required": ["reply"]}
+                        instructions = ("Respond to the caller naturally, usually in one or two conversational sentences. "
+                                        "Use a longer answer when they ask for one. Finish the thought without soliciting work, "
+                                        "generic invitations or claims of completed actions. " + evidence.get("speaking_preferences", ""))
+                        recent = evidence.get("recent_conversation", [])
+                        message = self._chat([{"role": "system", "content": instructions}, *recent,
+                                              {"role": "user", "content": primary}], max_tokens=192,
+                                             chat_template_kwargs={"enable_thinking": False},
+                                             response_format={"type": "json_schema", "json_schema": {
+                                                 "name": "acoustic_public_reply", "strict": True, "schema": reply_schema}})
+                        reply = _arguments(message.get("content")).get("reply")
+                        if isinstance(reply, str) and reply.strip() and not cancelled.is_set():
+                            media.admitted_public_reply = _spoken_turn(NativeAssistantTurn(reply, ())).text
+                            if reference_transcript:
+                                media.user_text = reference_transcript
+                            self._admitted_conversation.set(media.user_text)
+                            media.request_complete = True
+                            return "respond"
             except (ValueError, RuntimeError, httpx.HTTPError):
                 pass
         system, user = messages
