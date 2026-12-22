@@ -432,6 +432,47 @@ def event_intervals(events):
     return intervals
 
 
+def activity_context(root, seconds=600):
+    """Compact observed state and recent completed work for the next conversation."""
+    from .control import read_json
+
+    now = time.time()
+    events = read_events(root, seconds=seconds)
+    try:
+        phase = read_json(root / "state/voice-activity.json", {}).get("phase", "unavailable")
+    except (OSError, ValueError, AttributeError):
+        phase = "unavailable"
+    intervals = event_intervals(events)
+    fields = ("channel", "event", "stage", "name", "status", "decision", "reason", "face_count",
+              "speaker_count", "episodes", "facts", "pending", "completion_tokens")
+
+    def describe(interval):
+        packet = interval["packet"]
+        info = {key: packet[key] for key in fields if key in packet}
+        end = interval["end"]
+        info["started_seconds_ago"] = round(max(0, now - interval["start"]), 1)
+        if end is not None:
+            info["ended_seconds_ago"] = round(max(0, now - end), 1)
+        return info
+
+    completed = {}
+    for interval in sorted((item for item in intervals if item["end"] is not None), key=lambda item: item["end"]):
+        completed[interval["channel"]] = describe(interval)
+    # Instantaneous receipts also describe real work, even if there was no
+    # paired activity-start packet. Keep the latest outcome per channel.
+    for packet in events:
+        if packet.get("phase") == "start" or not (packet.get("status") or packet.get("phase") == "end"):
+            continue
+        channel = packet["channel"]
+        age = round(max(0, now - packet["time"]), 1)
+        if age < completed.get(channel, {}).get("ended_seconds_ago", float("inf")):
+            completed[channel] = {**{key: packet[key] for key in fields if key in packet}, "ended_seconds_ago": age}
+    open_intervals = sorted((item for item in intervals if item["end"] is None), key=lambda item: item["start"], reverse=True)
+    return {"voice_phase": phase, "observation_window_seconds": seconds,
+            "latest_completed_by_channel": list(completed.values()),
+            "open_in_observed_trace": [describe(item) for item in open_intervals[:6]]}
+
+
 def cpu_counters():
     try:
         fields = Path("/proc/stat").read_text().splitlines()[0].split()[1:9]

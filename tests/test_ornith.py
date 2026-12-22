@@ -293,7 +293,7 @@ class OrnithTests(unittest.TestCase):
         tools = [{"type": "function", "function": {"name": "get_system_snapshot", "parameters": {
                   "type": "object", "properties": {}, "additionalProperties": False}}}]
         review = {"addressee_evidence": "", "addressee": "phosphor", "invitation": "invited", "evidence_kind": "engaged",
-                  "adequacy": "needs_revision", "revision_mode": "tools"}
+                  "adequacy": "needs_revision", "revision_mode": "tools", "revision_reason": "Inspect the current measured device state."}
         requests = []
         drafts = iter([completion(content=json.dumps(review)),
             completion(finish="tool_calls", calls=[{"id": "snapshot", "type": "function", "function": {
@@ -308,6 +308,7 @@ class OrnithTests(unittest.TestCase):
             turn = model.complete_turn(history, media=media, tools=tools, audio_index=1, max_new_tokens=128, cancelled=Event())
         assert turn.calls[0].name == "get_system_snapshot"
         assert requests[1]["tools"] == tools
+        assert "Inspect the current measured device state." in requests[1]["messages"][0]["content"]
 
     def test_learned_readout_is_retained_across_conversational_retries(self):
         text = "What is the station limit?"

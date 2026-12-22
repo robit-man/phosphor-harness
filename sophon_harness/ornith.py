@@ -692,6 +692,7 @@ class OrnithBackplane:
         self._timing = ContextVar("ornith_timing", default=None)
         self._admitted_conversation = ContextVar("ornith_admitted_conversation", default=None)
         self._native_retry = ContextVar("ornith_native_retry", default=False)
+        self._review_feedback = ContextVar("ornith_review_feedback", default=None)
 
     def __enter__(self):
         return self
@@ -709,6 +710,7 @@ class OrnithBackplane:
         timing_token = self._timing.set(timing)
         admitted_token = self._admitted_conversation.set(None)
         native_retry_token = self._native_retry.set(False)
+        review_feedback_token = self._review_feedback.set(None)
         try:
             yield
         finally:
@@ -718,6 +720,7 @@ class OrnithBackplane:
             self._timing.reset(timing_token)
             self._admitted_conversation.reset(admitted_token)
             self._native_retry.reset(native_retry_token)
+            self._review_feedback.reset(review_feedback_token)
 
     @staticmethod
     async def _wait_connection(awaitable, cancelled):
@@ -1573,10 +1576,12 @@ class OrnithBackplane:
         }, "required": ["addressee_evidence", "addressee", "invitation", "evidence_kind", field]}
         if review:
             schema["properties"]["revision_mode"] = {"type": "string", "enum": ["speech", "tools"]}
-            schema["required"].append("revision_mode")
+            schema["properties"]["revision_reason"] = {"type": "string"}
+            schema["required"].extend(["revision_mode", "revision_reason"])
             messages[0]["content"] += (" If the response needs revision, choose tools when an actual available interface is needed "
                                         "to obtain the user's requested evidence or outcome. Choose speech for a conversational wording correction. "
-                                        "For a satisfactory response choose speech.")
+                                        "Describe the specific missing evidence or wording problem in a brief revision_reason. "
+                                        "For a satisfactory response choose speech and an empty revision_reason.")
         if task_speech:
             schema["properties"]["acknowledgment"] = {"type": "string"}
             schema["required"].append("acknowledgment")
@@ -1624,6 +1629,9 @@ class OrnithBackplane:
         if review:
             if action_review and decision["addressee"] != "phosphor" and decision["invitation"] != "invited":
                 return "retry"
+            if hasattr(self, "_review_feedback"):
+                reason = decision.get("revision_reason", "").strip()[:300] if decision["adequacy"] == "needs_revision" else ""
+                self._review_feedback.set(reason if reason and not contains_prompt_echo(reason, instructions) else None)
             if (decision["adequacy"] == "needs_revision" and decision.get("revision_mode") == "tools"
                     and data.get("available_tool_interfaces") and hasattr(self, "_native_retry")):
                 self._native_retry.set(True)
@@ -1751,6 +1759,12 @@ class OrnithBackplane:
             else:
                 message.pop("tool_calls", None)
             rendered.append(message)
+        feedback_context = getattr(self, "_review_feedback", None)
+        if feedback_context is not None and (feedback := feedback_context.get()):
+            feedback_context.set(None)
+            rendered = _system_instruction(rendered, "The preceding model draft did not meet the current request. "
+                                           "Address the specific review feedback using the observed evidence and actual available capabilities: "
+                                           + json.dumps(feedback, ensure_ascii=False))
         current = current_turn(messages, audio_index)
         rounds = [entry["tool_calls"] for entry in current if entry.get("tool_calls")]
         requests = [message["content"] for message in rendered if message["role"] == "user"]

@@ -26,6 +26,22 @@ def test_new_runtime_activity_is_retained_without_private_payload():
     assert event_packet({"event": None}) is None
 
 
+def test_conversation_activity_context_uses_completed_and_open_observations(tmp_path):
+    from sophon_harness.runtime_observatory import activity_context
+    from sophon_harness.voice_activity import publish_activity
+
+    publish_activity(tmp_path, "turn_committed")
+    publish_runtime_event(tmp_path, {"event": "memory_consolidation_started", "activity_id": "memory-a", "phase": "start"})
+    publish_runtime_event(tmp_path, {"event": "memory_consolidation_finished", "activity_id": "memory-a", "phase": "end", "status": "ok"})
+    publish_runtime_event(tmp_path, {"event": "voice_model_started", "request_id": "model-a", "stage": "native", "phase": "start"})
+    context = activity_context(tmp_path)
+    assert context["voice_phase"] == "thinking"
+    assert any(row["channel"] == "MEMORY" and row["status"] == "ok" and "ended_seconds_ago" in row
+               for row in context["latest_completed_by_channel"])
+    assert any(row["channel"] == "INFERENCE" and row["stage"] == "native" and "ended_seconds_ago" not in row
+               for row in context["open_in_observed_trace"])
+
+
 def test_scope_compresses_old_time_and_retires_recent_callouts():
     from sophon_harness.runtime_observatory import annotation_life, time_position
 

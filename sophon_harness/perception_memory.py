@@ -81,7 +81,10 @@ class Observation:
 
     def summary(self):
         return {"observed_at": self.captured_at, "face_status": self.face_status, "faces": self.face_evidence,
-                "voice": self.voice_evidence}
+                "observed_face_count": len(self.face_evidence) if self.face_status == "observed" else None,
+                "visual_coverage": "captured_frames" if self.face_status == "observed" else "unavailable",
+                "voice": self.voice_evidence, "voice_coverage": "current_utterance" if self.voice_evidence else "unavailable",
+                "room_occupancy": "unmeasured"}
 
     def identified_people(self):
         return list(dict.fromkeys(item["person_id"] for item in [*self.face_evidence, self.voice_evidence or {}]

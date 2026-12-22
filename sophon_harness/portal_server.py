@@ -429,6 +429,10 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
                 observations["memory_state"] = {"enabled": True, "consolidating": report["encoding_active"],
                     "pending": device.get("pending", 0), "episodes": device.get("episodes", 0),
                     "last_error": report.get("last_encoding_error"), "idle_policy": report["idle_power"].get("status")}
+                history = getattr(memory, "consolidation_history", None)
+                if callable(history) and (recent := history()):
+                    observations["memory_state"]["latest_completed_consolidation"] = {
+                        key: recent[0][key] for key in ("encoded_at", "elapsed_s") if key in recent[0]}
             except (OSError, ValueError, KeyError, TypeError):
                 observations["memory_state"] = {"status": "unavailable"}
         else:

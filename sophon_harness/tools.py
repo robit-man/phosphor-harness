@@ -955,8 +955,14 @@ class PortalTools:
         resources, families, directory, observations = self.current_resources()
         definitions = self._available_definitions(resources, families, visual_session=observe is not None)
         names = {item["function"]["name"] for item in definitions}
-        if media is not None and observations.get("memory_state"):
-            media.runtime_state = {"memory": observations["memory_state"]}
+        if media is not None:
+            from .runtime_observatory import activity_context
+            try:
+                observations["activity_state"] = activity_context(self.perception_root)
+            except (OSError, ValueError, TypeError):
+                observations["activity_state"] = {"status": "unavailable"}
+            media.runtime_state = {"activity": observations["activity_state"],
+                                   "memory": observations.get("memory_state", {"status": "unavailable"})}
         if "recall_learned_memory" in names and media is not None:
             from .neural_memory import NeuralMemory
             neural = NeuralMemory(self.perception_root)
