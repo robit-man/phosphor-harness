@@ -313,6 +313,19 @@ class OrnithTests(unittest.TestCase):
         assert requests[0]["max_tokens"] == 384
         assert requests[0]["response_format"]["json_schema"]["schema"]["properties"]["revision_reason"]["maxLength"] == 160
 
+    def test_reviewer_can_emit_a_specific_clarification_from_conflicting_evidence(self):
+        from sophon_harness.conversation_recovery import intent_messages
+        text = "Check the reading in the study."
+        history = [{"role":"system","content":"Speak naturally."},{"role":"user","content":text}]
+        question = "Which reading did you mean, the temperature or the meter?"
+        review = {"addressee_evidence":"","addressee":"phosphor","invitation":"invited","evidence_kind":"engaged",
+                  "adequacy":"needs_revision","revision_mode":"clarification","revision_reason":"More than one reading is available.",
+                  "clarifying_question":question}
+        prompt, choices = intent_messages(history,1,text,{"speech":"I found two readings."},structured=True)
+        with OrnithBackplane("http://127.0.0.1","ornith",transport=httpx.MockTransport(
+                lambda _request: completion(content=json.dumps(review)))) as model:
+            assert model.classify_conversation(prompt,choices,cancelled=Event()) == ("clarify",question)
+
     def test_learned_readout_is_retained_across_conversational_retries(self):
         text = "What is the station limit?"
         readouts = []

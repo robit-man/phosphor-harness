@@ -1589,12 +1589,17 @@ class OrnithBackplane:
         }, "required": ["addressee_evidence", "addressee", "invitation", "evidence_kind", field]}
         if review:
             schema["properties"]["addressee_evidence"]["maxLength"] = 160
-            schema["properties"]["revision_mode"] = {"type": "string", "enum": ["speech", "tools"]}
+            schema["properties"]["revision_mode"] = {"type": "string", "enum": ["speech", "tools", "clarification"]}
             schema["properties"]["revision_reason"] = {"type": "string", "maxLength": 160}
-            schema["required"].extend(["revision_mode", "revision_reason"])
+            schema["properties"]["clarifying_question"] = {"type": "string", "maxLength": 200}
+            schema["required"].extend(["revision_mode", "revision_reason", "clarifying_question"])
             messages[0]["content"] += (" If the response needs revision, choose tools when an actual available interface is needed "
                                         "to obtain the user's requested evidence or outcome. Choose speech for a conversational wording correction. "
                                         "Describe the specific missing evidence or wording problem in a brief revision_reason. "
+                                        "If actual observations conflict with a meaningful recognized term or leave the requested object "
+                                        "ambiguous after reasonable investigation, you may choose clarification and supply the specific "
+                                        "question for the addressed speaker. Do not ask the speaker to resolve ordinary tool use or a detail "
+                                        "already established by evidence. Leave clarifying_question empty for other decisions. "
                                         "For a satisfactory response choose speech and an empty revision_reason.")
         if task_speech:
             schema["properties"]["acknowledgment"] = {"type": "string"}
@@ -1655,6 +1660,10 @@ class OrnithBackplane:
             if (decision["adequacy"] == "needs_revision" and decision.get("revision_mode") == "tools"
                     and data.get("available_tool_interfaces") and hasattr(self, "_native_retry")):
                 self._native_retry.set(True)
+            if decision["adequacy"] == "needs_revision" and decision.get("revision_mode") == "clarification":
+                question = decision.get("clarifying_question", "").strip()
+                if question and not contains_prompt_echo(question, instructions):
+                    return "clarify", question
             return "accept" if decision["adequacy"] == "fulfills_request" else "retry"
         if media is not None and task_speech and (decision["intent"] == "task" or
                 (media.recognition_review or {}).get("interpretation") in {"uncertain", "supported_alternative"}):
