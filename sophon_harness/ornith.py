@@ -1744,7 +1744,7 @@ class OrnithBackplane:
         if cancelled.is_set() or not pcm:
             return None
         instructions = (
-            "Listen to the attached new utterance while Phosphor is already preparing a response. "
+            "Interpret the newly recognized utterance while Phosphor is already preparing a response. "
             "Choose background for noise, unrelated conversation, or speech addressed to another person. "
             "Choose interrupt for an unmistakable new request, correction, or cancellation directed at Phosphor. "
             "Choose continue only when the pending request is actually unfinished and the new words complete that same utterance. "
@@ -1757,24 +1757,36 @@ class OrnithBackplane:
         options = ("background", "interrupt", "check_in", "waiting", "uncertain")
         if previous_request and not request_complete and not task_active:
             options += ("continue",)
+        # Reuse the independent CPU recognizer when present. The resident
+        # audio-trained model remains the fallback, and the language model
+        # owns the interruption decision from the actual recognized words.
+        conditioned = _condition_recognition_pcm(pcm)
+        heard = self.reference.recognize(conditioned, cancelled) if self.reference is not None else None
+        if not heard and not cancelled.is_set():
+            try:
+                heard = self._recognize(pcm)["speech_transcript"]
+            except (NoIntelligibleSpeech, InvalidAcousticEvidence):
+                return None
+        if not heard or cancelled.is_set():
+            return None
         schema = {"type": "object", "additionalProperties": False, "properties": {
-            "heard": {"type": "string"}, "decision": {"type": "string", "enum": list(options)},
-        }, "required": ["heard", "decision"]}
+            "decision": {"type": "string", "enum": list(options)},
+        }, "required": ["decision"]}
         response = self._chat([
-            {"role": "system", "content": "First transcribe the actual words you hear in heard. " + instructions
-             + " Use the spoken words, the addressee, and the pending conversation to choose the decision. "
-               "A clear change of request directed to Phosphor is an interruption, even when it arrives before a reply. "
-               "Return the transcription and decision as JSON."},
-            {"role": "user", "content": [_audio_part(_condition_recognition_pcm(pcm)), {"type": "text", "text": json.dumps({
-                "pending_request": previous_request, "request_already_admitted": request_complete,
-                "task_active": task_active}, ensure_ascii=False)}]},
-        ], max_tokens=128, chat_template_kwargs={"enable_thinking": False},
+            {"role": "system", "content": instructions +
+             " Use the actual newly recognized words. A question or request explicitly to another person "
+             "is background. A clear change or cancellation addressed to Phosphor is an interruption, even "
+             "when it arrives before a reply. A new question following an addressed exchange can be directed "
+             "to Phosphor without repeating its name. Return JSON."},
+            {"role": "user", "content": json.dumps({"new_utterance": heard, "pending_request": previous_request,
+                "request_already_admitted": request_complete, "task_active": task_active}, ensure_ascii=False)},
+        ], max_tokens=24, chat_template_kwargs={"enable_thinking": False},
             response_format={"type": "json_schema", "json_schema": {
                 "name": "interruption_disposition", "strict": True, "schema": schema}})
-        answer = _arguments(response.get("content"))
-        if cancelled.is_set() or not isinstance(answer.get("heard"), str) or answer.get("decision") not in options:
+        decision = _arguments(response.get("content")).get("decision")
+        if cancelled.is_set() or decision not in options:
             return None
-        return answer["decision"]
+        return decision, heard
 
     def review_direct_acoustic_reply(self, caller, reply, tools, *, media, cancelled):
         if cancelled.is_set():

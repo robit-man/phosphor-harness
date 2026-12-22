@@ -310,3 +310,23 @@ class DuplexVoiceTests(unittest.TestCase):
         speech.more.set()
         self.play_until(loop, lambda: loop.player is not None)
         self.assertIn("first_non_silent_pcm", [event["event"] for event in events])
+
+
+def test_learned_duplex_activation_checks_the_encoder_qualification(tmp_path, monkeypatch):
+    import json
+    from sophon_harness.learned_duplex import load_turn_policy
+
+    root = tmp_path / "component"
+    root.mkdir()
+    monkeypatch.setenv("PHOSPHOR_DUPLEX_COMPONENT", str(root))
+    monkeypatch.setenv("PHOSPHOR_DUPLEX_UPSTREAM", str(tmp_path))
+    events = []
+    log = lambda **fields: events.append(fields)
+    assert load_turn_policy(log) is None
+    (root / "readout.json").write_text(json.dumps({"readout_sha256": "selected-head"}))
+    (root / "qualification.json").write_text(json.dumps({"checkpoint_sha256": "selected-head",
+        "encoder_sha256": "different-encoder", "gates": {"within_pause_false_release": True,
+        "backchannel_false_release": True, "handoff_teacher_retention": True}}))
+    (root / "encoder.json").write_text(json.dumps({"files": {"encoder.safetensors": {"sha256": "active-encoder"}}}))
+    assert load_turn_policy(log) is None
+    assert events[-1]["event"] == "duplex_turn_policy_unavailable"

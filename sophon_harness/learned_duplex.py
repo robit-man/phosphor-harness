@@ -38,6 +38,9 @@ def load_turn_policy(log):
         qualification = json.loads((root / 'qualification.json').read_text())
         if qualification['checkpoint_sha256'] != descriptor['readout_sha256'] or not all(qualification['gates'].get(name) is True for name in ('within_pause_false_release', 'backchannel_false_release', 'handoff_teacher_retention')):
             raise ValueError('learned duplex component has not passed its frozen acoustic gates')
+        encoder = json.loads((root / 'encoder.json').read_text())
+        if qualification.get('encoder_sha256') != encoder['files']['encoder.safetensors']['sha256']:
+            raise ValueError('duplex qualification refers to a different acoustic encoder')
         weights = root / 'encoder.safetensors'
         required = weights.stat().st_size * 3 + 512 * 1024**2
         if available_memory_bytes() < required:

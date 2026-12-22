@@ -366,6 +366,9 @@ class DuplexVoice:
                 return
             candidate.cancelled.set()
             decision = "uncertain"
+        heard = None
+        if isinstance(decision, tuple):
+            decision, heard = decision
         self.interruption = None
         old = self.turn
         if old is None or old.generation != candidate.generation:
@@ -376,7 +379,8 @@ class DuplexVoice:
             # Keep that already-understood reply unless the new request explicitly changes it.
             decision = "waiting"
         self.log(event="interruption_disposition", generation=candidate.generation,
-                 decision=decision or "uncertain", elapsed_s=round(time.monotonic()-candidate.started, 3))
+                 decision=decision or "uncertain", elapsed_s=round(time.monotonic()-candidate.started, 3),
+                 **({"transcript": heard} if self.log_voice_diagnostics and heard else {}))
         if decision in {"interrupt", "continue"}:
             self.session.speech_started()
             self._stop_player()

@@ -49,6 +49,27 @@ class OrnithTests(unittest.TestCase):
         self.assertFalse(requests[0]["chat_template_kwargs"]["enable_thinking"])
         self.assertTrue(any(part["type"] == "input_audio" for part in requests[0]["messages"][-1]["content"]))
 
+    def test_interruption_uses_independent_recognition_and_native_semantic_decision(self):
+        from types import SimpleNamespace
+
+        requests = []
+        pcm = bytes(3200)
+        reference = SimpleNamespace(recognize=lambda audio, cancelled: "Could you check the other item instead?",
+                                    close=lambda: None)
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content=json.dumps({"decision": "interrupt"}))
+
+        with OrnithBackplane("http://127.0.0.1", "ornith", reference=reference,
+                             transport=httpx.MockTransport(handler)) as model:
+            decision, heard = model.classify_interruption_audio(pcm, previous_request="Check the first item.",
+                                                                  task_active=True, cancelled=Event())
+        self.assertEqual((decision, heard), ("interrupt", "Could you check the other item instead?"))
+        self.assertEqual(len(requests), 1)
+        evidence = json.loads(requests[0]["messages"][-1]["content"])
+        self.assertEqual(evidence["new_utterance"], heard)
+        self.assertEqual(evidence["pending_request"], "Check the first item.")
+
     def test_shell_result_leads_with_actual_error_and_keeps_full_output_reference(self):
         from sophon_harness.ornith import _shell_context
 
