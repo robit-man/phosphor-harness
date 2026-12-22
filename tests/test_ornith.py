@@ -27,27 +27,29 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
-    def test_compact_acoustic_admission_uses_actual_audio_and_bounded_decision(self):
+    def test_compact_acoustic_admission_uses_actual_recognition_and_bounded_decision(self):
         from unittest.mock import patch
         from sophon_harness.conversation_recovery import intent_messages
 
         requests = []
+        drafts = iter([{"decision": "addressed"}, {"decision": "respond"}, {"reply": "Good morning to you."}])
         def handler(request):
             requests.append(json.loads(request.content))
-            return completion(content=json.dumps({"decision": "respond", "reply": "Good morning to you."}))
+            return completion(content=json.dumps(next(drafts)))
 
         history = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": ""}]
         prompt, choices = intent_messages(history, 1, "Good morning.", structured=True, task_speech=True)
         pcm = bytes(3200)
         with patch.dict("os.environ", {"PHOSPHOR_FAST_ACOUSTIC_ADMISSION": "1"}):
             with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
-                result = model.classify_conversation_audio(prompt, choices, media=AudioTurn(pcm, admission_pcm=pcm),
+                result = model.classify_conversation_audio(prompt, choices, media=AudioTurn(pcm, user_text="Good morning.", admission_pcm=pcm, reference_transcript="Good morning."),
                                                            cancelled=Event())
         self.assertEqual(result, "respond")
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0]["max_tokens"], 192)
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[0]["max_tokens"], 24)
+        self.assertEqual(requests[2]["max_tokens"], 192)
         self.assertFalse(requests[0]["chat_template_kwargs"]["enable_thinking"])
-        self.assertTrue(any(part["type"] == "input_audio" for part in requests[0]["messages"][-1]["content"]))
+        self.assertEqual(json.loads(requests[0]["messages"][-1]["content"])["heard_words"], "Good morning.")
 
     def test_interruption_uses_independent_recognition_and_native_semantic_decision(self):
         from types import SimpleNamespace
