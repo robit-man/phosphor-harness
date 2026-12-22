@@ -112,7 +112,7 @@ def event_packet(fields, timestamp=None):
     counts = {"generation", "episodes", "facts", "pending", "events", "entities", "vectors",
               "active_facts", "cpu_embeddings", "external_power", "battery_percent", "speaker_stream", "encoding_active",
               "seq", "before_seq", "through_seq", "spectrum", "mean", "dry", "terse", "cruel", "sultry", "expressive", "restart",
-              "prior_receipts", "completed_receipts", "retained_turns", "acoustic", "draft_review", "http_status"}
+              "prior_receipts", "completed_receipts", "retained_turns", "acoustic", "draft_review", "http_status", "thinking_enabled"}
     for key, value in fields.items():
         if (key not in packet and type(value) in (int, float, bool)
                 and isinstance(key, str) and len(key) <= 64 and key.isidentifier()

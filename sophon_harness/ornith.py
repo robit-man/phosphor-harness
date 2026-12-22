@@ -687,6 +687,8 @@ class OrnithBackplane:
         self.transport = transport
         configured_context = os.environ.get("PHOSPHOR_CONTEXT_TOKENS", "")
         self.context_window = int(configured_context) if configured_context.isdecimal() else None
+        configured_menu = os.environ.get("PHOSPHOR_TOOL_SCHEMA_BUDGET", "")
+        self.tool_schema_budget = int(configured_menu) if configured_menu.isdecimal() else 0
         self._cancel = ContextVar("ornith_cancel", default=None)
         self._progress = ContextVar("ornith_progress", default=None)
         self._diagnostics = ContextVar("ornith_diagnostics", default=None)
@@ -758,7 +760,7 @@ class OrnithBackplane:
             async with httpx.AsyncClient(base_url=self.client.base_url, timeout=self.client.timeout,
                                          trust_env=False, transport=self.transport) as client:
                 request = client.build_request("POST", "/v1/chat/completions", json={
-                    **payload, "stream": True, "timings_per_token": True,
+                    **payload, "stream": True, "stream_options": {"include_usage": True}, "timings_per_token": True,
                 })
                 response = await self._wait_connection(client.send(request, stream=True), cancelled)
                 try:
@@ -824,11 +826,17 @@ class OrnithBackplane:
                if item["role"] == "tool" and isinstance(item.get("content"), str)) > 9_000:
             messages = _compact_completed_turns(messages)
         full_tools = options.get("tools", ())
-        preferred_tools = tuple(dict.fromkeys([*preferred_tools, *recent_tool_names(messages)]))
+        preferred_tools = tuple(dict.fromkeys([CONTROL_NAME, "conversation_update", *preferred_tools, *recent_tool_names(messages)]))
         menu_notice = False
+
+        def tool_menu_limit(history, budget):
+            if self.tool_schema_budget:
+                return min(budget, estimated_prompt_tokens(history, ()) + self.tool_schema_budget)
+            return budget
 
         def resize_menu(history, budget, tools):
             nonlocal menu_notice
+            budget = tool_menu_limit(history, budget)
             fitted = fit_tool_menu(history, tools, budget, preferred=preferred_tools)
             if len(fitted) == len(tools):
                 return history, False
@@ -851,7 +859,8 @@ class OrnithBackplane:
             estimated = estimated_prompt_tokens(messages, full_tools)
             exact = (self._exact_text_prompt_tokens(messages, options)
                      if full_tools and estimated > budget else None)
-            if (exact if exact is not None else estimated) > budget:
+            if ((exact if exact is not None else estimated) > budget
+                    or estimated > tool_menu_limit(messages, budget)):
                 messages, _ = resize_menu(messages, budget, full_tools)
             while (exact is None or exact > budget) and estimated_prompt_tokens(messages, options.get("tools", ())) > budget:
                 compact = _compact_completed_turns(messages)
@@ -863,7 +872,7 @@ class OrnithBackplane:
                     break
                 messages = compact
             if menu_notice:
-                options["tools"] = fit_tool_menu(messages, full_tools, budget, preferred=preferred_tools)
+                options["tools"] = fit_tool_menu(messages, full_tools, tool_menu_limit(messages, budget), preferred=preferred_tools)
         try:
             while True:
                 payload = {
@@ -884,8 +893,15 @@ class OrnithBackplane:
                     "multimodal" if any(isinstance(item.get("content"), list)
                                         for item in payload["messages"]) else "native")
                 request_id = uuid4().hex if timing is not None else None
+                request_metrics = {
+                    "thinking_enabled": bool(payload.get("chat_template_kwargs", {}).get("enable_thinking")),
+                    "max_completion_tokens": max_tokens,
+                    "tool_count": len(payload.get("tools", ())),
+                }
+                if type(payload.get("reasoning_budget_tokens")) is int:
+                    request_metrics["reasoning_budget_tokens"] = payload["reasoning_budget_tokens"]
                 if timing is not None:
-                    timing(phase="start", request_id=request_id, stage=stage)
+                    timing(phase="start", request_id=request_id, stage=stage, **request_metrics)
                 response = None
                 try:
                     response = (self._stream_chat(payload, progress) if progress is not None else
@@ -894,13 +910,22 @@ class OrnithBackplane:
                     if timing is not None:
                         fields = {"phase": "end", "request_id": request_id, "stage": stage,
                                   "elapsed_s": round(time.monotonic() - started, 3),
-                                  "http_status": response.status_code if response is not None else None}
+                                  "http_status": response.status_code if response is not None else None,
+                                  **request_metrics}
                         if response is not None and response.is_success:
                             with suppress(ValueError, TypeError, AttributeError):
                                 body = response.json()
                                 usage = body.get("usage", {})
                                 fields.update({key: usage[key] for key in ("prompt_tokens", "completion_tokens")
-                                               if isinstance(usage.get(key), int)})
+                                               if type(usage.get(key)) is int})
+                                details = usage.get("completion_tokens_details") or {}
+                                if type(details.get("reasoning_tokens")) is int:
+                                    fields["reasoning_tokens"] = details["reasoning_tokens"]
+                                backend = body.get("timings") or {}
+                                for source, name in (("prompt_n", "prefill_tokens"), ("cache_n", "cached_tokens"),
+                                                     ("prompt_ms", "prefill_ms"), ("predicted_ms", "decode_ms")):
+                                    if type(backend.get(source)) in (int, float):
+                                        fields[name] = backend[source]
                         timing(**fields)
                 if not _context_rejected(response):
                     response.raise_for_status()

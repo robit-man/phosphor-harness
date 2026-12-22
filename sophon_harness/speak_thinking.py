@@ -73,8 +73,14 @@ class ProgressChatStream:
         self.parts = []
         self.calls = {}
         self.finish_reason = None
+        self.usage = {}
+        self.timings = {}
 
     def feed(self, frame):
+        if isinstance(frame.get("usage"), dict):
+            self.usage.update(frame["usage"])
+        if isinstance(frame.get("timings"), dict):
+            self.timings.update(frame["timings"])
         choices = frame.get("choices") or ()
         if not choices:
             return
@@ -105,7 +111,8 @@ class ProgressChatStream:
         message = {"role": "assistant", "content": "".join(self.parts) or None}
         if self.calls:
             message["tool_calls"] = [self.calls[index] for index in sorted(self.calls)]
-        return {"choices": [{"finish_reason": self.finish_reason, "message": message}]}
+        return {"choices": [{"finish_reason": self.finish_reason, "message": message}],
+                "usage": self.usage, "timings": self.timings}
 
 
 class LiveReasoningSpeech:

@@ -82,7 +82,8 @@ esac
 
 python=python3
 voice_python='' talker_python='' tools_python='' llama='' weights='' profile=''
-microphone='' speaker='' channels='' channel=0 gpu='' context=auto performance_profile=balanced
+microphone='' speaker='' channels='' channel=0 gpu='' context=auto performance_profile=''
+performance_profile_explicit=no
 overrides=no
 while (($#)); do
     case "$1" in
@@ -103,7 +104,7 @@ while (($#)); do
                 --llama-server) llama=$2 ;; --weights) weights=$2 ;; --profile) profile=$2 ;;
                 --camera-device) [[ ${#camera[@]} -gt 0 ]] || camera=(--camera); camera+=(--camera-device "$2") ;;
                 --context) context=$2 ;;
-                --performance-profile) performance_profile=$2 ;;
+                --performance-profile) performance_profile=$2; performance_profile_explicit=yes ;;
             esac
             shift ;;
         *) fail "unknown option $1. Run phosphor --help." ;;
@@ -160,7 +161,6 @@ if [[ "$context" != auto ]]; then
     [[ "$context" =~ ^[1-9][0-9]{3,6}$ ]] && ((context <= 1048576)) ||
         fail "provide auto or a context size from 1000 to 1048576 tokens"
 fi
-case "$performance_profile" in balanced|auto|accelerated) ;; *) fail "invalid performance profile: $performance_profile" ;; esac
 if [[ ${#jetson_args[@]} -gt 0 ]]; then
     gpu=${gpu:-$jetson_gpu}
     [[ "$gpu" == "$jetson_gpu" ]] || fail "select integrated Jetson CUDA device $jetson_gpu"
@@ -171,6 +171,26 @@ else
     read -r gpu capability <<< "$selected"
     export OMNI_CUDA_ARCHITECTURES=${capability/./}
 fi
+
+if [[ -z "$performance_profile" ]]; then
+    if [[ -r "$root/service.env" ]]; then
+        read -r saved_profile saved_explicit < <(bash -c 'source "$1"; printf "%s %s\n" "${performance_profile:-balanced}" "${performance_profile_explicit:-no}"' bash "$root/service.env")
+        if [[ "$saved_explicit" == yes || "$saved_profile" == accelerated || "$saved_profile" == auto ]]; then
+            performance_profile=$saved_profile
+            performance_profile_explicit=$saved_explicit
+        fi
+    fi
+    if [[ -z "$performance_profile" ]]; then
+        performance_profile=balanced
+        if (( ${#jetson_args[@]} == 0 )); then
+            capacity_mib=$(awk -F ', *' -v wanted="$gpu" '$1 == wanted {print int($2); exit}' <<< "$gpu_rows")
+            if [[ "$capacity_mib" =~ ^[0-9]+$ ]] && ((capacity_mib < 36864)); then
+                performance_profile=auto
+            fi
+        fi
+    fi
+fi
+case "$performance_profile" in balanced|auto|accelerated) ;; *) fail "invalid performance profile: $performance_profile" ;; esac
 
 use_broker=no
 if need docker; then
@@ -560,7 +580,7 @@ if [[ "$upgrade" == yes ]] &&
 fi
 mkdir -p "$unit_dir"
 generated=$(mktemp "$root/service.env.XXXXXX")
-for key in code sources state profile microphone speaker channels channel context gpu use_broker performance_profile \
+for key in code sources state profile microphone speaker channels channel context gpu use_broker performance_profile performance_profile_explicit \
     llama tools_python voice_python talker_python weights; do
     printf '%s=%q\n' "$key" "${!key}"
 done > "$generated"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import json
 import os
 from pathlib import Path
 import runpy
@@ -79,6 +80,28 @@ def follow_selected_voice(session_factory):
     return factory
 
 
+def release_idle_cuda_cache(empty_cache):
+    """Return unused allocator blocks after the final active synthesis session."""
+    from aiohttp import web
+
+    active = 0
+
+    @web.middleware
+    async def release(request, handler):
+        nonlocal active
+        if request.path not in {"/tts", "/voice"}:
+            return await handler(request)
+        active += 1
+        try:
+            return await handler(request)
+        finally:
+            active -= 1
+            if active == 0:
+                empty_cache()
+
+    return release
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True, help="Pinned Sophon Realtime source")
@@ -137,6 +160,22 @@ def main() -> None:
         gc.collect()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+        if not unified_memory:
+            # Speech and the multimodal backplane share discrete VRAM. Keep
+            # live model tensors resident but return unused synthesis blocks
+            # before the next acoustic request allocates projector scratch.
+            application = app_args[0] if app_args else app_kwargs["app"]
+
+            def release_cache():
+                reserved = torch.cuda.memory_reserved()
+                torch.cuda.empty_cache()
+                remaining = torch.cuda.memory_reserved()
+                if remaining < reserved:
+                    print(json.dumps({"event": "voice_cuda_cache_released",
+                                      "reserved_before_bytes": reserved, "reserved_after_bytes": remaining,
+                                      "allocated_bytes": torch.cuda.memory_allocated()}), flush=True)
+
+            application.middlewares.append(release_idle_cuda_cache(release_cache))
         app_kwargs["host"] = "127.0.0.1"
         if args.managed_prism_url:
             ready = profiles.advertise_prism(args.managed_prism_url)

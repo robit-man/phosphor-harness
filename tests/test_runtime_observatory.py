@@ -12,6 +12,8 @@ def test_native_recall_observatory_retains_bounded_provenance():
 def test_runtime_scope_records_measured_timing_without_private_content(tmp_path):
     publish_runtime_event(tmp_path, {"event": "voice_model_timing", "generation": 4, "stage": "native",
                                     "elapsed_s": 2.34, "prompt_tokens": 500, "completion_tokens": 24,
+                                    "thinking_enabled": True, "reasoning_budget_tokens": 64,
+                                    "prefill_ms": 180.0, "decode_ms": 2000.0,
                                     "transcript": "private words", "authorization": "secret"})
     publish_runtime_event(tmp_path, {"event": "tool_result", "name": "web_search", "status": "ok",
                                     "data": {"private": "result"}})
@@ -19,6 +21,10 @@ def test_runtime_scope_records_measured_timing_without_private_content(tmp_path)
     assert [event["channel"] for event in events] == ["INFERENCE", "TOOLS"]
     assert events[0]["elapsed_s"] == 2.34
     assert events[0]["completion_tokens"] == 24
+    assert events[0]["thinking_enabled"] is True
+    assert events[0]["reasoning_budget_tokens"] == 64
+    assert events[0]["prefill_ms"] == 180.0
+    assert events[0]["decode_ms"] == 2000.0
     assert events[1]["name"] == "web_search"
     assert "transcript" not in events[0] and "authorization" not in events[0]
     assert "data" not in events[1]

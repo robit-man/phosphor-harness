@@ -241,7 +241,11 @@ def read_model_memory(model, projector, gguf_path):
 
 
 def desktop_plans(host_free, gpu_free, model, requested=None, *, prefer_gpu=False):
-    gpu_budget = max(0, gpu_free - max(512 * MIB, model.weights // 14))
+    # Account for runtime compute buffers and the projector's short-lived
+    # allocations in addition to model file and KV sizes. The separate Talker
+    # may also need new scratch after its initial warm-up.
+    gpu_reserve = max(1_024 * MIB, model.projector // 2, model.weights // 8)
+    gpu_budget = max(0, gpu_free - gpu_reserve)
     host_budget = max(0, host_free - max(2_048 * MIB, host_free // 5))
     plans = []
     for tokens in ((requested,) if requested else CONTEXT_TIERS):

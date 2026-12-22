@@ -406,12 +406,14 @@ class OrnithTests(unittest.TestCase):
 
         def handler(_request):
             body = completion(content="A private response.").json()
-            body["usage"] = {"prompt_tokens": 18, "completion_tokens": 5}
+            body["usage"] = {"prompt_tokens": 18, "completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 2}}
+            body["timings"] = {"prompt_n": 9, "cache_n": 9, "prompt_ms": 17.0, "predicted_ms": 42.0}
             return httpx.Response(200, json=body)
 
         with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
             with model.interruptible(Event(), timing=lambda **fields: timings.append(fields)):
-                model._chat([{"role": "user", "content": "A private request."}], max_tokens=32)
+                model._chat([{"role": "user", "content": "A private request."}], max_tokens=32,
+                            chat_template_kwargs={"enable_thinking": True}, reasoning_budget_tokens=16)
         self.assertEqual(len(timings), 2)
         self.assertEqual([row["phase"] for row in timings], ["start", "end"])
         self.assertEqual(timings[0]["request_id"], timings[1]["request_id"])
@@ -419,8 +421,42 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(timings[1]["http_status"], 200)
         self.assertEqual(timings[1]["prompt_tokens"], 18)
         self.assertEqual(timings[1]["completion_tokens"], 5)
+        self.assertTrue(timings[0]["thinking_enabled"])
+        self.assertEqual(timings[0]["reasoning_budget_tokens"], 16)
+        self.assertEqual(timings[0]["max_completion_tokens"], 32)
+        self.assertEqual(timings[1]["reasoning_tokens"], 2)
+        self.assertEqual(timings[1]["prefill_tokens"], 9)
+        self.assertEqual(timings[1]["cached_tokens"], 9)
+        self.assertEqual(timings[1]["prefill_ms"], 17.0)
+        self.assertEqual(timings[1]["decode_ms"], 42.0)
         self.assertGreaterEqual(timings[1]["elapsed_s"], 0)
         self.assertNotIn("private", json.dumps(timings))
+
+    def test_constrained_native_menu_caps_schema_prefill_with_discovery(self):
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content="Available evidence.")
+
+        def definition(name, length):
+            return {"type": "function", "function": {"name": name, "description": "x" * length,
+                    "parameters": {"type": "object", "properties": {}}}}
+
+        tools = [definition(name, 100) for name in ("shell", "tool_search", "conversation_disposition", "conversation_update", "selected")]
+        tools += [definition(f"optional_{index}", 2400) for index in range(10)]
+        messages = [{"role": "user", "content": "Inspect the device."},
+                    {"role": "tool", "name": "tool_search", "content": json.dumps({"data": {"available_tools": ["selected"]}})}]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            model.context_window = 32768
+            model.tool_schema_budget = 1800
+            model._chat(messages, max_tokens=64, tools=tools)
+        supplied = requests[-1]["tools"]
+        names = {tool["function"]["name"] for tool in supplied}
+        self.assertTrue({"shell", "tool_search", "selected", "conversation_update"} <= names)
+        self.assertLess(len(supplied), len(tools))
+        self.assertTrue(all(tool in tools for tool in supplied))
+        self.assertIn("tool_search to discover", json.dumps(requests[-1]["messages"]))
 
     def test_completion_audit_can_request_remaining_native_work(self):
         from sophon_harness.desktop_controls import DESKTOP_CONTROL_TOOL

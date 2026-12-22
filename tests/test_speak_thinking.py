@@ -35,7 +35,11 @@ class ThinkingVoiceTests(unittest.TestCase):
         self.assertEqual([text for text, _ in values], ["private"] * 4)
         self.assertEqual([rate for _, rate in values[:3]], [None, None, None])
         self.assertAlmostEqual(values[-1][1], 3 / 0.45)
+        stream.feed({"choices": [], "usage": {"prompt_tokens": 25, "completion_tokens": 5},
+                     "timings": {"prompt_ms": 123.0}})
         response = stream.response()
+        self.assertEqual(response["usage"]["completion_tokens"], 5)
+        self.assertEqual(response["timings"]["prompt_ms"], 123.0)
         self.assertEqual(response["choices"][0]["message"]["content"], "Public answer.")
         self.assertNotIn("private", str(response))
 

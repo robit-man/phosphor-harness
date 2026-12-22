@@ -174,8 +174,8 @@ for plan in "${plans[@]}"; do
     launcher=("$llama")
     case "$placement" in
         host-kv) placement_args+=(--no-kv-offload) ;;
-        fit-kv) placement_args=(--gpu-layers auto --fit on --fit-target 1024 --flash-attn on) ;;
-        fit) placement_args=(--gpu-layers auto --fit on --fit-target 512 --no-kv-offload --flash-attn on) ;;
+        fit-kv) placement_args=(--gpu-layers auto --fit on --fit-target 1536 --flash-attn on) ;;
+        fit) placement_args=(--gpu-layers auto --fit on --fit-target 1536 --no-kv-offload --flash-attn on) ;;
         cpu-mmap)
             device_args=(--device none --no-mmproj-offload)
             placement_args=(--gpu-layers 0 --fit off --no-kv-offload --load-mode mmap --no-repack --no-warmup --flash-attn off)
@@ -223,8 +223,16 @@ for plan in "${plans[@]}"; do
             --parallel 1 "${cache_args[@]}" "${profile_args[@]}" "${sleep_args[@]}"
         probe_status=0
         ready http://127.0.0.1:18215/health "${pids[-1]}" 200 "$backplane_deadline" "$backplane_limit" || probe_status=$?
+        if ((probe_status == 0 && ${#jetson_args[@]} == 0)); then
+            headroom=$(timeout --kill-after=1 4 nvidia-smi --id="$gpu" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null || :)
+            if [[ "$headroom" =~ ^[[:space:]]*([0-9]+)[[:space:]]*$ ]] && (( BASH_REMATCH[1] < 1024 )); then
+                printf 'Phosphor backplane left only %s MiB free after loading; trying a safer placement.\n' "${BASH_REMATCH[1]}" >&2
+                probe_status=3
+            fi
+        fi
         if ((probe_status == 0)) && kill -0 "$talker_pid" 2>/dev/null; then
             backplane_ready=yes
+            backplane_pid=${pids[-1]}
             break 2
         fi
         if ((probe_status == 2 && ${#jetson_args[@]} > 0 && ${#profile_args[@]} == 0)) && [[ "$placement" == gpu ]]; then
@@ -234,7 +242,7 @@ for plan in "${plans[@]}"; do
         kill "${pids[-1]}" 2>/dev/null || :
         wait "${pids[-1]}" 2>/dev/null || :
         unset 'pids[-1]'
-        if (( ${#profile_args[@]} )); then
+        if (( ${#profile_args[@]} && probe_status != 3 )); then
             kill -0 "$talker_pid" 2>/dev/null || exit 1
             printf 'Phosphor accelerated flags did not reach readiness; retrying without them.\n' >&2
             profile_args=()
@@ -249,6 +257,12 @@ context=$(curl -fsS --max-time 5 http://127.0.0.1:18215/props | "$voice_python" 
     'import json, sys; print(int(json.load(sys.stdin)["default_generation_settings"]["n_ctx"]))')
 printf 'Phosphor context size: %s tokens, placement %s, performance profile %s\n' "$context" "$placement" "$active_performance"
 export PHOSPHOR_CONTEXT_TOKENS="$context"
+# On constrained discrete GPUs, keep the initial typed menu compact. The
+# model can discover all other available interfaces through tool_search.
+export PHOSPHOR_TOOL_SCHEMA_BUDGET=0
+if (( ${#jetson_args[@]} == 0 && context <= 32768 )) && [[ "$effective_performance" != balanced ]]; then
+    export PHOSPHOR_TOOL_SCHEMA_BUDGET=4096
+fi
 start "$tools_python" -m sophon_harness.portal_server \
     --adapters "$sources/qwen_omni_adapters" --state "$state" --workspace "$state/workspace" \
     --backplane-url http://127.0.0.1:18215 --backplane-context "$context" \
@@ -272,6 +286,12 @@ if [[ "$automatic_context" == yes && -n ${PHOSPHOR_CONTEXT_GROWTH_FILE:-} ]] && 
         --growth-file "$PHOSPHOR_CONTEXT_GROWTH_FILE" --state "$state" --placement "$placement" \
         --model "$model" --projector "$projector" --gguf-path "$sources/llama_cpp/gguf-py"
 fi
-wait -n
+worker_status=0
+wait -n -p finished_pid || worker_status=$?
+if [[ ${finished_pid:-} == "$backplane_pid" && "$automatic_context" == yes ]] &&
+        (( worker_status == 134 || worker_status == 137 )); then
+    printf 'Phosphor backplane exited with signal status %s; recovering with a smaller automatic context.\n' "$worker_status" >&2
+    exit 75
+fi
 # A worker exiting normally is also a service failure when it was meant to stay up.
 exit 1

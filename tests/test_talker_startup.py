@@ -33,3 +33,34 @@ def test_talker_preflight_reports_missing_file_before_cuda(
     error = capsys.readouterr().err
     assert str(tmp_path / missing_relative_path) in error
     assert repair_hint in error
+
+
+def test_idle_cuda_cache_release_waits_for_all_synthesis_sessions():
+    import asyncio
+    from types import SimpleNamespace
+    from sophon_harness.talker import release_idle_cuda_cache
+
+    async def exercise():
+        releases = []
+        ready = asyncio.Event()
+        complete = asyncio.Event()
+        middleware = release_idle_cuda_cache(lambda: releases.append("released"))
+
+        async def first(_request):
+            ready.set()
+            await complete.wait()
+            return "first"
+
+        async def second(_request):
+            return "second"
+
+        task = asyncio.create_task(middleware(SimpleNamespace(path="/tts"), first))
+        await ready.wait()
+        assert await middleware(SimpleNamespace(path="/tts"), second) == "second"
+        assert await middleware(SimpleNamespace(path="/health"), second) == "second"
+        assert releases == []
+        complete.set()
+        assert await task == "first"
+        assert releases == ["released"]
+
+    asyncio.run(exercise())

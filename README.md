@@ -55,7 +55,8 @@ package). Retain any existing manual install overrides:
 ./quickstart.sh --manual --performance-profile accelerated --context auto
 ```
 
-- `balanced` (default): unchanged memory planning and launch flags.
+- `balanced`: capacity-first context planning. Default on unified memory and discrete GPUs with at least 36 GiB.
+- `auto` is the default on smaller discrete GPUs; an explicit profile selection persists across updates.
 - `auto`: on discrete NVIDIA GPUs, prefer fully resident GPU contexts over
   larger CPU-KV placements; test fitted placement with GPU KV allowed before
   host-KV fitting. Use advertised batching, residency, and metrics flags.
