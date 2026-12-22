@@ -257,6 +257,7 @@ context=$(curl -fsS --max-time 5 http://127.0.0.1:18215/props | "$voice_python" 
     'import json, sys; print(int(json.load(sys.stdin)["default_generation_settings"]["n_ctx"]))')
 printf 'Phosphor context size: %s tokens, placement %s, performance profile %s\n' "$context" "$placement" "$active_performance"
 export PHOSPHOR_CONTEXT_TOKENS="$context"
+export PHOSPHOR_FAST_ACOUSTIC_ADMISSION=1
 # On constrained discrete GPUs, keep the initial typed menu compact. The
 # model can discover all other available interfaces through tool_search.
 export PHOSPHOR_TOOL_SCHEMA_BUDGET=0

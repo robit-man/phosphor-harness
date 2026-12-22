@@ -58,8 +58,8 @@ async def listen_route(args, config, token, prefs, route):
     source, sink = route
     silence = prefs.get("silence_ms", config["silence_ms"])
     boundaries = SophonVoiceBoundaries(
-        SileroSpeechProbability(args.vad), draft_silence_ms=min(192, silence - 32),
-        commit_silence_ms=silence,
+        SileroSpeechProbability(args.vad), draft_silence_ms=min(64, silence - 32),
+        commit_silence_ms=silence, min_draft_speech_ms=320,
     )
     reply_active = pcm_started = False
     with ExitStack() as routes:

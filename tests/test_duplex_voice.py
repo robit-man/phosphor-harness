@@ -98,6 +98,73 @@ class DuplexVoiceTests(unittest.TestCase):
             time.sleep(0.005)
         self.assertTrue(predicate())
 
+    def test_pending_reply_survives_model_classified_background_speech(self):
+        loop, backplane, _, _, events = self.make_loop({
+            0: [SpeechBoundary("speech_started", 0)],
+            1: [SpeechBoundary("draft", 1, 1), SpeechBoundary("commit", 1, 1)],
+            25: [SpeechBoundary("speech_started", 25)],
+            28: [SpeechBoundary("draft", 28, 28), SpeechBoundary("commit", 28, 28)],
+        }, with_tool=False)
+        release = Event()
+        started = Event()
+        captured = []
+        original = backplane.complete_turn
+
+        def complete(*args, **kwargs):
+            started.set()
+            release.wait(2)
+            return original(*args, **kwargs)
+
+        def classify(pcm, **kwargs):
+            captured.append(pcm)
+            return "background"
+
+        backplane.complete_turn = complete
+        backplane.classify_interruption_audio = classify
+        self.addCleanup(release.set)
+        loop.feed(0, frame(1))
+        loop.feed(1, frame(2))
+        self.assertTrue(started.wait(1))
+        prior = loop.turn
+        for seq in range(2, 29):
+            loop.feed(seq, frame(seq + 1))
+        self.play_until(loop, lambda: any(e["event"] == "interruption_disposition" for e in events))
+        self.assertIs(loop.turn, prior)
+        self.assertEqual(captured, [b"".join(frame(seq + 1) for seq in range(6, 29))])
+        self.assertFalse(any(e["event"] == "barge_in" for e in events))
+        release.set()
+        self.play_until(loop, lambda: loop.player is not None)
+
+    def test_pending_reply_is_replaced_by_model_admitted_new_request(self):
+        loop, backplane, _, _, events = self.make_loop({
+            0: [SpeechBoundary("speech_started", 0)],
+            1: [SpeechBoundary("draft", 1, 1), SpeechBoundary("commit", 1, 1)],
+            25: [SpeechBoundary("speech_started", 25)],
+            28: [SpeechBoundary("draft", 28, 28), SpeechBoundary("commit", 28, 28)],
+        }, with_tool=False)
+        started = Event()
+        original = backplane.complete_turn
+
+        def complete(*args, **kwargs):
+            if not started.is_set():
+                started.set()
+                kwargs["cancelled"].wait(2)
+                return None
+            return original(*args, **kwargs)
+
+        backplane.complete_turn = complete
+        backplane.classify_interruption_audio = lambda pcm, **kwargs: "interrupt"
+        loop.feed(0, frame(1))
+        loop.feed(1, frame(2))
+        self.assertTrue(started.wait(1))
+        prior = loop.turn.generation
+        for seq in range(2, 29):
+            loop.feed(seq, frame(seq + 1))
+        self.play_until(loop, lambda: loop.player is not None)
+        self.assertGreater(loop.turn.generation, prior)
+        self.assertEqual(backplane.inputs[-1], b"".join(frame(seq + 1) for seq in range(6, 29)))
+        self.assertTrue(any(e["event"] == "barge_in" and e["generation"] == prior for e in events))
+
     def test_native_speech_failure_reports_real_error_and_retains_interrupted_history(self):
         from sophon_harness.duplex_voice import _Turn
         from training_suite.sophon_runtime import NativeSpeechFailure

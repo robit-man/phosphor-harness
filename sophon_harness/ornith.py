@@ -1737,9 +1737,58 @@ class OrnithBackplane:
             return "elsewhere"
         return "ambiguous"
 
+    def _acoustic_choice(self, pcm, instructions, evidence, options, *, stage):
+        schema = {"type": "object", "additionalProperties": False, "properties": {
+            "decision": {"type": "string", "enum": list(options)},
+        }, "required": ["decision"]}
+        response = self._chat([
+            {"role": "system", "content": instructions + " Return the selected decision as JSON."},
+            {"role": "user", "content": [_audio_part(pcm),
+             {"type": "text", "text": json.dumps(evidence, ensure_ascii=False)}]},
+        ], max_tokens=24, chat_template_kwargs={"enable_thinking": False},
+            response_format={"type": "json_schema", "json_schema": {
+                "name": stage, "strict": True, "schema": schema}})
+        value = _arguments(response.get("content")).get("decision")
+        return value if value in options else None
+
+    def classify_interruption_audio(self, pcm, *, previous_request, task_active, cancelled):
+        """Determine whether newly heard speech actually interrupts a pending reply."""
+        if cancelled.is_set() or not pcm:
+            return None
+        instructions = (
+            "Listen to the attached new utterance while Phosphor is already preparing a response. "
+            "Choose background for noise, unrelated conversation, or speech addressed to another person. "
+            "Choose interrupt for an unmistakable new request, correction, or cancellation directed at Phosphor. "
+            "Choose continue if the caller is finishing the same unfinished utterance. "
+            "Choose check_in for a question specifically about progress of its existing work. "
+            "If the utterance is unintelligible or the addressee is uncertain, choose uncertain. "
+            "Do not treat merely hearing a voice as a request to abandon ongoing work."
+        )
+        return self._acoustic_choice(pcm, instructions, {"pending_request": previous_request,
+                                     "task_active": task_active},
+                                     ("background", "interrupt", "continue", "check_in", "uncertain"), stage="interruption_disposition")
+
     def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False):
         if not media.admission_pcm or cancelled.is_set():
             return None
+        if (os.environ.get("PHOSPHOR_FAST_ACOUSTIC_ADMISSION") == "1" and "task" in choices
+                and not room_context and not action_review and not media.recognition_review):
+            data = json.loads(messages[-1]["content"])
+            evidence = {key: data[key] for key in ("latest_room_speech", "recent_conversation",
+                                                   "ongoing_addressed_conversation") if key in data}
+            try:
+                decision = self._acoustic_choice(media.admission_pcm,
+                    "Listen to the caller and check the supplied transcript against the actual audio. "
+                    "Choose respond only for a clear addressed conversational question, greeting, statement, or answerable factual request. "
+                    "Choose task for an unmistakable addressed request needing actual device work or external evidence. "
+                    "Choose review for uncertain addressee, possible background speech, requested verbatim repetition, "
+                    "material recognition uncertainty, ambiguity, or a request that needs careful interpretation.",
+                    evidence, ("respond", "task", "review"), stage="acoustic_admission")
+            except (ValueError, RuntimeError):
+                decision = None
+            if not cancelled.is_set() and decision in {"respond", "task"}:
+                self._admitted_conversation.set(data["latest_room_speech"] if decision == "respond" else None)
+                return decision
         system, user = messages
         prompt = [{**system, "content": system["content"] + (
             " Listen to the original attached audio to resolve recognition uncertainty and who is addressed."

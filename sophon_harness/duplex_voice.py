@@ -4,12 +4,13 @@ from collections import deque
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 import os
+from queue import Empty, SimpleQueue
 import select
 import signal
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Thread
 import time
 
 import httpx
@@ -33,6 +34,7 @@ PLAYBACK_BYTES_PER_SECOND = 48_000
 PLAYBACK_LOW_WATER_SECONDS = 0.04
 MERGE_WINDOW_SECONDS = 2.0
 PREROLL_FRAMES = 20
+INTERRUPTION_TIMEOUT_SECONDS = 35
 
 
 @contextmanager
@@ -122,6 +124,15 @@ class _Turn:
         return retained
 
 
+@dataclass
+class _Interruption:
+    generation: int
+    pcm: bytes
+    cancelled: Event = field(default_factory=Event)
+    results: SimpleQueue = field(default_factory=SimpleQueue)
+    started: float = field(default_factory=time.monotonic)
+
+
 class DuplexVoice:
     """Keep a single generation lane while input and speaker output remain independent."""
 
@@ -155,9 +166,15 @@ class DuplexVoice:
         self.prefix = b""
         self.speaking = False
         self.number = 0
+        self.input_frames = deque(maxlen=1500)
+        self.deferred_start = None
+        self.interruption = None
+        self.pending_interruption = None
+        self.followup_pcm = None
         self.session = AcousticTurnSession(self._generate, lambda pcm, _cancel: pcm, max_output_events=8)
 
     def close(self):
+        self._clear_interruption()
         turn = self.turn
         try:
             if turn is not None and turn.committed_at is not None:
@@ -249,14 +266,17 @@ class DuplexVoice:
                         if event.calls:
                             turn.launched_tools = True
                     yield event
-            except (InvalidAcousticEvidence, NoIntelligibleSpeech) as error:
+            except NoIntelligibleSpeech:
+                if await_commit() and not cancelled.is_set():
+                    yield NativeAssistantTurn("", (), disposition="ignored")
+            except InvalidAcousticEvidence as error:
                 turn.failure_type = type(error).__name__
                 raise
             finally:
                 turn.heard = model_audio.user_text or ""
                 log_transcript()
 
-    def _draft(self, through):
+    def _draft(self, through=None, *, pcm=None):
         self.number += 1
         messages = [{"role": "system", "content": self.profile["system_prompt"] + prompt_suffix(
             self.preferences_root, affect_available=os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1")}]
@@ -264,8 +284,124 @@ class DuplexVoice:
             messages.extend(previous)
         messages.append({"role": "user", "content": "", "voice_turn": self.number})
         turn = self.turn = _Turn(self.number, self.prefix, password=self.tools.password_request)
-        turn.generation = self.session.speech_stopped(messages, through_seq=through)
+        if pcm is None:
+            turn.generation = self.session.speech_stopped(messages, through_seq=through)
+        else:
+            turn.generation = self.session.speech_stopped_pcm(messages, pcm)
         self.log(event="draft_started", generation=turn.generation)
+
+    def _commit_current(self):
+        turn = self.turn
+        turn.committed_at = time.monotonic()
+        if turn.password is not None:
+            self.tools.password_request = None
+        self.session.commit(turn.generation)
+        self.prefix = b""
+        self.speaking = False
+        self.log(event="turn_committed", generation=turn.generation)
+
+    def _clear_interruption(self):
+        if self.interruption is not None:
+            self.interruption.cancelled.set()
+        self.interruption = self.pending_interruption = None
+        self.deferred_start = None
+        self.followup_pcm = None
+
+    def _begin_interruption(self, candidate):
+        old = self.turn
+        if old is None or old.generation != candidate.generation:
+            return
+        self.interruption = candidate
+        classifier = self.runtime.backplane.classify_interruption_audio
+        previous = old.heard
+        task_active = old.launched_tools
+
+        def decide():
+            try:
+                def timing(**fields):
+                    self.log(event="voice_model_started" if fields.get("phase") == "start" else "voice_model_timing",
+                             generation=candidate.generation, committed=True, **fields)
+                options = {"timing": timing} if isinstance(self.runtime.backplane, OrnithBackplane) else {}
+                with self.runtime.backplane.interruptible(candidate.cancelled, **options):
+                    decision = classifier(candidate.pcm, previous_request=previous,
+                                          task_active=task_active, cancelled=candidate.cancelled)
+            except (ValueError, RuntimeError, OSError, httpx.HTTPError) as error:
+                self.log(event="interruption_assessment_failed", generation=candidate.generation,
+                         error_type=type(error).__name__)
+                decision = "uncertain"
+            candidate.results.put(decision)
+
+        self.log(event="interruption_assessment_started", generation=candidate.generation,
+                 received_pcm_bytes=len(candidate.pcm))
+        Thread(target=decide, name="phosphor-interruption", daemon=True).start()
+
+    def _capture_interruption(self, through):
+        start = self.deferred_start
+        self.deferred_start = None
+        self.speaking = False
+        pcm = b"".join(frame for seq, frame in self.input_frames if start <= seq <= through)
+        if not pcm:
+            return
+        if self.turn is None:
+            self._draft(pcm=pcm)
+            self._commit_current()
+            return
+        candidate = _Interruption(self.turn.generation, pcm)
+        if self.interruption is None:
+            self._begin_interruption(candidate)
+        else:
+            self.pending_interruption = candidate
+
+    def _resolve_interruption(self):
+        candidate = self.interruption
+        if candidate is None:
+            return
+        try:
+            decision = candidate.results.get_nowait()
+        except Empty:
+            if time.monotonic() - candidate.started < INTERRUPTION_TIMEOUT_SECONDS:
+                return
+            candidate.cancelled.set()
+            decision = "uncertain"
+        self.interruption = None
+        old = self.turn
+        if old is None or old.generation != candidate.generation:
+            self.pending_interruption = None
+            return
+        self.log(event="interruption_disposition", generation=candidate.generation,
+                 decision=decision or "uncertain", elapsed_s=round(time.monotonic()-candidate.started, 3))
+        if decision in {"interrupt", "continue"}:
+            self.session.speech_started()
+            self._stop_player()
+            pcm = candidate.pcm
+            merge = decision == "continue" and not old.launched_tools and not old.first_pcm
+            if merge:
+                pcm = (old.pcm + pcm)[-960_000:]
+            else:
+                self._retain(old.history(interrupted=True, now=time.monotonic()))
+            ongoing, pending = self.deferred_start, self.pending_interruption
+            self._clear_interruption()
+            self.turn = None
+            self.prefix = b""
+            self.log(event="barge_in", generation=old.generation, merged=merge, resumed=False)
+            self._draft(pcm=pcm)
+            self._commit_current()
+            if ongoing is not None:
+                self.deferred_start = ongoing
+                self.speaking = True
+            if pending is not None:
+                self._begin_interruption(_Interruption(self.turn.generation, pending.pcm))
+            return
+        if decision == "check_in":
+            # Preserve the current task. Process the addressed follow-up after
+            # the current response rather than throwing away completed work.
+            self.followup_pcm = candidate.pcm
+        pending, self.pending_interruption = self.pending_interruption, None
+        if pending is not None:
+            if not old.first_pcm and not self.pending_audio:
+                self._begin_interruption(pending)
+            elif self.followup_pcm is None:
+                self.followup_pcm = pending.pcm
 
     def _stop_player(self):
         self._stop_progress()
@@ -351,6 +487,7 @@ class DuplexVoice:
         del self.progress_audio[:written]
 
     def _speech_started(self, resumed):
+        self._clear_interruption()
         old = self.turn
         self.session.speech_started()
         self.turn = None
@@ -383,23 +520,29 @@ class DuplexVoice:
     def feed(self, seq, pcm):
         if not self.interrupt_replies and self.turn is not None and self.turn.committed_at is not None:
             pcm = bytes(len(pcm))
+        self.input_frames.append((seq, pcm))
         self.session.append_audio(seq, pcm)
         for event in self.boundary.feed(seq, pcm):
             if event.kind in {"speech_started", "speech_resumed"}:
                 self.log(event="speech_detected")
-                self._speech_started(event.kind == "speech_resumed")
-            elif event.kind == "draft" and self.turn is None:
+                if self.deferred_start is not None:
+                    continue
+                old = self.turn
+                if (old is not None and old.committed_at is not None and not old.first_pcm
+                        and old.password is None and callable(getattr(self.runtime.backplane, "classify_interruption_audio", None))):
+                    self.deferred_start = max(0, seq - PREROLL_FRAMES + 1)
+                    self.speaking = True
+                    self.log(event="interruption_pending", generation=old.generation)
+                else:
+                    self._speech_started(event.kind == "speech_resumed")
+            elif event.kind == "draft" and self.turn is None and self.deferred_start is None:
                 self._draft(event.through_seq)
-            elif event.kind == "commit" and self.turn is not None and self.turn.committed_at is None:
-                turn = self.turn
-                turn.committed_at = time.monotonic()
-                if turn.password is not None:
-                    self.tools.password_request = None
-                self.session.commit(turn.generation)
-                self.prefix = b""
-                self.speaking = False
-                self.log(event="turn_committed", generation=turn.generation)
-        if not self.speaking:
+            elif event.kind == "commit":
+                if self.deferred_start is not None:
+                    self._capture_interruption(event.through_seq)
+                elif self.turn is not None and self.turn.committed_at is None:
+                    self._commit_current()
+        if not self.speaking or self.deferred_start is not None:
             self.session.discard_before(max(0, seq + 1 - PREROLL_FRAMES))
 
     def _event(self, turn, event):
@@ -485,6 +628,7 @@ class DuplexVoice:
                      received_pcm_bytes=turn.received, **detail)
 
     def play(self):
+        self._resolve_interruption()
         turn = self.turn
         if turn is None or turn.committed_at is None:
             return
@@ -502,6 +646,8 @@ class DuplexVoice:
                 and turn.playback_queued_until - time.monotonic() < PLAYBACK_LOW_WATER_SECONDS):
             turn.buffering_pcm = True
             self.log(event="voice_playback_refill_requested", generation=turn.generation)
+        if self.interruption is not None and self.pending_audio and not turn.first_pcm:
+            return
         if self.pending_audio and (not turn.buffering_pcm or turn.ended or turn.segment_complete
                                    or len(self.pending_audio) >= self.prebuffer_bytes):
             if turn.buffering_pcm:
@@ -555,6 +701,15 @@ class DuplexVoice:
             self.player = None
             self.session.playback_finished(turn.generation)
             self.turn = None
+            if self.interruption is not None:
+                self.interruption.cancelled.set()
+                if turn.ignored and self.followup_pcm is None:
+                    self.followup_pcm = self.pending_interruption.pcm if self.pending_interruption else self.interruption.pcm
+                self.interruption = self.pending_interruption = None
+            if self.followup_pcm is not None and self.deferred_start is None:
+                followup, self.followup_pcm = self.followup_pcm, None
+                self._draft(pcm=followup)
+                self._commit_current()
 
 
 @contextmanager
@@ -639,8 +794,8 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                     vad.reset()
                     silence = profile.get("turn_silence_ms", 512)
                     detector = SophonVoiceBoundaries(vad.stream_probabilities, start_ms=128,
-                                                     draft_silence_ms=min(192, silence - 32),
-                                                     commit_silence_ms=silence)
+                                                     draft_silence_ms=min(64, silence - 32),
+                                                     commit_silence_ms=silence, min_draft_speech_ms=320)
                     try:
                         progress_enabled = tools.thinking_status()
                     except (httpx.HTTPError, ValueError):

@@ -27,6 +27,28 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
+    def test_compact_acoustic_admission_uses_actual_audio_and_bounded_decision(self):
+        from unittest.mock import patch
+        from sophon_harness.conversation_recovery import intent_messages
+
+        requests = []
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content=json.dumps({"decision": "respond"}))
+
+        history = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": ""}]
+        prompt, choices = intent_messages(history, 1, "Good morning.", structured=True, task_speech=True)
+        pcm = bytes(3200)
+        with patch.dict("os.environ", {"PHOSPHOR_FAST_ACOUSTIC_ADMISSION": "1"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+                result = model.classify_conversation_audio(prompt, choices, media=AudioTurn(pcm, admission_pcm=pcm),
+                                                           cancelled=Event())
+        self.assertEqual(result, "respond")
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["max_tokens"], 24)
+        self.assertFalse(requests[0]["chat_template_kwargs"]["enable_thinking"])
+        self.assertTrue(any(part["type"] == "input_audio" for part in requests[0]["messages"][-1]["content"]))
+
     def test_shell_result_leads_with_actual_error_and_keeps_full_output_reference(self):
         from sophon_harness.ornith import _shell_context
 
