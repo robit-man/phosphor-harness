@@ -121,13 +121,16 @@ def event_packet(fields, timestamp=None):
             packet[key] = value
     for key in ("stage", "action", "name", "status", "error_type", "error_code", "phase", "request_id", "call_id",
                 "activity_id", "decision", "reason", "unit", "version", "origin", "policy", "model",
-                "cause", "failed_action", "retry_mode", "failure_id"):
+                "cause", "failed_action", "retry_mode", "failure_id", "fact_id"):
         value = fields.get(key)
         if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value):
             packet[key] = value
     if isinstance(fields.get("names"), list):
         packet["names"] = [name for name in fields["names"][:32]
                            if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name)]
+    if isinstance(fields.get("source_event_ids"), list):
+        packet["source_event_ids"] = [value for value in fields["source_event_ids"][:8]
+                                      if type(value) is int and value > 0]
     return packet
 
 

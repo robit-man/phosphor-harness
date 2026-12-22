@@ -1,6 +1,14 @@
 from sophon_harness.runtime_observatory import event_packet, publish_runtime_event, read_events
 
 
+def test_native_recall_observatory_retains_bounded_provenance():
+    packet = event_packet({"event": "neural_memory_recalled", "status": "ok", "fact_id": "a13b",
+                           "source_event_ids": [42, 7, -1, "private", True], "text": "private content"})
+    assert packet["fact_id"] == "a13b"
+    assert packet["source_event_ids"] == [42, 7]
+    assert "text" not in packet
+
+
 def test_runtime_scope_records_measured_timing_without_private_content(tmp_path):
     publish_runtime_event(tmp_path, {"event": "voice_model_timing", "generation": 4, "stage": "native",
                                     "elapsed_s": 2.34, "prompt_tokens": 500, "completion_tokens": 24,
