@@ -409,29 +409,28 @@ def start_idle_learning(root, memory_service, owner, budget, foreground_idle, *,
                     continue
                 encoding_pause.set()
                 try:
-                    # Allow an already admitted episodic encoding to finish
-                    # before the backplane's idle clock starts. New encodings
-                    # are held at admission until the learner releases its slot.
-                    deadline = None
-                    if not headroom_ready(reserve):
-                        publish_runtime_event(root, {"event": "neural_learning_waiting", "reason": "idle_backplane_memory" if sleep_seconds else "encoding_active",
-                                                     "required_bytes": reserve, "available_bytes": available_host_bytes(Path("/proc/meminfo"))})
-                    while idle() and not headroom_ready(reserve):
-                        if encoding_active():
-                            deadline = None
-                        elif deadline is None:
-                            deadline = time.monotonic() + max(55, sleep_seconds + 60)
-                        elif time.monotonic() >= deadline:
-                            break
-                        stop.wait(.25)
-                    if not idle() or not headroom_ready(reserve):
-                        waiting = True
-                        continue
-                    waiting = False
                     with (state / "neural-learning.lock").open("a") as gate:
                         fcntl.flock(gate.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        # Coordinate the whole release interval with the context
+                        # growth watchdog. Its slot queries otherwise reset the
+                        # server's idle sleep timer before memory is released.
+                        # New foreground speech breaks the wait via idle().
+                        deadline = None
+                        if not headroom_ready(reserve):
+                            publish_runtime_event(root, {"event": "neural_learning_waiting", "reason": "idle_backplane_memory" if sleep_seconds else "encoding_active",
+                                                         "required_bytes": reserve, "available_bytes": available_host_bytes(Path("/proc/meminfo"))})
+                        while idle() and not headroom_ready(reserve):
+                            if encoding_active():
+                                deadline = None
+                            elif deadline is None:
+                                deadline = time.monotonic() + max(55, sleep_seconds + 60)
+                            elif time.monotonic() >= deadline:
+                                break
+                            stop.wait(.25)
                         if not idle() or not headroom_ready(reserve):
+                            waiting = True
                             continue
+                        waiting = False
                         started = time.monotonic()
                         activity = hashlib.sha256((fact["fact_id"] + str(started)).encode()).hexdigest()[:24]
                         publish_runtime_event(root, {"event": "neural_learning_started", "phase": "start", "activity_id": activity,
