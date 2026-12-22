@@ -114,6 +114,25 @@ class DuplexVoiceTests(unittest.TestCase):
         self.assertEqual(event["received_pcm_bytes"], 32000)
         self.assertEqual(event["submitted_pcm_bytes"], 16000)
 
+    def test_close_records_completed_tool_receipts_from_unfinished_playback(self):
+        from sophon_harness.duplex_voice import _Turn
+
+        loop, _, _, _, _ = self.make_loop({}, with_tool=False)
+        recorded = []
+        loop.recorder = SimpleNamespace(record=recorded.append)
+        turn = loop.turn = _Turn(1, generation=2, heard="Inspect a file.", committed_at=time.monotonic())
+        call = NativeToolCall("check", "inspect", {})
+        loop._event(turn, NativeAssistantTurn("", (call,)))
+        loop._event(turn, NativeToolResult(call, "ok", {"count": 2}))
+        loop._event(turn, NativeAssistantTurn("Verification complete.", ()))
+        loop.close()
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0][0]["_phosphor_interrupted"], True)
+        self.assertEqual(recorded[0][-1]["role"], "tool")
+        self.assertNotIn("Verification complete.", str(recorded[0]))
+        loop.close()
+        self.assertEqual(len(recorded), 1)
+
     def test_short_progress_segment_releases_prebuffer_while_tool_is_waiting(self):
         from sophon_harness.duplex_voice import _Turn
         from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone

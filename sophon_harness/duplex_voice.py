@@ -158,10 +158,19 @@ class DuplexVoice:
         self.session = AcousticTurnSession(self._generate, lambda pcm, _cancel: pcm, max_output_events=8)
 
     def close(self):
+        turn = self.turn
         try:
-            self._stop_player()
+            if turn is not None and turn.committed_at is not None:
+                # A route change or service stop can interrupt delivery after
+                # actual tools have returned. Preserve the completed receipts
+                # and only the portion of speech estimated to have played.
+                self._retain(turn.history(interrupted=True, now=time.monotonic()))
         finally:
-            self.session.close()
+            try:
+                self._stop_player()
+            finally:
+                self.turn = None
+                self.session.close()
 
     def _generate(self, messages, *, media, cancelled, await_commit):
         turn = self.turn
