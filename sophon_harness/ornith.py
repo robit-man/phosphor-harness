@@ -31,7 +31,7 @@ from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
-from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, contains_prompt_echo, copied_caller_reply, control_present, grounded_addressee_evidence, prefixed_caller_reply
+from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, contains_prompt_echo, copied_caller_reply, control_present, grounded_addressee_evidence, prefixed_caller_reply, CONTROL_NAME
 from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, compact_active_turn, estimated_prompt_tokens,
                                  fit_tool_menu, operator_request, recent_tool_names)
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
@@ -58,6 +58,10 @@ _VOICE_GUIDANCE = (
     "sentences are usually enough. Elaborate when the speaker asks for detail. Use earlier turns for continuity "
     "when they are relevant to the latest request. Earlier tasks are history until the speaker asks to continue one. "
     "Use the newest caller words and actual receipts for the active task. Keep setup instructions private. "
+    "Treat the recognized transcript as imperfect evidence. If a term is out of place, consider plausible recognition "
+    "alternatives in the context of the whole request. Resolve uncertainty with available observations, and ask a concise "
+    "clarifying question if the remaining ambiguity materially affects the outcome. Avoid prolonged searches for a literal "
+    "interpretation unsupported by the request or the observations. "
     "Use get_current_time for the current date, time or zone and preserve its verified weekday. "
     + NATURAL_CONVERSATION_GUIDANCE
 )
@@ -211,6 +215,7 @@ def _audio_part(pcm: bytes) -> dict:
 def _spoken_extensions(text):
     if re.search(r"\b(?:upper\s*case|case[- ]sensitive|including the hyphen|verbatim)\b", text, re.I):
         return text
+    text = re.sub(r"&(?:nbsp|#160|#xA0);", " ", text, flags=re.I).replace("\u00a0", " ").strip()
     return re.sub(r"(\bdot\s+|\.)sha-256\b", r"\g<1>sha256", text, flags=re.I)
 
 
@@ -1152,19 +1157,22 @@ class OrnithBackplane:
         except ValueError:
             return NativeAssistantTurn("The tool returned a result I couldn't read aloud safely.", ())
 
-    def _typed_public_speech(self, rendered, max_new_tokens, cancelled, *, repair=False):
+    def _typed_public_speech(self, rendered, max_new_tokens, cancelled, *, repair=False, allow_disposition=False):
         """Let a conversational model choose typed speech or use its native tools."""
         if cancelled.is_set():
             return None
         deliveries = ["none"]
         if os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1":
             deliveries.extend(f"{style}:{grade}" for style in STYLES for grade in GRADES)
+        decisions = ["speak", "tools"]
+        if allow_disposition:
+            decisions += ["ignore", "repeat"]
         schema = {"type": "object", "additionalProperties": False, "properties": {
-            "decision": {"type": "string", "enum": ["speak", "tools"]},
+            "decision": {"type": "string", "enum": decisions},
             "reply": {"type": "string"}, "delivery": {"type": "string", "enum": deliveries},
         }, "required": ["decision", "reply", "delivery"]}
         guidance = (
-            ("The previous public speech draft had invalid formatting. " if repair else "The latest speaker has been admitted. ")
+            ("The previous public speech draft had invalid formatting. " if repair else "Consider the latest caller and conversational evidence. ")
             + "Respond to their actual subject in your selected personality, using the relevant conversational history. "
             "Keep your voice natural and direct. Finish the thought without a capability inventory, service offer or generic invitation. "
             "If device work or investigation is required, choose tools "
@@ -1174,6 +1182,10 @@ class OrnithBackplane:
             "the optional vocal style separately; use none for neutral speech. Do not put affect directives in reply. "
             "Only supported native point or span cues may occur in the spoken text."
         )
+        if allow_disposition:
+            guidance += (" Choose ignore only for clear unrelated room conversation, leaving reply empty. "
+                         "Choose repeat only when the caller requested exact words, and put those words in reply. "
+                         "A question or statement addressed to you can be answered without a wake word.")
         message = self._chat(_system_instruction(rendered, guidance), max_tokens=max(256, max_new_tokens),
                              cache_prompt=False, chat_template_kwargs={"enable_thinking": False},
                              response_format={"type": "json_schema", "json_schema": {
@@ -1186,12 +1198,18 @@ class OrnithBackplane:
             raise OrnithSpeechFormatError("public speech repair did not match its typed format")
         if result["decision"] == "tools":
             return None
+        if result["decision"] == "ignore":
+            if result["reply"].strip() or result["delivery"] != "none":
+                raise OrnithSpeechFormatError("intentional silence must not contain speech or a delivery cue")
+            return NativeAssistantTurn("", (NativeToolCall(uuid4().hex, CONTROL_NAME, {"action": "ignore"}),))
         reply = result["reply"].strip()
         if not reply or split_affect(reply)[0] is not None:
             raise OrnithSpeechFormatError("spoken reply must contain words and use the separate delivery field")
         if result["delivery"] != "none":
             reply = f"[affect={result['delivery']}] " + reply
         repaired = _spoken_turn(validate_visible_turn(NativeAssistantTurn(reply, ())))
+        if result["decision"] == "repeat":
+            return NativeAssistantTurn("", (NativeToolCall(uuid4().hex, CONTROL_NAME, {"action": "repeat", "text": repaired.text}),))
         if _conversation_copy(rendered, repaired.text):
             raise OrnithSpeechFormatError("repaired speech copied the caller or an earlier reply")
         return repaired
@@ -1442,12 +1460,12 @@ class OrnithBackplane:
             if action_review and decision["addressee"] != "phosphor" and decision["invitation"] != "invited":
                 return "retry"
             return "accept" if decision["adequacy"] == "fulfills_request" else "retry"
+        if task_speech and decision["intent"] == "conversation":
+            self._admitted_conversation.set(data["latest_room_speech"])
         if decision["addressee"] != "phosphor":
             return "uncertain"
         if task_speech and decision["intent"] == "task":
             return "task", decision.get("acknowledgment", "")
-        if task_speech and decision["intent"] == "conversation":
-            self._admitted_conversation.set(data["latest_room_speech"])
         return "repeat" if decision["intent"] == "requested_words" else "respond"
 
     def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False):
@@ -1843,12 +1861,13 @@ class OrnithBackplane:
                       or (media is not None and media.visual_requires_tool and not rounds))
         if (admitted_conversation and media is not None and admitted_conversation == media.user_text
                 and audio_index is not None and not rounds and not result_names and not named_tools
-                and not needs_tool and not control_present(allowed)):
+                and not needs_tool):
             # Ordinary conversation can use the typed speech codec without resending
             # device tool schemas. A model-selected tools decision restores the full
             # real native menu in the normal generation below.
             try:
-                conversational = self._typed_public_speech(conversational_rendered, max_new_tokens, cancelled)
+                conversational = self._typed_public_speech(conversational_rendered, max_new_tokens, cancelled,
+                                                              allow_disposition=control_present(allowed))
             except (ValueError, RuntimeError) as error:
                 logging.getLogger(__name__).warning("Typed conversational draft rejected: %s", str(error)[:160])
             else:

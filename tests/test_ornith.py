@@ -162,6 +162,38 @@ class OrnithTests(unittest.TestCase):
                     assert turn.calls[0].name == "shell"
                     assert requests[2]["tools"] == tools
 
+    def test_uncertain_room_addressee_retains_model_owned_silence_and_speech(self):
+        from sophon_harness.conversation_recovery import CONTROL_TOOL, resolve_disposition, intent_messages
+        disposition = {"addressee_evidence": "", "addressee": "uncertain", "invitation": "uncertain",
+                       "evidence_kind": "uncertain", "intent": "conversation", "acknowledgment": ""}
+        for decision in ("speak", "ignore"):
+            with self.subTest(decision=decision):
+                requests = []
+                drafts = iter([completion(content=json.dumps(disposition)),
+                               completion(content=json.dumps({"decision": decision,
+                                                             "reply": "Good morning." if decision == "speak" else "",
+                                                             "delivery": "none"}))])
+                def handler(request):
+                    requests.append(json.loads(request.content))
+                    return next(drafts)
+                history = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": ""}]
+                caller = "Hello there, how are you?"
+                messages, choices = intent_messages(history, 1, caller, structured=True, task_speech=True)
+                with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+                    assert model.classify_conversation(messages, choices, cancelled=Event()) == "uncertain"
+                    turn = model.complete_turn(history, media=AudioTurn(b"", user_text=caller), tools=[CONTROL_TOOL],
+                                               audio_index=1, max_new_tokens=160, cancelled=Event())
+                assert requests[1]["response_format"]["json_schema"]["name"] == "public_speech"
+                if decision == "ignore":
+                    assert resolve_disposition(turn).disposition == "ignored"
+                else:
+                    assert turn.text == "Good morning."
+
+    def test_recognition_whitespace_is_normalized_without_changing_verbatim_requests(self):
+        from sophon_harness.ornith import _spoken_extensions
+        assert _spoken_extensions("Good morning.&nbsp;") == "Good morning."
+        assert _spoken_extensions("Write &nbsp; verbatim") == "Write &nbsp; verbatim"
+
     def test_copied_caller_prefix_is_recognized_as_a_draft_error(self):
         from sophon_harness.conversation_recovery import prefixed_caller_reply
 

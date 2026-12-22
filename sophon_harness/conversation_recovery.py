@@ -224,6 +224,8 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
                 "needs revision if any available interface could investigate or make progress. An unsupported claim "
                 "that requested work is complete also needs revision. For a request requiring actual work, a speech-only promise "
                 "to check or an acknowledgment alone is not completion; the next real tool action must still occur. "
+                "A speech-format or tool-protocol failure is not an answer to an ordinary conversational question. "
+                "Request a revised response when the current question can be answered directly. "
                 "A verified blocker, relevant clarification, or "
                 "direct conversational answer that requires no external evidence can be adequate."
             )
