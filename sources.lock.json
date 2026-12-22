@@ -82,10 +82,12 @@
   },
   "neural_commits": {
     "repository": "https://github.com/robit-man/neural-commits",
-    "commit": "02941f4450a668f5d2865cfc83e5aa8242e87158"
+    "commit": "02941f4450a668f5d2865cfc83e5aa8242e87158",
+    "optional": true
   },
   "neural_commits_bridge": {
     "repository": "https://github.com/robit-man/neural-commits-bridge",
-    "commit": "2d5ced637726e2d8dea3b0ad1c12cec029f217b0"
+    "commit": "2d5ced637726e2d8dea3b0ad1c12cec029f217b0",
+    "optional": true
   }
 }

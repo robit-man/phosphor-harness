@@ -147,7 +147,16 @@ class NeuralMemory:
 
     def status(self):
         if not self.available() or not self.database.exists():
-            return {"available": self.available(), "ready": 0, "pending": 0}
+            available = self.available()
+            status = {"available": available, "ready": 0, "pending": 0}
+            if not self.config:
+                try:
+                    reason = read_json(self.root / "neural-commits-unavailable.json", {}).get("reason")
+                    if reason:
+                        status["reason"] = reason
+                except (OSError, ValueError):
+                    pass
+            return status
         try:
             with self.connection() as database:
                 counts = {row[0]: row[1] for row in database.execute("SELECT status,count(*) FROM learning WHERE active=1 GROUP BY status")}

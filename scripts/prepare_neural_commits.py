@@ -13,7 +13,7 @@ from sophon_harness.neural_memory import fingerprint
 from sophon_harness.voice_enrollment import fingerprint as sha_file
 
 
-def prepare(root, sources, llama, model, voice_python, origin):
+def prepare(root, sources, llama, model, voice_python, origin, pins=None):
     binary_dir = llama.resolve().parent
     native = root / "neural-runtime"
     native.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -23,6 +23,12 @@ def prepare(root, sources, llama, model, voice_python, origin):
             raise RuntimeError(f"Native Neural Commits requires {name} from the model runtime")
     base = sources / "neural_commits"
     bridge = sources / "neural_commits_bridge"
+    if pins is not None:
+        for name, checkout in (("neural_commits", base), ("neural_commits_bridge", bridge)):
+            revision = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                                      capture_output=True, text=True).stdout.strip()
+            if revision != pins[name]["commit"]:
+                raise RuntimeError(f"Pinned source {name} is unavailable; authorize Git access and retry the installer")
     source = base / "tools/ncq2_gguf.c"
     hashes = {name: sha_file(binary_dir / name) for name in dependencies}
     hashes["runner"] = sha_file(source)
@@ -67,6 +73,7 @@ def prepare(root, sources, llama, model, voice_python, origin):
               "tools": str(base / "tools"), "bridge": str(bridge / "src"), "origin": origin,
               "voice_python": str(voice_python), "model_alias": "phosphor"}
     write_file(path, json.dumps(config, indent=2) + "\n")
+    (root / "neural-commits-unavailable.json").unlink(missing_ok=True)
 
 
 def main():
@@ -76,9 +83,16 @@ def main():
     parser.add_argument("--llama", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--voice-python", type=Path, required=True)
+    parser.add_argument("--pins", type=Path, required=True)
     parser.add_argument("--origin", default="http://127.0.0.1:18215")
     args = parser.parse_args()
-    prepare(args.root, args.sources, args.llama, args.model, args.voice_python, args.origin)
+    try:
+        prepare(args.root, args.sources, args.llama, args.model, args.voice_python, args.origin,
+                json.loads(args.pins.read_text()))
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        (args.root / "neural-commits-runtime.json").unlink(missing_ok=True)
+        write_file(args.root / "neural-commits-unavailable.json", json.dumps({"reason": str(error)[:400]}) + "\n")
+        raise
 
 
 if __name__ == "__main__":

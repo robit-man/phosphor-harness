@@ -541,7 +541,7 @@ llama=$(command -v "$llama") || fail "llama-server is missing"
 # Compile a CPU-only activation reader against the exact installed native GGUF runtime.
 if ! PYTHONPATH="$code:$sources/neural_commits/src:$sources/neural_commits_bridge/src" "$voice_python" \
         "$code/scripts/prepare_neural_commits.py" --root "$root" --sources "$sources" --llama "$llama" \
-        --model "$weights/backplane/model-q4_k_m.gguf" --voice-python "$voice_python"; then
+        --model "$weights/backplane/model-q4_k_m.gguf" --voice-python "$voice_python" --pins "$here/sources.lock.json"; then
     echo "Neural Commits native learning is unavailable on this runtime; normal episodic memory remains available." >&2
 fi
 if [[ "$prepare" == yes ]]; then
