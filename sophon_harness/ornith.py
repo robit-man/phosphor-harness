@@ -1221,6 +1221,8 @@ class OrnithBackplane:
         guidance = (
             ("The previous public speech draft had invalid formatting. " if repair else "Consider the latest caller and conversational evidence. ")
             + "Respond to their actual subject in your selected personality, using the relevant conversational history. "
+            "Choose substantive information from the supplied observations first. Express it in ordinary conversational language "
+            "that fits the caller's intended meaning. "
             "Keep your voice natural and direct. Finish the thought without a capability inventory, service offer or generic invitation. "
             "If device work or investigation is required, choose tools "
             "and leave reply empty so the native tool menu can be used next. A promise to check, inspect, or do work is a tools decision. "

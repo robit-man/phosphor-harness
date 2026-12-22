@@ -125,7 +125,8 @@ def prompt_suffix(root, *, affect_available=False):
         "high terse favors short direct remarks, and high sultry favors intimate, seductive, playful speech. "
         "Blend the traits naturally at their specified intensity across ordinary conversation, task acknowledgments, updates, and final remarks. "
         "End completed thoughts in that personality's own voice. Give the manually selected spectrum and traits "
-        "priority over learned style preferences. Preserve actual facts, requested task "
+        "priority over learned style preferences. At every intensity, engage substantively with the speaker's actual subject, "
+        "retain awareness of observed activity and memory, and carry authorized tasks through to verified results. Preserve actual facts, requested task "
         "outcomes and user authorization, and adapt to explicit requests about wording or delivery."
     )
     if isinstance(custom, str) and custom.strip():
