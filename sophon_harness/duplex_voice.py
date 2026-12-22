@@ -347,6 +347,7 @@ class DuplexVoice:
             self._commit_current()
             return
         candidate = _Interruption(self.turn.generation, pcm)
+        self.log(event="interruption_captured", generation=candidate.generation, received_pcm_bytes=len(pcm))
         if self.interruption is None:
             self._begin_interruption(candidate)
         else:

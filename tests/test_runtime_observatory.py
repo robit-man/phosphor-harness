@@ -157,3 +157,19 @@ def test_prism_speech_worker_packets_use_observed_clocks_without_spoken_text(tmp
     interval, = event_intervals(events)
     assert interval["packet"]["audio_seconds"] == 4.3
     assert interval["end"] > interval["start"]
+
+
+def test_interruption_capture_closes_hearing_during_an_existing_reply(tmp_path):
+    from sophon_harness.runtime_observatory import event_intervals
+    from sophon_harness.voice_activity import publish_activity
+    from sophon_harness.control import read_json
+
+    packets = [event_packet({"event": "turn_committed", "generation": 1}, 1),
+               event_packet({"event": "speech_detected"}, 2),
+               event_packet({"event": "interruption_captured", "generation": 1}, 3)]
+    for packet in packets:
+        publish_activity(tmp_path, packet["event"])
+    intervals = event_intervals(packets)
+    assert read_json(tmp_path / "state/voice-activity.json", {})["phase"] == "thinking"
+    assert next(row for row in intervals if row["channel"] == "INPUT")["end"] == 3
+    assert next(row for row in intervals if row["channel"] == "TASKS")["end"] is None

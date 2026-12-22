@@ -17,6 +17,7 @@ CHANNELS = ("INPUT", "HEARD", "INFERENCE", "TOOLS", "TASKS", "MEMORY", "IDENTITY
 DEFAULT_HUE = 37
 EVENT_CHANNEL = {
     "speech_detected": "INPUT", "draft_started": "INPUT", "draft_revised": "INPUT",
+    "interruption_captured": "INPUT",
     "turn_committed": "INPUT", "input.committed": "INPUT", "voice_transcript": "HEARD",
     "voice_model_started": "INFERENCE", "voice_model_timing": "INFERENCE", "voice_model_request": "INFERENCE",
     "tool_call": "TOOLS", "tool_result": "TOOLS", "tool_dispatch": "TOOLS", "tool_dispatch_end": "TOOLS", "task_resumed": "TASKS",
@@ -399,6 +400,8 @@ def event_intervals(events):
             continue
         if event in {"speech_detected", "client.speech_detected"}:
             begin(("capture",), packet)
+        elif event in {"interruption_captured", "interruption_assessment_started"}:
+            end(("capture",), packet)
         elif event in {"turn_committed", "input.committed"}:
             end(("capture",), packet)
             begin(("task", generation), packet, "TASKS")

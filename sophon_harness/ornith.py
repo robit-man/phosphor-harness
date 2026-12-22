@@ -1771,11 +1771,11 @@ class OrnithBackplane:
     def classify_conversation_audio(self, messages, choices, *, media, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False):
         if not media.admission_pcm or cancelled.is_set():
             return None
-        if (os.environ.get("PHOSPHOR_FAST_ACOUSTIC_ADMISSION") == "1" and "task" in choices
-                and not room_context and not action_review and not media.recognition_review):
+        if (os.environ.get("PHOSPHOR_FAST_ACOUSTIC_ADMISSION") == "1" and "respond" in choices
+                and not action_review and not media.recognition_review):
             data = json.loads(messages[-1]["content"])
             evidence = {key: data[key] for key in ("latest_room_speech", "recent_conversation",
-                                                   "ongoing_addressed_conversation") if key in data}
+                                                   "ongoing_addressed_conversation", "recent_unaddressed_room_speech") if key in data}
             try:
                 decision = self._acoustic_choice(media.admission_pcm,
                     "Listen to the caller and check the supplied transcript against the actual audio. "
@@ -1786,7 +1786,7 @@ class OrnithBackplane:
                     evidence, ("respond", "task", "review"), stage="acoustic_admission")
             except (ValueError, RuntimeError):
                 decision = None
-            if not cancelled.is_set() and decision in {"respond", "task"}:
+            if not cancelled.is_set() and decision in choices and decision in {"respond", "task"}:
                 self._admitted_conversation.set(data["latest_room_speech"] if decision == "respond" else None)
                 return decision
         system, user = messages

@@ -16,6 +16,8 @@ PHASES = {
     "client.speech_detected": "hearing",
     "draft_started": "thinking",
     "turn_committed": "thinking",
+    "interruption_captured": "thinking",
+    "interruption_assessment_started": "thinking",
     "input.committed": "thinking",
     "first_non_silent_pcm": "speaking",
     "progress_voice": "speaking",
