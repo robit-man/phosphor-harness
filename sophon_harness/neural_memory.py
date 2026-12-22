@@ -310,7 +310,9 @@ class NeuralMemory:
                 # never supply stale knowledge to a subsequent session.
                 return None
             result = store.backend.read(claim, ["value", "status"])
-            publish_runtime_event(self.root, {"event": "neural_memory_recalled", "status": "ok", "reason": match, "elapsed_s": round(time.monotonic()-started, 4)})
+            publish_runtime_event(self.root, {"event": "neural_memory_recalled", "status": "ok", "reason": match,
+                "fact_id": fact["fact_id"], "source_event_ids": [item["event_id"] for item in fact.get("support", [])],
+                "elapsed_s": round(time.monotonic()-started, 4)})
             return {**result, "subject": fact["subject"], "predicate": fact["predicate"], "source": claim["source"],
                      "revision": revision["head"], "evidence_digest": claim["evidence_digest"],
                      "match": match, "provenance": "qualified learned token readout"}
