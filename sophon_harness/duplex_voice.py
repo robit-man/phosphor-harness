@@ -626,10 +626,16 @@ class DuplexVoice:
             message = event.as_message()
             turn.messages.append(message)
             if event.text:
-                turn.buffering_pcm = True
-                turn.segment_complete = False
-                turn.playback_queued_until = None
-                turn.speech.append(_Speech(message, turn.received))
+                start = turn.speech[-1].end if turn.speech else 0
+                if start is None:
+                    start = turn.received
+                if turn.received == start:
+                    turn.buffering_pcm = True
+                    turn.segment_complete = False
+                    turn.playback_queued_until = None
+                # A native streamed prefix may have reached the player before
+                # the final text event. Associate those bytes with the utterance.
+                turn.speech.append(_Speech(message, start))
             if event.calls:
                 self.log(event="tool_call", names=[call.name for call in event.calls], generation=turn.generation)
         elif isinstance(event, NativeToolResult):

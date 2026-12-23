@@ -116,6 +116,26 @@ class OrnithTests(unittest.TestCase):
         self.assertNotIn("accept_reply", verdicts)
         self.assertEqual(media.admitted_public_reply, "They travel to warmer regions.")
 
+    def test_completed_task_review_retries_truncated_output_with_same_evidence(self):
+        from unittest.mock import patch
+
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            if len(requests) == 1:
+                return completion(content='{"decision":', finish="length")
+            return completion(content=json.dumps({"decision": "repair", "speech": "The field reads north.", "reason": ""}))
+
+        evidence = {"latest_room_speech": "Read the field", "current_task_receipts": [{"result": {"field": "north"}}],
+                    "proposed_response": "The field reads south."}
+        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+                self.assertEqual(model.review_completed_task([{"role": "user", "content": json.dumps(evidence)}],
+                                                            cancelled=Event()), ("repair", "The field reads north."))
+        self.assertEqual([request["max_tokens"] for request in requests], [256, 512])
+        self.assertEqual(requests[0]["messages"], requests[1]["messages"])
+
     def test_native_warmup_uses_same_system_and_tools_as_acoustic_turn(self):
         from types import SimpleNamespace
         from unittest.mock import patch

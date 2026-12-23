@@ -1540,6 +1540,31 @@ class OrnithBackplane:
         except (ValueError, RuntimeError, httpx.HTTPError) as error:
             logging.getLogger(__name__).info("Native acoustic prefix warmup deferred: %s", type(error).__name__)
 
+    @property
+    def direct_acoustic_streaming(self):
+        return (os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") == "native"
+                and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") == "stream")
+
+    def complete_direct_acoustic_turn(self, history, media, tools, audio_index, max_new_tokens, cancelled, *,
+                                      on_speech_prefix=None, trace_decode=None):
+        """Private original-style streaming qualification of the response-aligned native model."""
+        self.prepare_speculative_conversation_media(history, audio_index, media, cancelled, tools=tools,
+                                                    max_new_tokens=max_new_tokens, on_speech_prefix=on_speech_prefix)
+        if cancelled.is_set():
+            return None
+        candidate, media.speculative_response = media.speculative_response, None
+        native, media.speculative_native_turn = media.speculative_native_turn, None
+        if candidate is None:
+            return None
+        if candidate["decision"] == "elsewhere":
+            return NativeAssistantTurn("", (), disposition="ignored")
+        if candidate["decision"] == "task" and native is not None and native.calls:
+            return _spoken_turn(native)
+        text = _spoken_turn(NativeAssistantTurn(candidate["speech"], ())).text
+        if not text.strip() or copied_caller_reply(text, media.reference_transcript) or prefixed_caller_reply(text, media.reference_transcript):
+            return None
+        return NativeAssistantTurn(text, ())
+
     def prepare_speculative_conversation_media(self, history, audio_index, media, cancelled, *, on_speech_prefix=None,
                                                tools=(), max_new_tokens=768):
         """Start the trained direct response while independent recognition runs on the CPU."""
@@ -1571,6 +1596,14 @@ class OrnithBackplane:
                     words = json.loads('"' + match.group(1) + '"')
                 sentence = speakable_sentence(words)
                 if sentence is not None:
+                    if self.direct_acoustic_streaming:
+                        if not recognition.done():
+                            return
+                        reference = recognition.result()
+                        if (not reference or copied_caller_reply(sentence, reference)
+                                or prefixed_caller_reply(sentence, reference)):
+                            return
+                        sentence = _spoken_turn(NativeAssistantTurn(sentence, ())).text
                     on_speech_prefix(sentence)
                     prefix_sent = True
             except (ValueError, RuntimeError):
@@ -1718,8 +1751,9 @@ class OrnithBackplane:
             "speech": {"type": "string"}, "reason": {"type": "string"}},
             "required": ["decision", "speech", "reason"]}
         evidence = {key: data[key] for key in ("latest_room_speech", "acoustic_interpretation",
-                    "current_task_receipts", "proposed_response", "recent_conversation", "observed_runtime_state") if key in data}
-        response = self._chat([{"role": "system", "content": (
+                    "current_task_receipts", "proposed_response", "recent_conversation", "observed_runtime_state",
+                    "available_tool_interfaces") if key in data}
+        prompt = [{"role": "system", "content": (
             "The current addressed request has already been admitted and native actions have returned these receipts. "
             "Assess the proposed final speech against the actual request and the recorded successful or failed effects. "
             "Accept a complete, accurate natural answer supported by the evidence. If the available receipts already "
@@ -1728,10 +1762,23 @@ class OrnithBackplane:
             "native work is required because the necessary evidence or effect is missing; give the concrete reason. "
             "Choose clarify only if a meaningful ambiguity remains after the observed work, and write the concise question. "
             "No additional addressee decision is needed. Do not infer missing evidence from a prior conversational guess. "
-            "Use the recorded native result for the device on which that tool executed. Return JSON.")},
-            {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)}],
-            max_tokens=192, chat_template_kwargs={"enable_thinking": False}, response_format={
-                "type": "json_schema", "json_schema": {"name": "completed_task_review", "strict": True, "schema": schema}})
+            "Use the recorded native result for the device on which that tool executed. With accept, leave speech and reason empty. "
+            "With repair or clarify, write only the needed spoken content and leave reason empty. With retry, leave speech empty "
+            "and give the specific remaining work as a concise reason. Return JSON.")},
+            {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)}]
+        available = max(1, (self.context_window or 8192) - estimated_prompt_tokens(prompt, ()) - 256)
+        budget = min(256, available)
+        while True:
+            try:
+                response = self._chat(prompt, max_tokens=budget, chat_template_kwargs={"enable_thinking": False}, response_format={
+                    "type": "json_schema", "json_schema": {"name": "completed_task_review", "strict": True, "schema": schema}})
+                break
+            except OrnithTokenLimit:
+                if cancelled.is_set() or budget >= available:
+                    raise
+                budget = min(available, budget * 2)
+                if diagnostics := self._diagnostics.get():
+                    diagnostics(task_review_retry="output_budget", task_review_tokens=budget)
         result = _arguments(response.get("content"))
         if not Draft202012Validator(schema).is_valid(result):
             return None
@@ -2056,7 +2103,12 @@ class OrnithBackplane:
                     "leave speech empty and retain the original spoken words. If the independent recognition clearly establishes "
                     "an addressed ordinary request and the proposal fails to answer it, choose repair_reply and write the "
                     "actual natural answer. Choose task whenever the understood addressed request needs a native tool or verification; "
-                    "write only an optional natural acknowledgment of work yet to begin, with no claimed result. Choose review "
+                    "the available_tool_interfaces enumerate the capabilities actually accessible for this turn. "
+                    "When the method is unclear, the native planning path can combine general-purpose tools and discover additional interfaces. "
+                    "Treat an unsupported claim of missing access as a reason to choose task when an interface can fulfill the request. "
+                    "Judge the requested outcome itself. When the speaker asks for ordinary conversation, composition or a reaction "
+                    "based on supplied facts, repair an unnecessary request for external observations into an appropriate spoken reply. "
+                    "Write only an optional natural acknowledgment of work yet to begin, with no claimed result. Choose review "
                     "for materially conflicting speech evidence, unresolved meaning, unclear addressee or missing information. "
                     + native_guidance + ("The provisional speech begins with the complete caller transcript. "
                                          "Use repair_reply to produce intentional spoken content when appropriate. "

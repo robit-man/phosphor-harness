@@ -166,6 +166,8 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
         data["identity_observations"] = perception_evidence
     if runtime_state:
         data["observed_runtime_state"] = runtime_state
+    if available_tools:
+        data["available_tool_interfaces"] = list(available_tools)
     if draft is None:
         system = (
             "Determine the addressee and intent of the latest speech as Phosphor, a computer-based conversational participant. "
@@ -183,6 +185,9 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
             "statement, or follow-up. Choose UNCERTAIN when the addressee is genuinely unclear."
         )
         choices = ("ignore", "repeat", "respond", "uncertain")
+        if available_tools:
+            system += (" The available_tool_interfaces are actual capabilities of this computer. "
+                       "Use this evidence when deciding whether the addressed request requires a native action.")
         if task_speech:
             choices += ("task",)
             system += (" Choose TASK when the addressed caller requests concrete work that needs inspecting the device, "
@@ -202,8 +207,6 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
                 data["speaking_preferences"] = base[base.index(marker):].split("\n\n", 1)[0]
     else:
         data["proposed_response"] = draft
-        if available_tools:
-            data["available_tool_interfaces"] = list(available_tools)
         # Bind each observation to the native action that produced it. A raw
         # truncated JSON prefix can omit stdout or the command that establishes
         # what a returned number, path or status actually means.
