@@ -219,11 +219,15 @@ for plan in "${plans[@]}"; do
         if (( ${#profile_args[@]} )); then active_performance=$effective_performance; fi
         printf 'Phosphor backplane launch profile: %s, optional flags: %s\n' \
             "$active_performance" "${profile_args[*]:-none}"
+        thinker_slots=1
+        if [[ ${2:-} == --scoped && ${PHOSPHOR_TEST_THINKER_SLOTS:-1} == 2 ]]; then
+            thinker_slots=2
+        fi
         start "${launcher[@]}" --model "$model" --mmproj "$projector" \
             --alias phosphor --host 127.0.0.1 --port 18215 --no-webui --jinja \
             --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
-            "${device_args[@]}" "${placement_args[@]}" --ctx-size "$context" \
-            --parallel 1 "${cache_args[@]}" "${profile_args[@]}" "${sleep_args[@]}"
+            "${device_args[@]}" "${placement_args[@]}" --ctx-size "$((context * thinker_slots))" \
+            --parallel "$thinker_slots" "${cache_args[@]}" "${profile_args[@]}" "${sleep_args[@]}"
         probe_status=0
         ready http://127.0.0.1:18215/health "${pids[-1]}" 200 "$backplane_deadline" "$backplane_limit" || probe_status=$?
         if ((probe_status == 0 && ${#jetson_args[@]} == 0)); then

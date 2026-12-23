@@ -136,6 +136,33 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual([request["max_tokens"] for request in requests], [256, 512])
         self.assertEqual(requests[0]["messages"], requests[1]["messages"])
 
+    def test_parallel_native_admission_retains_disagreeing_draft_for_recovery(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        caller = "Check the currently available workspace."
+        reference = SimpleNamespace(recognize=lambda pcm, cancelled: caller, close=lambda: None)
+        requests = []
+
+        def handler(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            if payload.get("response_format", {}).get("json_schema", {}).get("name") == "native_acoustic_admission":
+                return completion(content=json.dumps({"decision": "task"}))
+            return completion(content="Would you like me to check that?")
+
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+        tool = {"type": "function", "function": {"name": "shell", "description": "Run a command",
+                "parameters": {"type": "object", "properties": {}}}}
+        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native",
+                                      "PHOSPHOR_SPECULATIVE_REPLY_ADMISSION": "stream-admission"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler), reference=reference) as model:
+                media = AudioTurn(bytes(3200))
+                self.assertIsNone(model.complete_direct_acoustic_turn(history, media, [tool], 1, 256, Event()))
+        self.assertEqual(media.speculative_admission, "task")
+        self.assertEqual(media.speculative_response["decision"], "reply")
+        self.assertGreaterEqual(len(requests), 2)
+
     def test_native_stream_with_independent_evidence_retains_audio_and_native_tools(self):
         from types import SimpleNamespace
         from unittest.mock import patch

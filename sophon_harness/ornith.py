@@ -7,7 +7,7 @@ import asyncio
 from collections import Counter
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, replace
 from datetime import date
 from threading import Event
@@ -179,6 +179,7 @@ class AudioTurn:
     conversational: bool = False
     admitted_public_reply: str | None = None
     speculative_response: dict | None = None
+    speculative_admission: str | None = None
     speculative_reply_verified: bool = False
     speculative_task_verified: bool = False
     speculative_native_turn: NativeAssistantTurn | None = None
@@ -1544,7 +1545,29 @@ class OrnithBackplane:
     @property
     def direct_acoustic_streaming(self):
         return (os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") == "native"
-                and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream", "stream-evidence"})
+                and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream", "stream-evidence", "stream-admission"})
+
+    def classify_native_acoustic_admission(self, reference, history, tools, cancelled):
+        """Use the resident comprehension model to decide whether native effects are needed."""
+        if cancelled.is_set() or not reference:
+            return None
+        schema = {"type": "object", "additionalProperties": False, "properties": {
+            "decision": {"type": "string", "enum": ["reply", "task", "elsewhere", "review"]}}, "required": ["decision"]}
+        evidence = {"latest_speech": reference, "recent_dialogue": [row for row in history[:-1]
+                    if row.get("role") in {"user", "assistant"}][-4:],
+                    "available_tools": [tool["function"]["name"] for tool in tools]}
+        result = self._chat([{"role": "system", "content": (
+            "Interpret the latest speech in the actual conversation. Choose reply for an addressed ordinary question, "
+            "creative request, reaction, or answer that can be given from knowledge and supplied facts. Choose task when "
+            "the desired result requires observing or changing external state, using a requested tool, or verifying current "
+            "information. Consider the available native interfaces, including general-purpose tools. Choose elsewhere "
+            "only with positive evidence of another addressee or unrelated room conversation. Choose review when the "
+            "meaning or addressee is genuinely unresolved. Return JSON.")},
+            {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)}],
+            max_tokens=24, chat_template_kwargs={"enable_thinking": False}, timing_stage="parallel_native_admission",
+            response_format={"type": "json_schema", "json_schema": {"name": "native_acoustic_admission", "strict": True, "schema": schema}})
+        decision = _arguments(result.get("content")).get("decision")
+        return decision if decision in {"reply", "task", "elsewhere", "review"} and not cancelled.is_set() else None
 
     def complete_direct_acoustic_turn(self, history, media, tools, audio_index, max_new_tokens, cancelled, *,
                                       on_speech_prefix=None, trace_decode=None):
@@ -1553,10 +1576,13 @@ class OrnithBackplane:
                                                     max_new_tokens=max_new_tokens, on_speech_prefix=on_speech_prefix)
         if cancelled.is_set():
             return None
-        candidate, media.speculative_response = media.speculative_response, None
-        native, media.speculative_native_turn = media.speculative_native_turn, None
+        candidate, native = media.speculative_response, media.speculative_native_turn
         if candidate is None:
             return None
+        if (os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") == "stream-admission"
+                and media.speculative_admission != candidate["decision"]):
+            return None
+        media.speculative_response = media.speculative_native_turn = None
         if candidate["decision"] == "elsewhere":
             return NativeAssistantTurn("", (), disposition="ignored")
         if candidate["decision"] == "task" and native is not None and native.calls:
@@ -1577,7 +1603,8 @@ class OrnithBackplane:
         native = version == "native"
         schema = DIRECT_AUDIO_RESPONSE_SCHEMA if version == "1" else DIRECT_AUDIO_RESPONSE_V2_SCHEMA
         prompt = self._speculative_prompt(history, audio_index, version, pcm)
-        executor = ThreadPoolExecutor(max_workers=1)
+        parallel_admission = native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") == "stream-admission"
+        executor = ThreadPoolExecutor(max_workers=2 if parallel_admission else 1)
         recognition = executor.submit(self.reference.recognize, _condition_recognition_pcm(pcm), cancelled)
         media.reference_recognition = recognition
 
@@ -1586,6 +1613,15 @@ class OrnithBackplane:
                 media.reference_transcript = result.result()
 
         recognition.add_done_callback(record_reference)
+        admission = None
+        if parallel_admission:
+            def assess():
+                try:
+                    reference = recognition.result(timeout=8)
+                    return self.classify_native_acoustic_admission(reference, history, tools, cancelled)
+                except (ValueError, RuntimeError, TimeoutError, httpx.HTTPError):
+                    return None
+            admission = executor.submit(copy_context().run, assess)
         prefix_sent = False
 
         def prepare_prefix(content):
@@ -1606,6 +1642,8 @@ class OrnithBackplane:
                 if sentence is not None:
                     if self.direct_acoustic_streaming:
                         if not recognition.done():
+                            return
+                        if admission is not None and (not admission.done() or admission.result() != "reply"):
                             return
                         reference = recognition.result()
                         if (not reference or copied_caller_reply(sentence, reference)
@@ -1666,6 +1704,8 @@ class OrnithBackplane:
                                         "interpretation": "independent_recognition_for_speculative_draft"}
             media.speculative_response = candidate
             media.speculative_native_turn = native_turn
+            if admission is not None:
+                media.speculative_admission = admission.result(timeout=8)
             media.pcm = b""
             if diagnostics := self._diagnostics.get():
                 diagnostics(speculative_decision=candidate["decision"],
