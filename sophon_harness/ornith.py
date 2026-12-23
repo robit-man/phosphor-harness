@@ -27,13 +27,15 @@ from jsonschema import Draft202012Validator, ValidationError
 from referencing import Registry
 from training_suite.evals.audio_bridge import parse_tagged_audio_evidence
 from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall, validate_visible_turn
-from training_suite.sophon_speech import validate_speech_text
+from training_suite.sophon_speech import speakable_sentence, validate_speech_text
 from training_suite.sophon_affect import POINT_CUE_GUIDANCE, STYLES, GRADES, split_affect
 from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
 from training_suite.sophon_speculative_response import (
     DIRECT_AUDIO_RESPONSE_INSTRUCTION, DIRECT_AUDIO_RESPONSE_PROMPT, DIRECT_AUDIO_RESPONSE_SCHEMA,
     DIRECT_AUDIO_RESPONSE_V2_PROMPT, DIRECT_AUDIO_RESPONSE_V2_SCHEMA,
+    DIRECT_AUDIO_RESPONSE_V3_PROMPT,
+    NATIVE_ACOUSTIC_TURN_PROMPT,
 )
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
@@ -178,6 +180,8 @@ class AudioTurn:
     speculative_response: dict | None = None
     speculative_reply_verified: bool = False
     speculative_task_verified: bool = False
+    speculative_native_turn: NativeAssistantTurn | None = None
+    admitted_native_turn: NativeAssistantTurn | None = None
     request_complete: bool = False
     clarification_emitted: bool = False
     perception_provider: object = None
@@ -763,8 +767,8 @@ class OrnithBackplane:
 
         return asyncio.run(post())
 
-    def _stream_chat(self, payload, progress):
-        cancelled = self._cancel.get()
+    def _stream_chat(self, payload, progress, content_callback=None):
+        cancelled = self._cancel.get() or Event()
         self._await_idle_learning(cancelled)
 
         async def decode():
@@ -778,7 +782,7 @@ class OrnithBackplane:
                     if not response.is_success:
                         await self._wait_connection(response.aread(), cancelled)
                         return response
-                    stream = ProgressChatStream(progress)
+                    stream = ProgressChatStream(progress or (lambda *_args: None))
                     lines = response.aiter_lines()
                     while True:
                         try:
@@ -788,7 +792,10 @@ class OrnithBackplane:
                         if line == "data: [DONE]":
                             break
                         if line.startswith("data: "):
-                            stream.feed(json.loads(line[6:]))
+                            frame = json.loads(line[6:])
+                            stream.feed(frame)
+                            if content_callback is not None:
+                                content_callback("".join(stream.parts))
                     return httpx.Response(response.status_code, json=stream.response(), request=request)
                 finally:
                     await response.aclose()
@@ -825,7 +832,8 @@ class OrnithBackplane:
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
             return None
 
-    def _chat(self, messages, *, max_tokens, narrate_progress=False, workflow=(), preferred_tools=(), **options):
+    def _chat(self, messages, *, max_tokens, narrate_progress=False, workflow=(), preferred_tools=(),
+              content_callback=None, timing_stage=None, **options):
         progress = self._progress.get() if narrate_progress else None
         diagnostics = self._diagnostics.get() if narrate_progress else None
         if progress is not None:
@@ -900,7 +908,7 @@ class OrnithBackplane:
                 started = time.monotonic()
                 timing = self._timing.get()
                 schema = payload.get("response_format", {}).get("json_schema", {})
-                stage = schema.get("name") or (
+                stage = timing_stage or schema.get("name") or (
                     "multimodal" if any(isinstance(item.get("content"), list)
                                         for item in payload["messages"]) else "native")
                 request_id = uuid4().hex if timing is not None else None
@@ -915,7 +923,7 @@ class OrnithBackplane:
                     timing(phase="start", request_id=request_id, stage=stage, **request_metrics)
                 response = None
                 try:
-                    response = (self._stream_chat(payload, progress) if progress is not None else
+                    response = (self._stream_chat(payload, progress, content_callback) if progress is not None or content_callback is not None else
                                 self._post("/v1/chat/completions", json=payload))
                 finally:
                     if timing is not None:
@@ -1487,10 +1495,11 @@ class OrnithBackplane:
         failure = _PUBLIC_SPEECH_FAILURE if isinstance(last_error, OrnithSpeechFormatError) else _NATIVE_TOOL_FAILURE
         return NativeAssistantTurn(failure, ())
 
-    def prepare_speculative_conversation_media(self, history, audio_index, media, cancelled):
+    def prepare_speculative_conversation_media(self, history, audio_index, media, cancelled, *, on_speech_prefix=None,
+                                               tools=(), max_new_tokens=768):
         """Start the trained direct response while independent recognition runs on the CPU."""
         version = os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE")
-        if (version not in {"1", "2"} or self.reference is None
+        if (version not in {"1", "2", "3", "native"} or self.reference is None
                 or media is None or not media.pcm or media.image is not None or cancelled.is_set()):
             return
         pcm = media.pcm
@@ -1499,9 +1508,11 @@ class OrnithBackplane:
         conversation = [{"role": row["role"], "content": row["content"]} for row in history[:audio_index]
                         if row["role"] in {"user", "assistant"} and isinstance(row.get("content"), str)
                         and row["content"].strip()]
-        schema = DIRECT_AUDIO_RESPONSE_V2_SCHEMA if version == "2" else DIRECT_AUDIO_RESPONSE_SCHEMA
-        instruction = DIRECT_AUDIO_RESPONSE_V2_PROMPT if version == "2" else DIRECT_AUDIO_RESPONSE_PROMPT
-        if version == "2" and history:
+        native = version == "native"
+        schema = DIRECT_AUDIO_RESPONSE_SCHEMA if version == "1" else DIRECT_AUDIO_RESPONSE_V2_SCHEMA
+        instruction = {"1": DIRECT_AUDIO_RESPONSE_PROMPT, "2": DIRECT_AUDIO_RESPONSE_V2_PROMPT,
+                       "3": DIRECT_AUDIO_RESPONSE_V3_PROMPT, "native": NATIVE_ACOUSTIC_TURN_PROMPT}[version]
+        if version != "1" and history:
             base = history[0].get("content", "")
             marker = "Personality and vocal delivery preferences."
             if isinstance(base, str) and marker in base:
@@ -1510,15 +1521,62 @@ class OrnithBackplane:
                   {"role": "user", "content": [_audio_part(pcm), {"type": "text", "text": DIRECT_AUDIO_RESPONSE_INSTRUCTION}]}]
         executor = ThreadPoolExecutor(max_workers=1)
         recognition = executor.submit(self.reference.recognize, _condition_recognition_pcm(pcm), cancelled)
+        prefix_sent = False
+
+        def prepare_prefix(content):
+            nonlocal prefix_sent
+            if prefix_sent or cancelled.is_set():
+                return
+            # A typed reply decision must precede the speech string. Parse the
+            # valid JSON string prefix without releasing any public audio.
+            try:
+                if native:
+                    words = content.split("<tool_call>", 1)[0]
+                else:
+                    match = re.match(r'^\s*\{\s*"decision"\s*:\s*"reply"\s*,\s*"speech"\s*:\s*"((?:[^"\\]|\\.)*)', content)
+                    if not match:
+                        return
+                    words = json.loads('"' + match.group(1) + '"')
+                sentence = speakable_sentence(words)
+                if sentence is not None:
+                    on_speech_prefix(sentence)
+                    prefix_sent = True
+            except (ValueError, RuntimeError):
+                pass
+
         try:
-            message = self._chat(prompt, max_tokens=256, chat_template_kwargs={"enable_thinking": False},
-                                 response_format={"type": "json_schema", "json_schema": {
-                                     "name": "speculative_acoustic_response", "strict": True,
-                                     "schema": schema}})
+            if native:
+                from .conversation_recovery import CONTROL_TOOL
+                native_tools = active_tools(tools, history, audio_index)
+                if not control_present(native_tools):
+                    native_tools.append(CONTROL_TOOL)
+                options = {"tools": native_tools, "tool_choice": "auto", "timing_stage": "speculative_native_turn"}
+            else:
+                options = {"response_format": {"type": "json_schema", "json_schema": {
+                    "name": "speculative_acoustic_response", "strict": True, "schema": schema}}}
+            message = self._chat(prompt, max_tokens=max(768, max_new_tokens) if native and native_tools else max_new_tokens if native else 256,
+                                 chat_template_kwargs={"enable_thinking": False},
+                                 content_callback=prepare_prefix if on_speech_prefix is not None and version != "1" else None,
+                                 **options)
             if cancelled.is_set():
                 return
-            candidate = _arguments(message.get("content"))
-            Draft202012Validator(schema).validate(candidate)
+            native_turn = None
+            if native:
+                native_turn = validate_visible_turn(self._decode(message, native_tools))
+                schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in native_tools}
+                for call in native_turn.calls:
+                    Draft202012Validator(schemas[call.name], registry=Registry()).validate(call.arguments)
+                if len(native_turn.calls) == 1 and native_turn.calls[0].name == CONTROL_NAME:
+                    action = native_turn.calls[0].arguments
+                    candidate = {"decision": "elsewhere" if action["action"] == "ignore" else "reply",
+                                 "speech": action.get("text", "")}
+                    native_turn = None
+                else:
+                    candidate = {"decision": "task" if native_turn.calls else "reply", "speech": native_turn.text,
+                                 "native_calls": [call.as_message_call() for call in native_turn.calls]}
+            else:
+                candidate = _arguments(message.get("content"))
+                Draft202012Validator(schema).validate(candidate)
             reference = recognition.result(timeout=8)
             if cancelled.is_set() or not reference:
                 return
@@ -1528,6 +1586,7 @@ class OrnithBackplane:
             media.recognition_review = {"independent_transcript": reference,
                                         "interpretation": "independent_recognition_for_speculative_draft"}
             media.speculative_response = candidate
+            media.speculative_native_turn = native_turn
             media.pcm = b""
             if diagnostics := self._diagnostics.get():
                 diagnostics(speculative_decision=candidate["decision"],
@@ -1616,7 +1675,7 @@ class OrnithBackplane:
 
     def review_completed_task(self, messages, *, cancelled):
         """Judge a proposed final response using the already executed native receipts."""
-        if os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") != "2" or cancelled.is_set():
+        if os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") not in {"2", "3", "native"} or cancelled.is_set():
             return None
         data = json.loads(messages[-1]["content"])
         if not data.get("current_task_receipts"):
@@ -1929,7 +1988,8 @@ class OrnithBackplane:
                     and not data.get("recent_unaddressed_room_speech") and media.reference_transcript):
                 try:
                     reply = _spoken_turn(NativeAssistantTurn(candidate["speech"], ())).text
-                    if reply.strip() and not copied_caller_reply(reply, media.reference_transcript):
+                    if (reply.strip() and not copied_caller_reply(reply, media.reference_transcript)
+                            and not prefixed_caller_reply(reply, media.reference_transcript)):
                         media.admitted_public_reply = reply
                         media.speculative_reply_verified = True
                         self._admitted_conversation.set(media.user_text)
@@ -1939,8 +1999,16 @@ class OrnithBackplane:
                         return "respond"
                 except (ValueError, RuntimeError, TypeError):
                     pass
+            verdicts = ["accept_reply", "repair_reply", "task", "review"]
+            native_turn = media.speculative_native_turn
+            native_guidance = ""
+            if native_turn is not None and native_turn.calls:
+                verdicts.append("accept_task")
+                native_guidance = ("Choose accept_task when the proposed native actions advance the actual addressed request, "
+                                   "their arguments follow the independently recognized intent, and the actions are authorized. "
+                                   "Use task instead when the speaker requires a different or further native plan. ")
             schema = {"type": "object", "additionalProperties": False, "properties": {
-                "decision": {"type": "string", "enum": ["accept_reply", "repair_reply", "task", "review"]},
+                "decision": {"type": "string", "enum": verdicts},
                 "speech": {"type": "string"}}, "required": ["decision", "speech"]}
             try:
                 result = self._chat([{"role": "system", "content": (
@@ -1952,7 +2020,8 @@ class OrnithBackplane:
                     "an addressed ordinary request and the proposal fails to answer it, choose repair_reply and write the "
                     "actual natural answer. Choose task whenever the understood addressed request needs a native tool or verification; "
                     "write only an optional natural acknowledgment of work yet to begin, with no claimed result. Choose review "
-                    "for materially conflicting speech evidence, unresolved meaning, unclear addressee or missing information. Return JSON.")},
+                    "for materially conflicting speech evidence, unresolved meaning, unclear addressee or missing information. "
+                    + native_guidance + "Return JSON.")},
                     {"role": "user", "content": json.dumps({"conversation": data, "candidate": candidate,
                         "independent_transcript": media.reference_transcript}, ensure_ascii=False)}],
                     max_tokens=192, chat_template_kwargs={"enable_thinking": False}, response_format={
@@ -1975,6 +2044,11 @@ class OrnithBackplane:
                         return "respond"
                 if not cancelled.is_set() and verdict == "task" and "task" in choices:
                     media.speculative_task_verified = True
+                    return "task", review["speech"]
+                if (not cancelled.is_set() and verdict == "accept_task" and "task" in choices
+                        and native_turn is not None and native_turn.calls):
+                    media.speculative_task_verified = True
+                    media.admitted_native_turn = NativeAssistantTurn("", native_turn.calls)
                     return "task", review["speech"]
             except (ValueError, RuntimeError, KeyError, TypeError, ValidationError, httpx.HTTPError):
                 pass

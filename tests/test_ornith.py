@@ -27,6 +27,20 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
+    def test_native_tool_budget_counts_acoustic_positions_not_transport_bytes(self):
+        from sophon_harness.context_compaction import estimated_prompt_tokens, fit_tool_menu
+
+        audio = BytesIO()
+        with wave.open(audio, "wb") as stream:
+            stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            stream.writeframes(bytes(16_000 * 2 * 12))
+        messages = [{"role": "user", "content": [{"type": "input_audio", "input_audio": {
+            "data": base64.b64encode(audio.getvalue()).decode("ascii")}}]}]
+        tools = [{"type": "function", "function": {"name": name, "description": "Available native function",
+                  "parameters": {"type": "object", "properties": {}}}} for name in ("shell", "tool_search", "inspect")]
+        self.assertLess(estimated_prompt_tokens(messages, tools), 1024)
+        self.assertEqual(fit_tool_menu(messages, tools, 1024), tools)
+
     def test_speculative_acoustic_response_requires_independent_native_review(self):
         from types import SimpleNamespace
         from unittest.mock import patch
