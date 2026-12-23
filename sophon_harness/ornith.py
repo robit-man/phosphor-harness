@@ -1495,6 +1495,51 @@ class OrnithBackplane:
         failure = _PUBLIC_SPEECH_FAILURE if isinstance(last_error, OrnithSpeechFormatError) else _NATIVE_TOOL_FAILURE
         return NativeAssistantTurn(failure, ())
 
+    def _speculative_prompt(self, history, audio_index, version, pcm=None):
+        # Use the same acoustic instruction the response projector was fitted on.
+        # Prior conversational turns provide context without a new inference pass.
+        conversation = [{"role": row["role"], "content": row["content"]} for row in history[:audio_index]
+                        if row["role"] in {"user", "assistant"} and isinstance(row.get("content"), str)
+                        and row["content"].strip()]
+        instruction = {"1": DIRECT_AUDIO_RESPONSE_PROMPT, "2": DIRECT_AUDIO_RESPONSE_V2_PROMPT,
+                       "3": DIRECT_AUDIO_RESPONSE_V3_PROMPT, "native": NATIVE_ACOUSTIC_TURN_PROMPT}[version]
+        if version != "1" and history:
+            base = history[0].get("content", "")
+            marker = "Personality and vocal delivery preferences."
+            if isinstance(base, str) and marker in base:
+                instruction += "\n\n" + base[base.index(marker):].split("\n\n", 1)[0]
+        user_content = [{"type": "text", "text": DIRECT_AUDIO_RESPONSE_INSTRUCTION}]
+        if pcm is not None:
+            user_content.insert(0, _audio_part(pcm))
+        return [{"role": "system", "content": instruction}, *conversation[-4:],
+                {"role": "user", "content": user_content}]
+
+    @staticmethod
+    def _speculative_tools(tools, history, audio_index):
+        from .conversation_recovery import CONTROL_TOOL
+        native_tools = active_tools(tools, history, audio_index)
+        if not control_present(native_tools):
+            native_tools.append(CONTROL_TOOL)
+        return native_tools
+
+    def warm_speculative_prefix(self, history, tools, *, timing=None):
+        """Warm the exact stable native tool/system prefix without audio or tool dispatch."""
+        if os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") != "native" or self.reference is None:
+            return
+        audio_index = len(history) - 1
+        prompt = self._speculative_prompt(history, audio_index, "native")
+        native_tools = self._speculative_tools(tools, history, audio_index)
+        try:
+            with self.interruptible(Event(), timing=timing):
+                self._chat(prompt, tools=native_tools, tool_choice="auto", max_tokens=1,
+                           timing_stage="native_acoustic_prefix_warmup")
+        except OrnithTokenLimit:
+            # The one-token warmup deliberately exhausts its output budget.
+            # The server's evaluated prompt remains available for reuse.
+            pass
+        except (ValueError, RuntimeError, httpx.HTTPError) as error:
+            logging.getLogger(__name__).info("Native acoustic prefix warmup deferred: %s", type(error).__name__)
+
     def prepare_speculative_conversation_media(self, history, audio_index, media, cancelled, *, on_speech_prefix=None,
                                                tools=(), max_new_tokens=768):
         """Start the trained direct response while independent recognition runs on the CPU."""
@@ -1503,22 +1548,9 @@ class OrnithBackplane:
                 or media is None or not media.pcm or media.image is not None or cancelled.is_set()):
             return
         pcm = media.pcm
-        # Use the same acoustic instruction the response projector was fitted on.
-        # Prior conversational turns provide context without a new inference pass.
-        conversation = [{"role": row["role"], "content": row["content"]} for row in history[:audio_index]
-                        if row["role"] in {"user", "assistant"} and isinstance(row.get("content"), str)
-                        and row["content"].strip()]
         native = version == "native"
         schema = DIRECT_AUDIO_RESPONSE_SCHEMA if version == "1" else DIRECT_AUDIO_RESPONSE_V2_SCHEMA
-        instruction = {"1": DIRECT_AUDIO_RESPONSE_PROMPT, "2": DIRECT_AUDIO_RESPONSE_V2_PROMPT,
-                       "3": DIRECT_AUDIO_RESPONSE_V3_PROMPT, "native": NATIVE_ACOUSTIC_TURN_PROMPT}[version]
-        if version != "1" and history:
-            base = history[0].get("content", "")
-            marker = "Personality and vocal delivery preferences."
-            if isinstance(base, str) and marker in base:
-                instruction += "\n\n" + base[base.index(marker):].split("\n\n", 1)[0]
-        prompt = [{"role": "system", "content": instruction}, *conversation[-4:],
-                  {"role": "user", "content": [_audio_part(pcm), {"type": "text", "text": DIRECT_AUDIO_RESPONSE_INSTRUCTION}]}]
+        prompt = self._speculative_prompt(history, audio_index, version, pcm)
         executor = ThreadPoolExecutor(max_workers=1)
         recognition = executor.submit(self.reference.recognize, _condition_recognition_pcm(pcm), cancelled)
         prefix_sent = False
@@ -1546,10 +1578,7 @@ class OrnithBackplane:
 
         try:
             if native:
-                from .conversation_recovery import CONTROL_TOOL
-                native_tools = active_tools(tools, history, audio_index)
-                if not control_present(native_tools):
-                    native_tools.append(CONTROL_TOOL)
+                native_tools = self._speculative_tools(tools, history, audio_index)
                 options = {"tools": native_tools, "tool_choice": "auto", "timing_stage": "speculative_native_turn"}
             else:
                 options = {"response_format": {"type": "json_schema", "json_schema": {
@@ -1591,9 +1620,13 @@ class OrnithBackplane:
             if diagnostics := self._diagnostics.get():
                 diagnostics(speculative_decision=candidate["decision"],
                             speculative_speech_characters=len(candidate["speech"]),
-                            speculative_response_version=version)
+                            speculative_response_version=version,
+                            speculative_candidate_speech=candidate["speech"][:4096],
+                            speculative_candidate_tools=[call.name for call in native_turn.calls] if native_turn else [])
         except (ValueError, RuntimeError, TimeoutError, ValidationError, httpx.HTTPError) as error:
             logging.getLogger(__name__).info("Speculative acoustic response deferred: %s", type(error).__name__)
+            if diagnostics := self._diagnostics.get():
+                diagnostics(speculative_response_version=version, speculative_failure=type(error).__name__)
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 

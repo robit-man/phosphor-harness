@@ -286,12 +286,26 @@ class DuplexVoice:
                 turn.heard = model_audio.user_text or ""
                 log_transcript()
 
-    def _draft(self, through=None, *, pcm=None):
-        self.number += 1
+    def _conversation_messages(self):
         messages = [{"role": "system", "content": self.profile["system_prompt"] + prompt_suffix(
             self.preferences_root, affect_available=os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1")}]
         for previous in self.history:
             messages.extend(previous)
+        return messages
+
+    def warm_native_prefix(self):
+        if os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") != "native":
+            return
+        from .tools import TURN_AUDIO_TOOL
+        messages = [*self._conversation_messages(), {"role": "user", "content": ""}]
+        def timing(**fields):
+            self.log(event="voice_model_started" if fields.get("phase") == "start" else "voice_model_timing",
+                     generation=0, committed=False, **fields)
+        self.runtime.warm_acoustic_prefix(messages, [*self.tools.definitions, TURN_AUDIO_TOOL], timing=timing)
+
+    def _draft(self, through=None, *, pcm=None):
+        self.number += 1
+        messages = self._conversation_messages()
         messages.append({"role": "user", "content": "", "voice_turn": self.number})
         turn = self.turn = _Turn(self.number, self.prefix, password=self.tools.password_request,
                                  resource_future=self.resource_future)
@@ -859,6 +873,7 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                         waiting = False
 
                     try:
+                        loop.warm_native_prefix()
                         _capture_stream(microphone, capture_channels, capture_channel, loop,
                                         verify_route, listening, replay)
                     finally:

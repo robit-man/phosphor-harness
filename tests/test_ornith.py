@@ -116,6 +116,29 @@ class OrnithTests(unittest.TestCase):
         self.assertNotIn("accept_reply", verdicts)
         self.assertEqual(media.admitted_public_reply, "They travel to warmer regions.")
 
+    def test_native_warmup_uses_same_system_and_tools_as_acoustic_turn(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        requests = []
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content="A short reply.", finish="length" if len(requests) == 1 else "stop")
+
+        reference = SimpleNamespace(recognize=lambda pcm, cancelled: "Say a short reply.", close=lambda: None)
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+        tool = {"type": "function", "function": {"name": "shell", "description": "Run a command",
+                "parameters": {"type": "object", "properties": {}}}}
+        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler), reference=reference) as model:
+                model.warm_speculative_prefix(history, [tool])
+                model.prepare_speculative_conversation_media(history, 1, AudioTurn(bytes(3200)), Event(), tools=[tool])
+        self.assertEqual(requests[0]["max_tokens"], 1)
+        self.assertEqual(requests[0]["messages"][0], requests[1]["messages"][0])
+        self.assertEqual(requests[0]["tools"], requests[1]["tools"])
+        self.assertEqual(requests[0]["messages"][-1]["content"][0]["type"], "text")
+        self.assertEqual(requests[1]["messages"][-1]["content"][0]["type"], "input_audio")
+
     def test_interruption_uses_independent_recognition_and_native_semantic_decision(self):
         from types import SimpleNamespace
 
