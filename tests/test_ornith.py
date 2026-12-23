@@ -163,6 +163,43 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(media.speculative_response["decision"], "reply")
         self.assertGreaterEqual(len(requests), 2)
 
+    def test_native_private_prefix_prepares_before_independent_words(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        ready = Event()
+        published, approvals = [], []
+
+        def recognize(_pcm, _cancelled):
+            assert ready.wait(2)
+            return "What happens to leaves in autumn?"
+
+        reference = SimpleNamespace(recognize=recognize, close=lambda: None)
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+        answer = "Leaves change color in the autumn."
+
+        def prefix(text):
+            published.append(text)
+            assert not approvals
+            ready.set()
+
+        def generate(_prompt, *, content_callback, **_options):
+            content_callback("Leaves change ")
+            assert published == ["Leaves change"]
+            # The final native reply and completed recognition can authorize
+            # the existing private stream even if decoding finished first.
+            return {"content": answer, "tool_calls": []}
+
+        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native",
+                                      "PHOSPHOR_SPECULATIVE_REPLY_ADMISSION": "stream-private-direct"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith", reference=reference) as model:
+                with patch.object(model, "_chat", side_effect=generate):
+                    turn = model.complete_direct_acoustic_turn(history, AudioTurn(bytes(3200)), [], 1, 256, Event(),
+                                                              on_speech_prefix=prefix,
+                                                              on_speech_approved=lambda: approvals.append(True))
+        self.assertEqual(turn.text, answer)
+        self.assertEqual(approvals, [True])
+
     def test_native_stream_with_independent_evidence_retains_audio_and_native_tools(self):
         from types import SimpleNamespace
         from unittest.mock import patch

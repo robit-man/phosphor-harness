@@ -183,6 +183,7 @@ class AudioTurn:
     speculative_reply_verified: bool = False
     speculative_task_verified: bool = False
     speculative_native_turn: NativeAssistantTurn | None = None
+    speculative_speech_prefix: str = ""
     admitted_native_turn: NativeAssistantTurn | None = None
     request_complete: bool = False
     clarification_emitted: bool = False
@@ -1545,11 +1546,19 @@ class OrnithBackplane:
     @property
     def direct_acoustic_streaming(self):
         return (os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") == "native"
-                and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream", "stream-evidence", "stream-admission", "stream-incremental"})
+                and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
+                    "stream", "stream-evidence", "stream-admission", "stream-incremental",
+                    "stream-private", "stream-private-direct"})
 
     @property
     def incremental_acoustic_speech(self):
-        return self.direct_acoustic_streaming and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") == "stream-incremental"
+        return self.direct_acoustic_streaming and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
+            "stream-incremental", "stream-private", "stream-private-direct"}
+
+    @property
+    def private_acoustic_prefix_approval(self):
+        return self.direct_acoustic_streaming and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
+            "stream-private", "stream-private-direct"}
 
     def classify_native_acoustic_admission(self, reference, history, tools, cancelled, runtime_state=None):
         """Use the resident comprehension model to decide whether native effects are needed."""
@@ -1577,16 +1586,17 @@ class OrnithBackplane:
         return decision if decision in {"reply", "task", "elsewhere", "review"} and not cancelled.is_set() else None
 
     def complete_direct_acoustic_turn(self, history, media, tools, audio_index, max_new_tokens, cancelled, *,
-                                      on_speech_prefix=None, trace_decode=None):
+                                      on_speech_prefix=None, trace_decode=None, on_speech_approved=None):
         """Private original-style streaming qualification of the response-aligned native model."""
         self.prepare_speculative_conversation_media(history, audio_index, media, cancelled, tools=tools,
-                                                    max_new_tokens=max_new_tokens, on_speech_prefix=on_speech_prefix)
+                                                    max_new_tokens=max_new_tokens, on_speech_prefix=on_speech_prefix,
+                                                    on_speech_approved=on_speech_approved)
         if cancelled.is_set():
             return None
         candidate, native = media.speculative_response, media.speculative_native_turn
         if candidate is None:
             return None
-        if (os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream-admission", "stream-incremental"}
+        if (os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream-admission", "stream-incremental", "stream-private"}
                 and media.speculative_admission != candidate["decision"]):
             return None
         media.speculative_response = media.speculative_native_turn = None
@@ -1597,10 +1607,14 @@ class OrnithBackplane:
         text = _spoken_turn(NativeAssistantTurn(candidate["speech"], ())).text
         if not text.strip() or copied_caller_reply(text, media.reference_transcript) or prefixed_caller_reply(text, media.reference_transcript):
             return None
+        prefix = media.speculative_speech_prefix
+        if on_speech_approved is not None and prefix and (
+                text == prefix or text.startswith(prefix) and text[len(prefix):len(prefix) + 1].isspace()):
+            on_speech_approved()
         return NativeAssistantTurn(text, ())
 
     def prepare_speculative_conversation_media(self, history, audio_index, media, cancelled, *, on_speech_prefix=None,
-                                               tools=(), max_new_tokens=768):
+                                               tools=(), max_new_tokens=768, on_speech_approved=None):
         """Start the trained direct response while independent recognition runs on the CPU."""
         version = os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE")
         if (version not in {"1", "2", "3", "native"} or self.reference is None
@@ -1610,7 +1624,8 @@ class OrnithBackplane:
         native = version == "native"
         schema = DIRECT_AUDIO_RESPONSE_SCHEMA if version == "1" else DIRECT_AUDIO_RESPONSE_V2_SCHEMA
         prompt = self._speculative_prompt(history, audio_index, version, pcm)
-        parallel_admission = native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream-admission", "stream-incremental"}
+        parallel_admission = native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
+            "stream-admission", "stream-incremental", "stream-private"}
         executor = ThreadPoolExecutor(max_workers=2 if parallel_admission else 1)
         recognition = executor.submit(self.reference.recognize, _condition_recognition_pcm(pcm), cancelled)
         media.reference_recognition = recognition
@@ -1632,9 +1647,19 @@ class OrnithBackplane:
             admission = executor.submit(copy_context().run, assess)
         prefix_sent = False
         published_text = ""
+        media.speculative_speech_prefix = ""
+        approved = False
+
+        def evidence_accepts(text):
+            if not recognition.done() or admission is not None and (not admission.done() or admission.result() != "reply"):
+                return False
+            reference = recognition.result()
+            return bool(reference and not copied_caller_reply(text, reference)
+                        and not prefixed_caller_reply(text, reference)
+                        and not (self.incremental_acoustic_speech and partial_caller_reply(text, reference)))
 
         def prepare_prefix(content):
-            nonlocal prefix_sent, published_text
+            nonlocal prefix_sent, published_text, approved
             if (prefix_sent and not self.incremental_acoustic_speech) or cancelled.is_set():
                 return
             # A typed reply decision must precede the speech string. Parse the
@@ -1649,23 +1674,23 @@ class OrnithBackplane:
                     words = json.loads('"' + match.group(1) + '"')
                 sentence = speakable_prefix(words) if self.incremental_acoustic_speech else speakable_sentence(words)
                 if sentence is not None:
+                    permitted = False
                     if self.direct_acoustic_streaming:
-                        if not recognition.done():
-                            return
-                        if admission is not None and (not admission.done() or admission.result() != "reply"):
-                            return
-                        reference = recognition.result()
-                        if (not reference or copied_caller_reply(sentence, reference)
-                                or prefixed_caller_reply(sentence, reference)
-                                or self.incremental_acoustic_speech and partial_caller_reply(sentence, reference)):
+                        permitted = evidence_accepts(sentence)
+                        if not permitted and (on_speech_approved is None or approved):
                             return
                         sentence = _spoken_turn(NativeAssistantTurn(sentence, ())).text
-                    if published_text and (sentence == published_text or not sentence.startswith(published_text)
-                                           or not sentence[len(published_text):len(published_text) + 1].isspace()):
+                    if published_text and sentence != published_text and (not sentence.startswith(published_text)
+                            or not sentence[len(published_text):len(published_text) + 1].isspace()):
                         return
-                    on_speech_prefix(sentence)
-                    prefix_sent = True
-                    published_text = sentence
+                    if sentence != published_text:
+                        on_speech_prefix(sentence)
+                        prefix_sent = True
+                        published_text = sentence
+                        media.speculative_speech_prefix = sentence
+                    if published_text and permitted and on_speech_approved is not None and not approved:
+                        on_speech_approved()
+                        approved = True
             except (ValueError, RuntimeError):
                 pass
 
