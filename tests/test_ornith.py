@@ -236,17 +236,20 @@ class OrnithTests(unittest.TestCase):
         history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
         tool = {"type": "function", "function": {"name": "shell", "description": "Run a command",
                 "parameters": {"type": "object", "properties": {}}}}
-        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native",
-                                      "PHOSPHOR_SPECULATIVE_REPLY_ADMISSION": "stream-evidence"}):
-            with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler), reference=reference) as model:
-                self.assertTrue(model.direct_acoustic_streaming)
-                media = AudioTurn(bytes(3200))
-                model.prepare_speculative_conversation_media(history, 1, media, Event(), tools=[tool])
-        content = requests[0]["messages"][-1]["content"]
-        self.assertEqual(content[0]["type"], "input_audio")
-        self.assertIn(caller, content[-1]["text"])
-        self.assertIn("shell", [item["function"]["name"] for item in requests[0]["tools"]])
-        self.assertEqual(media.speculative_response["decision"], "reply")
+        for mode in ("stream-evidence", "stream-private-evidence"):
+            with self.subTest(mode=mode), patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native",
+                                                                      "PHOSPHOR_SPECULATIVE_REPLY_ADMISSION": mode}):
+                with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler), reference=reference) as model:
+                    self.assertTrue(model.direct_acoustic_streaming)
+                    self.assertEqual(model.private_acoustic_prefix_approval, mode == "stream-private-evidence")
+                    self.assertEqual(model.incremental_acoustic_speech, mode == "stream-private-evidence")
+                    media = AudioTurn(bytes(3200))
+                    model.prepare_speculative_conversation_media(history, 1, media, Event(), tools=[tool])
+                content = requests[-1]["messages"][-1]["content"]
+                self.assertEqual(content[0]["type"], "input_audio")
+                self.assertIn(caller, content[-1]["text"])
+                self.assertIn("shell", [item["function"]["name"] for item in requests[-1]["tools"]])
+                self.assertEqual(media.speculative_response["decision"], "reply")
 
     def test_native_warmup_uses_same_system_and_tools_as_acoustic_turn(self):
         from types import SimpleNamespace

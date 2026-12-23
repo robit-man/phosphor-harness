@@ -1549,17 +1549,17 @@ class OrnithBackplane:
         return (os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") == "native"
                 and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
                     "stream", "stream-evidence", "stream-admission", "stream-incremental",
-                    "stream-private", "stream-private-direct"})
+                    "stream-private", "stream-private-direct", "stream-private-evidence"})
 
     @property
     def incremental_acoustic_speech(self):
         return self.direct_acoustic_streaming and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
-            "stream-incremental", "stream-private", "stream-private-direct"}
+            "stream-incremental", "stream-private", "stream-private-direct", "stream-private-evidence"}
 
     @property
     def private_acoustic_prefix_approval(self):
         return self.direct_acoustic_streaming and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
-            "stream-private", "stream-private-direct"}
+            "stream-private", "stream-private-direct", "stream-private-evidence"}
 
     def classify_native_acoustic_admission(self, reference, history, tools, cancelled, runtime_state=None):
         """Use the resident comprehension model to decide whether native effects are needed."""
@@ -1698,7 +1698,7 @@ class OrnithBackplane:
                 pass
 
         try:
-            if native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") == "stream-evidence":
+            if native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream-evidence", "stream-private-evidence"}:
                 recognized = recognition.result(timeout=8)
                 if cancelled.is_set() or not recognized:
                     return
