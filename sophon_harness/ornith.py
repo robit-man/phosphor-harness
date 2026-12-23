@@ -2186,7 +2186,8 @@ class OrnithBackplane:
                                          "Use repair_reply to produce intentional spoken content when appropriate. "
                                          if prefix_echo else "") + "Return JSON.")},
                     {"role": "user", "content": json.dumps({"conversation": data, "candidate": candidate,
-                        "independent_transcript": media.reference_transcript}, ensure_ascii=False)}],
+                        "independent_transcript": media.reference_transcript,
+                        "parallel_native_admission": media.speculative_admission}, ensure_ascii=False)}],
                     max_tokens=192, chat_template_kwargs={"enable_thinking": False}, response_format={
                         "type": "json_schema", "json_schema": {"name": "speculative_response_review", "strict": True,
                                                                 "schema": schema}})
