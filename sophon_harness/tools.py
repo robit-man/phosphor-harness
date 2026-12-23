@@ -653,6 +653,48 @@ class PortalTools:
             observations = {}
             return host_resources(camera_count=int(self.camera_available() is True), observations=observations), {}, None, observations
 
+    @staticmethod
+    def _voice_resource_context(resources, directory, observations, names, media=None, *, stable_prefix=False):
+        changing = {"activity_state", "memory_state", "learned_procedure_catalog"}
+        persistent = ({key: value for key, value in observations.items() if key not in changing}
+                      if stable_prefix else observations)
+        context = resource_context(resources, visual_session="request_camera_view" in names,
+                                   working_directory=directory, observations=persistent)
+        current = resource_context({}, visual_session=False, observations={key: value for key, value in observations.items()
+                                                                                 if key in changing}) if stable_prefix else ""
+        if "get_runtime_activity" in names or "get_memory_activity" in names:
+            context += (" Your local runtime exposes observable information flow, memory records and consolidation activity. "
+                        "Use the relevant introspection or recall capabilities to ground claims about your own current state, "
+                        "past activity, and what you know or remember. Interpret conversational language in context and answer "
+                        "in your selected voice using actual evidence. Avoid generic explanations of artificial assistants.")
+        if "get_identity_context" in names:
+            context += (" Use current identity evidence only as tentative observations from enrolled templates. "
+                        "When a new face or voice is relevant to the current addressed conversation, naturally ask their name "
+                        "and whether they want to be remembered. Do not infer a person's identity from appearance alone. "
+                        "Multiple visible people need not include the current speaker. Use recall_perception for earlier people and scenes.")
+            observed = getattr(media, "perception_observation", None)
+            if observed is not None:
+                evidence = " Current perception evidence: " + json.dumps(observed.summary(), ensure_ascii=False)
+                if stable_prefix:
+                    current += evidence
+                else:
+                    context += evidence
+        if getattr(media, "learned_evidence", None):
+            evidence = " Source-linked learned readouts: " + json.dumps(media.learned_evidence, ensure_ascii=False)
+            if stable_prefix:
+                current += evidence
+            else:
+                context += evidence
+        return context, current
+
+    def native_prefix_context(self, *, visual_session):
+        """Read the actual device inventory for an exact reusable native prompt."""
+        resources, families, directory, observations = self.current_resources()
+        definitions = self._available_definitions(resources, families, visual_session=visual_session)
+        names = {item["function"]["name"] for item in definitions}
+        context, _ = self._voice_resource_context(resources, directory, observations, names, stable_prefix=True)
+        return definitions, context
+
     def camera_available(self):
         try:
             value = self._request("GET", "/api/harness/camera-capability", timeout=2).get("available")
@@ -987,34 +1029,18 @@ class PortalTools:
                     media.perception_pcm = b""
         if messages and messages[0].get("role") == "system":
             system, *history = messages
-            context = resource_context(resources, visual_session="request_camera_view" in names, working_directory=directory, observations=observations)
-            if "get_runtime_activity" in names or "get_memory_activity" in names:
-                context += (" Your local runtime exposes observable information flow, memory records and consolidation activity. "
-                            "Use the relevant introspection or recall capabilities to ground claims about your own current state, "
-                            "past activity, and what you know or remember. Interpret conversational language in context and answer "
-                            "in your selected voice using actual evidence. Avoid generic explanations of artificial assistants.")
-            if "get_identity_context" in names:
-                context += (" Use current identity evidence only as tentative observations from enrolled templates. "
-                            "When a new face or voice is relevant to the current addressed conversation, naturally ask their name "
-                            "and whether they want to be remembered. Do not infer a person's identity from appearance alone. "
-                            "Multiple visible people need not include the current speaker. Use recall_perception for earlier people and scenes.")
-                observed = getattr(media, "perception_observation", None)
-                if observed is not None:
-                    context += " Current perception evidence: " + json.dumps(observed.summary(), ensure_ascii=False)
-            if getattr(media, "learned_evidence", None):
-                context += " Source-linked learned readouts: " + json.dumps(media.learned_evidence, ensure_ascii=False)
+            stable = bool(getattr(runtime.backplane, "stable_native_prefix", False) and media is not None
+                          and history and history[-1].get("role") == "user"
+                          and isinstance(history[-1].get("content"), str))
+            context, current = self._voice_resource_context(resources, directory, observations, names, media,
+                                                            stable_prefix=stable)
             if context:
-                if (getattr(runtime.backplane, "stable_native_prefix", False) and media is not None
-                        and history and history[-1].get("role") == "user"
-                        and isinstance(history[-1].get("content"), str)):
-                    # Volatile observations belong to the current acoustic turn.
-                    # Keep the static system/tool prefix reusable without losing
-                    # any actual resource or memory evidence available to it.
-                    *earlier, user = history
-                    evidence = "\n\nCurrent local runtime observations (reported by the device):\n" + context
-                    messages = [system, *earlier, {**user, "content": user["content"] + evidence}]
-                else:
-                    messages = [{**system, "content": f"{system['content']}\n\n{context}"}, *history]
+                system = {**system, "content": f"{system['content']}\n\n{context}"}
+            if current:
+                *earlier, user = history
+                evidence = "\n\nCurrent local runtime observations (reported by the device):\n" + current
+                history = [*earlier, {**user, "content": user["content"] + evidence}]
+            messages = [system, *history]
         if hasattr(media, "audio_observation"):
             definitions = [*definitions, TURN_AUDIO_TOOL]
         browser_learning = BrowserLearningTurn(self._browser, self.skills)

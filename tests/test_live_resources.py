@@ -64,6 +64,7 @@ def test_real_turn_refreshes_resources_on_same_portal_connection(tmp_path, stabl
     token.chmod(0o600)
     resources = {'audio_input': 1, 'hardware_monitors': 2}
     seen = []
+    warm_context = None
 
     def handler(request):
         if request.url.path == '/api/tools':
@@ -79,15 +80,19 @@ def test_real_turn_refreshes_resources_on_same_portal_connection(tmp_path, stabl
         names = [tool['function']['name'] for tool in tools]
         result = dispatch(NativeToolCall('discovery', 'tool_search', {'family': 'uncertain'}), Event())
         if stable:
-            assert messages[0]['content'] == 'Talk naturally.'
+            assert messages[0]['content'] == 'Talk naturally.\n\n' + warm_context
             assert messages[-1]['content'].startswith('Hello\n\nCurrent local runtime observations')
-        seen.append((messages[-1]['content'] if stable else messages[0]['content'], names, result.data))
+            assert 'actual_mic' not in messages[-1]['content']
+            assert 'activity_state' in messages[-1]['content']
+        seen.append((messages[0]['content'], names, result.data))
         yield result
 
     runtime = SimpleNamespace(backplane=SimpleNamespace(observe_camera=lambda *_: '', stable_native_prefix=stable),
                               run_committed_turn=turn)
     with PortalTools('http://127.0.0.1', token, transport=httpx.MockTransport(handler)) as portal:
         for _ in range(3):
+            if stable:
+                _, warm_context = portal.native_prefix_context(visual_session=True)
             options = {'media': SimpleNamespace()} if stable else {}
             list(portal.run_committed_turn(runtime, [{'role': 'system', 'content': 'Talk naturally.'},
                                                     {'role': 'user', 'content': 'Hello'}], **options))
