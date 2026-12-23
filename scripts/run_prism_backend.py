@@ -16,6 +16,11 @@ import subprocess
 import sys
 import tempfile
 
+if not __package__:
+    # Direct script invocation must resolve its installed harness package even
+    # when the managed native runtime supplies a separate PYTHONPATH.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 if __package__:
     from .performance_profile import PROFILES
 else:

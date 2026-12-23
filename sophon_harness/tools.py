@@ -27,7 +27,7 @@ from .regex_tools import REGEX_BUILD_TOOL, REGEX_EXAMPLE_TOOL, REGEX_FIELDS_TOOL
 from .wifi import WIFI_SCAN_TOOL, wifi_observation
 from .computer import COMPUTER_TOOL, display_available, run_computer
 from .workspace_zip import MAX_MEMBERS
-from .acoustic_history import recognition_text
+from .acoustic_history import recognition_text, with_recognition_text
 from .resources import available_catalog, filter_discovery, host_resources, resource_context
 
 TURN_AUDIO_OBSERVATION = "observe_turn_audio"
@@ -994,7 +994,7 @@ class PortalTools:
             if isinstance(user.get("content"), str):
                 # The real projected audio remains attached to this message.
                 # Label the machine transcription as supporting evidence, not a second user instruction.
-                messages = [*history, {**user, "content": f"{user['content']}\n{reference}".strip()}]
+                messages = [*history, {**user, "content": with_recognition_text(user['content'], reference)}]
         resources, families, directory, observations = (resource_future.result() if resource_future is not None
                                                          else self.current_resources())
         observations = dict(observations)
