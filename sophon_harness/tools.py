@@ -1004,7 +1004,17 @@ class PortalTools:
             if getattr(media, "learned_evidence", None):
                 context += " Source-linked learned readouts: " + json.dumps(media.learned_evidence, ensure_ascii=False)
             if context:
-                messages = [{**system, "content": f"{system['content']}\n\n{context}"}, *history]
+                if (getattr(runtime.backplane, "stable_native_prefix", False) and media is not None
+                        and history and history[-1].get("role") == "user"
+                        and isinstance(history[-1].get("content"), str)):
+                    # Volatile observations belong to the current acoustic turn.
+                    # Keep the static system/tool prefix reusable without losing
+                    # any actual resource or memory evidence available to it.
+                    *earlier, user = history
+                    evidence = "\n\nCurrent local runtime observations (reported by the device):\n" + context
+                    messages = [system, *earlier, {**user, "content": user["content"] + evidence}]
+                else:
+                    messages = [{**system, "content": f"{system['content']}\n\n{context}"}, *history]
         if hasattr(media, "audio_observation"):
             definitions = [*definitions, TURN_AUDIO_TOOL]
         browser_learning = BrowserLearningTurn(self._browser, self.skills)
