@@ -50,8 +50,13 @@ def load_turn_policy(log):
         from training_suite.sophon_duplex_policy import LearnedDuplexTurnPolicy
 
         torch.set_num_threads(min(torch.get_num_threads(), 4))
-        policy = LearnedDuplexTurnPolicy(root, Path(upstream))
-        log(event='duplex_turn_policy_ready', encoder_bytes=weights.stat().st_size, threshold=policy.threshold)
+        # Private scoped qualification can compare the exact CUDA acoustic
+        # tower with the host implementation under a larger reserved budget.
+        device = os.environ.get('PHOSPHOR_DUPLEX_TEST_DEVICE', 'cpu')
+        if device not in {'cpu', 'cuda'}:
+            raise ValueError('invalid duplex qualification device')
+        policy = LearnedDuplexTurnPolicy(root, Path(upstream), device=device)
+        log(event='duplex_turn_policy_ready', encoder_bytes=weights.stat().st_size, threshold=policy.threshold, device=device)
         return policy
     except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
         log(event='duplex_turn_policy_unavailable', error_type=type(error).__name__)

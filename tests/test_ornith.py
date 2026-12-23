@@ -136,6 +136,33 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual([request["max_tokens"] for request in requests], [256, 512])
         self.assertEqual(requests[0]["messages"], requests[1]["messages"])
 
+    def test_native_stream_with_independent_evidence_retains_audio_and_native_tools(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        requests = []
+        caller = "Explain the color of the water."
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content="Water absorbs some wavelengths more than others.")
+
+        reference = SimpleNamespace(recognize=lambda pcm, cancelled: caller, close=lambda: None)
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+        tool = {"type": "function", "function": {"name": "shell", "description": "Run a command",
+                "parameters": {"type": "object", "properties": {}}}}
+        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native",
+                                      "PHOSPHOR_SPECULATIVE_REPLY_ADMISSION": "stream-evidence"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler), reference=reference) as model:
+                self.assertTrue(model.direct_acoustic_streaming)
+                media = AudioTurn(bytes(3200))
+                model.prepare_speculative_conversation_media(history, 1, media, Event(), tools=[tool])
+        content = requests[0]["messages"][-1]["content"]
+        self.assertEqual(content[0]["type"], "input_audio")
+        self.assertIn(caller, content[-1]["text"])
+        self.assertIn("shell", [item["function"]["name"] for item in requests[0]["tools"]])
+        self.assertEqual(media.speculative_response["decision"], "reply")
+
     def test_native_warmup_uses_same_system_and_tools_as_acoustic_turn(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -158,6 +185,28 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(requests[0]["tools"], requests[1]["tools"])
         self.assertEqual(requests[0]["messages"][-1]["content"][0]["type"], "text")
         self.assertEqual(requests[1]["messages"][-1]["content"][0]["type"], "input_audio")
+
+    def test_continuation_uses_independent_pending_words_before_decode_finishes(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        requests = []
+        pending = Future()
+        pending.set_result("How many pages are in")
+        previous = AudioTurn(bytes(3200), reference_recognition=pending)
+        reference = SimpleNamespace(recognize=lambda pcm, cancelled: "the blue notebook?", close=lambda: None)
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content=json.dumps({"decision": "continue"}))
+
+        with OrnithBackplane("http://127.0.0.1", "ornith", reference=reference,
+                             transport=httpx.MockTransport(handler)) as model:
+            decision = model.classify_interruption_audio(bytes(3200), previous_request="", task_active=False,
+                                                         cancelled=Event(), pending_media=previous)
+        self.assertEqual(decision, ("continue", "the blue notebook?"))
+        self.assertEqual(json.loads(requests[0]["messages"][-1]["content"])["pending_request"], "How many pages are in")
+        self.assertIn("continue", requests[0]["response_format"]["json_schema"]["schema"]["properties"]["decision"]["enum"])
 
     def test_interruption_uses_independent_recognition_and_native_semantic_decision(self):
         from types import SimpleNamespace

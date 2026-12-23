@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import asyncio
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -174,6 +174,7 @@ class AudioTurn:
     admission_pcm: bytes = b""
     recognition_review: dict | None = None
     reference_transcript: str | None = None
+    reference_recognition: Future | None = None
     camera_frame: dict | None = None
     conversational: bool = False
     admitted_public_reply: str | None = None
@@ -1543,7 +1544,7 @@ class OrnithBackplane:
     @property
     def direct_acoustic_streaming(self):
         return (os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") == "native"
-                and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") == "stream")
+                and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream", "stream-evidence"})
 
     def complete_direct_acoustic_turn(self, history, media, tools, audio_index, max_new_tokens, cancelled, *,
                                       on_speech_prefix=None, trace_decode=None):
@@ -1578,6 +1579,13 @@ class OrnithBackplane:
         prompt = self._speculative_prompt(history, audio_index, version, pcm)
         executor = ThreadPoolExecutor(max_workers=1)
         recognition = executor.submit(self.reference.recognize, _condition_recognition_pcm(pcm), cancelled)
+        media.reference_recognition = recognition
+
+        def record_reference(result):
+            if not cancelled.is_set() and not result.cancelled() and result.exception() is None:
+                media.reference_transcript = result.result()
+
+        recognition.add_done_callback(record_reference)
         prefix_sent = False
 
         def prepare_prefix(content):
@@ -1610,6 +1618,15 @@ class OrnithBackplane:
                 pass
 
         try:
+            if native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") == "stream-evidence":
+                recognized = recognition.result(timeout=8)
+                if cancelled.is_set() or not recognized:
+                    return
+                # An independent observation can disambiguate lexical content
+                # while the model retains the original acoustic input and tools.
+                prompt[-1]["content"].append({"type": "text", "text": (
+                    "Independent recognizer's tentative words (use alongside the audible speech): "
+                    + json.dumps(recognized, ensure_ascii=False))})
             if native:
                 native_tools = self._speculative_tools(tools, history, audio_index)
                 options = {"tools": native_tools, "tool_choice": "auto", "timing_stage": "speculative_native_turn"}
@@ -1977,7 +1994,8 @@ class OrnithBackplane:
             return "elsewhere"
         return "ambiguous"
 
-    def classify_interruption_audio(self, pcm, *, previous_request, task_active, cancelled, request_complete=False):
+    def classify_interruption_audio(self, pcm, *, previous_request, task_active, cancelled, request_complete=False,
+                                    pending_media=None):
         """Determine whether newly heard speech actually interrupts a pending reply."""
         if cancelled.is_set() or not pcm:
             return None
@@ -1992,9 +2010,6 @@ class OrnithBackplane:
             "If the utterance is unintelligible or the addressee is uncertain, choose uncertain. "
             "Do not treat merely hearing a voice as a request to abandon ongoing work."
         )
-        options = ("background", "interrupt", "check_in", "waiting", "uncertain")
-        if previous_request and not request_complete and not task_active:
-            options += ("continue",)
         # Reuse the independent CPU recognizer when present. The resident
         # audio-trained model remains the fallback, and the language model
         # owns the interruption decision from the actual recognized words.
@@ -2007,6 +2022,23 @@ class OrnithBackplane:
                 return None
         if not heard or cancelled.is_set():
             return None
+        if not previous_request and pending_media is not None and not request_complete and not task_active:
+            previous_request = pending_media.reference_transcript or pending_media.user_text or ""
+            pending_recognition = pending_media.reference_recognition
+            if not previous_request and pending_recognition is not None:
+                try:
+                    previous_request = pending_recognition.result(timeout=1) or ""
+                except (CancelledError, TimeoutError, ValueError, RuntimeError):
+                    pass
+            if not previous_request and pending_recognition is None and self.reference is not None:
+                pending_pcm = pending_media.admission_pcm or pending_media.pcm
+                if pending_pcm:
+                    previous_request = self.reference.recognize(_condition_recognition_pcm(pending_pcm), cancelled) or ""
+        if cancelled.is_set():
+            return None
+        options = ("background", "interrupt", "check_in", "waiting", "uncertain")
+        if previous_request and not request_complete and not task_active:
+            options += ("continue",)
         schema = {"type": "object", "additionalProperties": False, "properties": {
             "decision": {"type": "string", "enum": list(options)},
         }, "required": ["decision"]}

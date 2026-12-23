@@ -205,6 +205,15 @@ class DuplexVoice:
         model_audio = None
         transcript_logged = False
 
+        def await_addressed_commit():
+            if not await_commit():
+                return False
+            while not cancelled.is_set() and self.turn is turn:
+                if turn.first_pcm or turn.launched_tools or (self.deferred_start is None and self.interruption is None):
+                    return True
+                cancelled.wait(.02)
+            return False
+
         def log_transcript():
             nonlocal transcript_logged
             if transcript_logged or turn.committed_at is None or model_audio is None:
@@ -255,7 +264,7 @@ class DuplexVoice:
                     native_options["tool_observer"] = lambda **fields: self.log(generation=turn.generation, **fields)
                 for event in self.tools.run_committed_turn(
                     self.runtime, [*messages[:-1], user], media=model_audio, cancelled=cancelled,
-                    await_commit=await_commit, max_new_tokens=self.profile["max_new_tokens"],
+                    await_commit=await_addressed_commit, max_new_tokens=self.profile["max_new_tokens"],
                     max_tool_rounds=self.runtime.backplane.tool_rounds, language=self.profile["language"], **native_options,
                 ):
                     turn.heard = model_audio.user_text or ""
@@ -339,7 +348,7 @@ class DuplexVoice:
             return
         self.interruption = candidate
         classifier = self.runtime.backplane.classify_interruption_audio
-        previous = old.heard or getattr(old.media, "user_text", "") or ""
+        previous = old.heard or getattr(old.media, "reference_transcript", "") or getattr(old.media, "user_text", "") or ""
         task_active = old.launched_tools
 
         def decide():
@@ -347,11 +356,13 @@ class DuplexVoice:
                 def timing(**fields):
                     self.log(event="voice_model_started" if fields.get("phase") == "start" else "voice_model_timing",
                              generation=candidate.generation, committed=True, **fields)
-                options = {"timing": timing} if isinstance(self.runtime.backplane, OrnithBackplane) else {}
+                native = isinstance(self.runtime.backplane, OrnithBackplane)
+                options = {"timing": timing} if native else {}
                 with self.runtime.backplane.interruptible(candidate.cancelled, **options):
+                    extra = {"pending_media": old.media} if native else {}
                     decision = classifier(candidate.pcm, previous_request=previous,
                                           task_active=task_active, cancelled=candidate.cancelled,
-                                          request_complete=bool(getattr(old.media, "request_complete", False)))
+                                          request_complete=bool(getattr(old.media, "request_complete", False)), **extra)
             except (ValueError, RuntimeError, OSError, httpx.HTTPError) as error:
                 self.log(event="interruption_assessment_failed", generation=candidate.generation,
                          error_type=type(error).__name__)
@@ -399,9 +410,8 @@ class DuplexVoice:
         if old is None or old.generation != candidate.generation:
             self.pending_interruption = None
             return
-        if decision == "continue" and getattr(old.media, "request_complete", False):
-            # Admission may finish while the interruption assessment is in flight.
-            # Keep that already-understood reply unless the new request explicitly changes it.
+        if decision == "continue" and (old.launched_tools or old.first_pcm):
+            # A completed effect or an already audible answer cannot be erased.
             decision = "waiting"
         self.log(event="interruption_disposition", generation=candidate.generation,
                  decision=decision or "uncertain", elapsed_s=round(time.monotonic()-candidate.started, 3),
@@ -702,7 +712,7 @@ class DuplexVoice:
                 and turn.playback_queued_until - time.monotonic() < PLAYBACK_LOW_WATER_SECONDS):
             turn.buffering_pcm = True
             self.log(event="voice_playback_refill_requested", generation=turn.generation)
-        if self.interruption is not None and self.pending_audio and not turn.first_pcm:
+        if (self.interruption is not None or self.deferred_start is not None) and self.pending_audio and not turn.first_pcm:
             return
         if self.pending_audio and (not turn.buffering_pcm or turn.ended or turn.segment_complete
                                    or len(self.pending_audio) >= self.prebuffer_bytes):

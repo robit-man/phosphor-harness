@@ -158,7 +158,7 @@ class DuplexVoiceTests(unittest.TestCase):
         release.set()
         self.play_until(loop, lambda: loop.player is not None)
 
-    def test_late_continuation_assessment_preserves_already_admitted_request(self):
+    def test_late_continuation_assessment_revises_unheard_request(self):
         loop, backplane, _, _, events = self.make_loop({
             0: [SpeechBoundary("speech_started", 0)],
             1: [SpeechBoundary("draft", 1, 1), SpeechBoundary("commit", 1, 1)],
@@ -184,9 +184,9 @@ class DuplexVoiceTests(unittest.TestCase):
             loop.feed(seq, frame(seq + 1))
         prior.media.request_complete = True
         self.play_until(loop, lambda: any(e["event"] == "interruption_disposition" for e in events))
-        self.assertIs(loop.turn, prior)
-        self.assertFalse(any(e["event"] == "barge_in" for e in events))
-        self.assertEqual(next(e["decision"] for e in events if e["event"] == "interruption_disposition"), "waiting")
+        self.assertIsNot(loop.turn, prior)
+        self.assertTrue(next(e["merged"] for e in events if e["event"] == "barge_in"))
+        self.assertEqual(next(e["decision"] for e in events if e["event"] == "interruption_disposition"), "continue")
         release.set()
         self.play_until(loop, lambda: loop.player is not None)
 
