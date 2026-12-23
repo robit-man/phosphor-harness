@@ -27,7 +27,7 @@ from jsonschema import Draft202012Validator, ValidationError
 from referencing import Registry
 from training_suite.evals.audio_bridge import parse_tagged_audio_evidence
 from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall, validate_visible_turn
-from training_suite.sophon_speech import speakable_sentence, validate_speech_text
+from training_suite.sophon_speech import speakable_prefix, speakable_sentence, validate_speech_text
 from training_suite.sophon_affect import POINT_CUE_GUIDANCE, STYLES, GRADES, split_affect
 from .affect_policy import DELIVERY_SELECTION_GUIDANCE
 from training_suite.training.audio_bridge_training import MEDIA_INSTRUCTION, MEDIA_SYSTEM_PROMPT
@@ -39,7 +39,7 @@ from training_suite.sophon_speculative_response import (
 )
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
-from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, contains_prompt_echo, copied_caller_reply, control_present, grounded_addressee_evidence, prefixed_caller_reply, prior_turn_outcomes, CONTROL_NAME
+from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, contains_prompt_echo, copied_caller_reply, control_present, grounded_addressee_evidence, partial_caller_reply, prefixed_caller_reply, prior_turn_outcomes, CONTROL_NAME
 from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, compact_active_turn, estimated_prompt_tokens,
                                  fit_tool_menu, operator_request, recent_tool_names)
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
@@ -1545,9 +1545,13 @@ class OrnithBackplane:
     @property
     def direct_acoustic_streaming(self):
         return (os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") == "native"
-                and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream", "stream-evidence", "stream-admission"})
+                and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream", "stream-evidence", "stream-admission", "stream-incremental"})
 
-    def classify_native_acoustic_admission(self, reference, history, tools, cancelled):
+    @property
+    def incremental_acoustic_speech(self):
+        return self.direct_acoustic_streaming and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") == "stream-incremental"
+
+    def classify_native_acoustic_admission(self, reference, history, tools, cancelled, runtime_state=None):
         """Use the resident comprehension model to decide whether native effects are needed."""
         if cancelled.is_set() or not reference:
             return None
@@ -1555,12 +1559,15 @@ class OrnithBackplane:
             "decision": {"type": "string", "enum": ["reply", "task", "elsewhere", "review"]}}, "required": ["decision"]}
         evidence = {"latest_speech": reference, "recent_dialogue": [row for row in history[:-1]
                     if row.get("role") in {"user", "assistant"}][-4:],
-                    "available_tools": [tool["function"]["name"] for tool in tools]}
+                    "available_tools": [{"name": tool["function"]["name"], "description": tool["function"].get("description", "")}
+                                        for tool in tools], "observed_runtime_state": runtime_state}
         result = self._chat([{"role": "system", "content": (
             "Interpret the latest speech in the actual conversation. Choose reply for an addressed ordinary question, "
             "creative request, reaction, or answer that can be given from knowledge and supplied facts. Choose task when "
             "the desired result requires observing or changing external state, using a requested tool, or verifying current "
-            "information. Consider the available native interfaces, including general-purpose tools. Choose elsewhere "
+            "information. Resolve references to the current environment from the active device and conversation. "
+            "Use the available native interfaces, including general-purpose tools, to resolve uncertain current state. "
+            "A question about an unobserved current fact in the active environment needs inspection. Choose elsewhere "
             "only with positive evidence of another addressee or unrelated room conversation. Choose review when the "
             "meaning or addressee is genuinely unresolved. Return JSON.")},
             {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)}],
@@ -1579,7 +1586,7 @@ class OrnithBackplane:
         candidate, native = media.speculative_response, media.speculative_native_turn
         if candidate is None:
             return None
-        if (os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") == "stream-admission"
+        if (os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream-admission", "stream-incremental"}
                 and media.speculative_admission != candidate["decision"]):
             return None
         media.speculative_response = media.speculative_native_turn = None
@@ -1603,7 +1610,7 @@ class OrnithBackplane:
         native = version == "native"
         schema = DIRECT_AUDIO_RESPONSE_SCHEMA if version == "1" else DIRECT_AUDIO_RESPONSE_V2_SCHEMA
         prompt = self._speculative_prompt(history, audio_index, version, pcm)
-        parallel_admission = native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") == "stream-admission"
+        parallel_admission = native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream-admission", "stream-incremental"}
         executor = ThreadPoolExecutor(max_workers=2 if parallel_admission else 1)
         recognition = executor.submit(self.reference.recognize, _condition_recognition_pcm(pcm), cancelled)
         media.reference_recognition = recognition
@@ -1618,15 +1625,17 @@ class OrnithBackplane:
             def assess():
                 try:
                     reference = recognition.result(timeout=8)
-                    return self.classify_native_acoustic_admission(reference, history, tools, cancelled)
+                    return self.classify_native_acoustic_admission(reference, history,
+                        self._speculative_tools(tools, history, audio_index), cancelled, media.runtime_state)
                 except (ValueError, RuntimeError, TimeoutError, httpx.HTTPError):
                     return None
             admission = executor.submit(copy_context().run, assess)
         prefix_sent = False
+        published_text = ""
 
         def prepare_prefix(content):
-            nonlocal prefix_sent
-            if prefix_sent or cancelled.is_set():
+            nonlocal prefix_sent, published_text
+            if (prefix_sent and not self.incremental_acoustic_speech) or cancelled.is_set():
                 return
             # A typed reply decision must precede the speech string. Parse the
             # valid JSON string prefix without releasing any public audio.
@@ -1638,7 +1647,7 @@ class OrnithBackplane:
                     if not match:
                         return
                     words = json.loads('"' + match.group(1) + '"')
-                sentence = speakable_sentence(words)
+                sentence = speakable_prefix(words) if self.incremental_acoustic_speech else speakable_sentence(words)
                 if sentence is not None:
                     if self.direct_acoustic_streaming:
                         if not recognition.done():
@@ -1647,11 +1656,16 @@ class OrnithBackplane:
                             return
                         reference = recognition.result()
                         if (not reference or copied_caller_reply(sentence, reference)
-                                or prefixed_caller_reply(sentence, reference)):
+                                or prefixed_caller_reply(sentence, reference)
+                                or self.incremental_acoustic_speech and partial_caller_reply(sentence, reference)):
                             return
                         sentence = _spoken_turn(NativeAssistantTurn(sentence, ())).text
+                    if published_text and (sentence == published_text or not sentence.startswith(published_text)
+                                           or not sentence[len(published_text):len(published_text) + 1].isspace()):
+                        return
                     on_speech_prefix(sentence)
                     prefix_sent = True
+                    published_text = sentence
             except (ValueError, RuntimeError):
                 pass
 

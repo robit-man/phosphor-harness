@@ -52,6 +52,12 @@ def prefixed_caller_reply(reply, caller):
     return len(request) >= 4 and len(draft) > len(request) + 2 and draft[:len(request)] == request
 
 
+def partial_caller_reply(reply, caller):
+    """Keep an unfinished verbatim caller prefix private until its meaning is clear."""
+    request, draft = _words(caller), _words(reply)
+    return bool(draft and len(draft) <= len(request) and request[:len(draft)] == draft)
+
+
 def accumulated_reply(reply, caller, previous):
     """A prior assistant reply copied and followed by the current utterance."""
     request, earlier, draft = _words(caller), _words(previous), _words(reply)
