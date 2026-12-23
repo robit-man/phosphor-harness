@@ -200,6 +200,27 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(turn.text, answer)
         self.assertEqual(approvals, [True])
 
+    def test_native_speculation_preserves_invalid_action_for_committed_schema_recovery(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        reference = SimpleNamespace(recognize=lambda *_: "Inspect the available workspace.", close=lambda: None)
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+        tool = {"type": "function", "function": {"name": "shell", "description": "Run a command",
+                "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
+                               "required": ["command"], "additionalProperties": False}}}
+        invalid_call = {"id": "native-call", "type": "function", "function": {"name": "shell", "arguments": "{}"}}
+        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native",
+                                      "PHOSPHOR_SPECULATIVE_REPLY_ADMISSION": "stream-private-direct"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith", reference=reference) as model:
+                with patch.object(model, "_chat", return_value={"content": "", "tool_calls": [invalid_call]}) as chat:
+                    media = AudioTurn(bytes(3200))
+                    turn = model.complete_direct_acoustic_turn(history, media, [tool], 1, 256, Event())
+                    model.prepare_speculative_conversation_media(history, 1, media, Event(), tools=[tool])
+        self.assertEqual(len(turn.calls), 1)
+        self.assertEqual(turn.calls[0].arguments, {})
+        self.assertEqual(chat.call_count, 1)
+
     def test_native_stream_with_independent_evidence_retains_audio_and_native_tools(self):
         from types import SimpleNamespace
         from unittest.mock import patch

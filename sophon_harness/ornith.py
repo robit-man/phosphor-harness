@@ -179,6 +179,7 @@ class AudioTurn:
     conversational: bool = False
     admitted_public_reply: str | None = None
     speculative_response: dict | None = None
+    speculative_attempted: bool = False
     speculative_admission: str | None = None
     speculative_reply_verified: bool = False
     speculative_task_verified: bool = False
@@ -1618,8 +1619,10 @@ class OrnithBackplane:
         """Start the trained direct response while independent recognition runs on the CPU."""
         version = os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE")
         if (version not in {"1", "2", "3", "native"} or self.reference is None
-                or media is None or not media.pcm or media.image is not None or cancelled.is_set()):
+                or media is None or not media.pcm or media.image is not None or cancelled.is_set()
+                or media.speculative_attempted):
             return
+        media.speculative_attempted = True
         pcm = media.pcm
         native = version == "native"
         schema = DIRECT_AUDIO_RESPONSE_SCHEMA if version == "1" else DIRECT_AUDIO_RESPONSE_V2_SCHEMA
@@ -1717,11 +1720,23 @@ class OrnithBackplane:
             if cancelled.is_set():
                 return
             native_turn = None
+            schema_issues = []
             if native:
                 native_turn = validate_visible_turn(self._decode(message, native_tools))
                 schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in native_tools}
                 for call in native_turn.calls:
-                    Draft202012Validator(schemas[call.name], registry=Registry()).validate(call.arguments)
+                    validator = Draft202012Validator(schemas[call.name], registry=Registry())
+                    if call.name == CONTROL_NAME:
+                        # This internal disposition is interpreted here, so it
+                        # must be valid before it can affect public speech.
+                        validator.validate(call.arguments)
+                    elif error := next(validator.iter_errors(call.arguments), None):
+                        # The committed native runtime owns tool validation and
+                        # returns a structured rejection to the model. Preserve
+                        # a malformed proposal for that recovery path instead of
+                        # silently decoding the same acoustic prompt again.
+                        schema_issues.append({"name": call.name, "rule": error.validator,
+                                              "path": list(error.absolute_path)})
                 if len(native_turn.calls) == 1 and native_turn.calls[0].name == CONTROL_NAME:
                     action = native_turn.calls[0].arguments
                     candidate = {"decision": "elsewhere" if action["action"] == "ignore" else "reply",
@@ -1751,7 +1766,8 @@ class OrnithBackplane:
                             speculative_speech_characters=len(candidate["speech"]),
                             speculative_response_version=version,
                             speculative_candidate_speech=candidate["speech"][:4096],
-                            speculative_candidate_tools=[call.name for call in native_turn.calls] if native_turn else [])
+                            speculative_candidate_tools=[call.name for call in native_turn.calls] if native_turn else [],
+                            speculative_schema_issues=schema_issues)
         except (ValueError, RuntimeError, TimeoutError, ValidationError, httpx.HTTPError) as error:
             logging.getLogger(__name__).info("Speculative acoustic response deferred: %s", type(error).__name__)
             if diagnostics := self._diagnostics.get():

@@ -196,6 +196,31 @@ def test_live_speech_progress_uses_existing_synthesis_deadline_controls(monkeypa
     assert not explicit.refresh_on_pcm and explicit.exclude_consumer_wait
 
 
+def test_managed_voice_forwards_incremental_words_on_the_selected_voice(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from queue import SimpleQueue
+    from threading import Event
+
+    from training_suite.sophon_speech import SophonSpeech
+    from sophon_harness.voice import ManagedSpeech
+
+    updates = SimpleQueue()
+    updates.put("The leaves change color")
+    final = Future()
+    final.set_result("The leaves change color in autumn.")
+    captured = []
+
+    def stream(worker, text, language, cancelled, *, final_text=None, updates=None):
+        captured.append((worker.voice, text, language, final_text, updates))
+        yield b"\x01\x00"
+
+    monkeypatch.setattr(SophonSpeech, "_stream_frames", stream)
+    managed = ManagedSpeech("ws://127.0.0.1:18213/tts", None, tmp_path)
+    monkeypatch.setattr(managed.sources, "selected", lambda: "omni-male")
+    assert list(managed.continuing_frames("The leaves", final, "en", cancelled=Event(), updates=updates)) == [b"\x01\x00"]
+    assert captured == [("omni-male", "The leaves", "en", final, updates)]
+
+
 def test_managed_prism_reloads_personality_on_each_native_round(tmp_path):
     from sophon_harness.personality import save_personality
     from scripts.run_prism_backend import compact_round_prompt

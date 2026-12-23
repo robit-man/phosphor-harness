@@ -377,9 +377,10 @@ class ManagedSpeech(SophonSpeech):
             stream.voice = selected
         return stream
 
-    def _stream_frames(self, text, language, cancelled, *, final_text=None):
+    def _stream_frames(self, text, language, cancelled, *, final_text=None, updates=None):
         stream = self.for_language(language)
-        return super(ManagedSpeech, stream)._stream_frames(text, language, cancelled, final_text=final_text)
+        options = {"updates": updates} if updates is not None else {}
+        return super(ManagedSpeech, stream)._stream_frames(text, language, cancelled, final_text=final_text, **options)
 
 
 def run_voice(args, profile, backplane, embed, metadata):
