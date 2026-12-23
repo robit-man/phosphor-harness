@@ -1,6 +1,7 @@
 """Run the native acoustic session over a continuously open local audio stream."""
 
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 import os
@@ -93,6 +94,7 @@ class _Turn:
     failure_type: str | None = None
     progress_cancelled: Event = field(default_factory=Event)
     reasoning_speech: LiveReasoningSpeech | None = None
+    resource_future: Future | None = None
 
     def close_segment(self):
         if self.speech and self.speech[-1].end is None:
@@ -172,6 +174,8 @@ class DuplexVoice:
         self.interruption = None
         self.pending_interruption = None
         self.followup_pcm = None
+        self.resource_future = None
+        self.resource_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="phosphor-resource-inventory")
         self.session = AcousticTurnSession(self._generate, lambda pcm, _cancel: pcm, max_output_events=8)
 
     def close(self):
@@ -188,7 +192,10 @@ class DuplexVoice:
                 self._stop_player()
             finally:
                 self.turn = None
-                self.session.close()
+                try:
+                    self.session.close()
+                finally:
+                    self.resource_executor.shutdown(wait=True, cancel_futures=True)
 
     def _generate(self, messages, *, media, cancelled, await_commit):
         turn = self.turn
@@ -242,6 +249,8 @@ class DuplexVoice:
             model_audio = turn.media = self.embed(turn.pcm, cancelled)
             try:
                 native_options = {"activity_observer": lambda **fields: self.log(generation=turn.generation, **fields)}
+                if turn.resource_future is not None:
+                    native_options["resource_future"] = turn.resource_future
                 if isinstance(self.runtime.backplane, OrnithBackplane):
                     native_options["tool_observer"] = lambda **fields: self.log(generation=turn.generation, **fields)
                 for event in self.tools.run_committed_turn(
@@ -284,7 +293,8 @@ class DuplexVoice:
         for previous in self.history:
             messages.extend(previous)
         messages.append({"role": "user", "content": "", "voice_turn": self.number})
-        turn = self.turn = _Turn(self.number, self.prefix, password=self.tools.password_request)
+        turn = self.turn = _Turn(self.number, self.prefix, password=self.tools.password_request,
+                                 resource_future=self.resource_future)
         if pcm is None:
             turn.generation = self.session.speech_stopped(messages, through_seq=through)
         else:
@@ -297,6 +307,7 @@ class DuplexVoice:
         if turn.password is not None:
             self.tools.password_request = None
         self.session.commit(turn.generation)
+        self.resource_future = None
         self.prefix = b""
         self.speaking = False
         self.log(event="turn_committed", generation=turn.generation)
@@ -536,6 +547,20 @@ class DuplexVoice:
         for event in self.boundary.feed(seq, pcm):
             if event.kind in {"speech_started", "speech_resumed"}:
                 self.log(event="speech_detected")
+                inventory = getattr(self.tools, "current_resources", None)
+                if callable(inventory) and (event.kind == "speech_started" or self.resource_future is None):
+                    # Start the read-only device inventory during speech, sharing
+                    # its result across revisions of the same acoustic turn.
+                    def prefetch_inventory():
+                        started = time.monotonic()
+                        activity_id = f"resources-{time.monotonic_ns()}"
+                        self.log(event="resource_inventory_started", phase="start", activity_id=activity_id)
+                        try:
+                            return inventory()
+                        finally:
+                            self.log(event="resource_inventory_finished", phase="end", activity_id=activity_id,
+                                     elapsed_s=round(time.monotonic() - started, 3))
+                    self.resource_future = self.resource_executor.submit(prefetch_inventory)
                 if self.deferred_start is not None:
                     continue
                 old = self.turn

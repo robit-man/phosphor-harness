@@ -942,6 +942,7 @@ class PortalTools:
         options.setdefault("tool_timeout_s", self.tool_timeout_s + 2)
         options.setdefault("conversation_disposition", options.get("media") is not None)
         tool_observer = options.pop("tool_observer", None)
+        resource_future = options.pop("resource_future", None)
         observe = getattr(runtime.backplane, "observe_camera", None)
         media = options.get("media")
         cancelled = options.get("cancelled")
@@ -952,7 +953,9 @@ class PortalTools:
                 # The real projected audio remains attached to this message.
                 # Label the machine transcription as supporting evidence, not a second user instruction.
                 messages = [*history, {**user, "content": f"{user['content']}\n{reference}".strip()}]
-        resources, families, directory, observations = self.current_resources()
+        resources, families, directory, observations = (resource_future.result() if resource_future is not None
+                                                         else self.current_resources())
+        observations = dict(observations)
         definitions = self._available_definitions(resources, families, visual_session=observe is not None)
         names = {item["function"]["name"] for item in definitions}
         if media is not None:

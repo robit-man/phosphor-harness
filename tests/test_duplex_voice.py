@@ -91,6 +91,26 @@ class DuplexVoiceTests(unittest.TestCase):
         self.addCleanup(loop.close)
         return loop, backplane, speech, tools, events
 
+    def test_resource_inventory_is_prefetched_and_reused_during_resumed_speech(self):
+        loop, _, _, tools, events = self.make_loop({
+            0: [SpeechBoundary("speech_started", 0)],
+            1: [SpeechBoundary("speech_resumed", 1)],
+        }, with_tool=False)
+        calls = []
+        snapshot = ({"audio_output": 1}, {}, None, {})
+        def inventory():
+            calls.append(True)
+            return snapshot
+        tools.current_resources = inventory
+        loop.feed(0, frame(1))
+        pending = loop.resource_future
+        self.assertEqual(pending.result(timeout=2), snapshot)
+        loop.feed(1, frame(1))
+        self.assertIs(loop.resource_future, pending)
+        self.assertEqual(calls, [True])
+        self.assertEqual([row["event"] for row in events if row["event"].startswith("resource_inventory")],
+                         ["resource_inventory_started", "resource_inventory_finished"])
+
     def play_until(self, loop, predicate):
         deadline = time.monotonic() + 1.0
         while not predicate() and time.monotonic() < deadline:

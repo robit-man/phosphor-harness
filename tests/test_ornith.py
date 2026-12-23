@@ -94,6 +94,28 @@ class OrnithTests(unittest.TestCase):
         self.assertFalse(requests[0]["chat_template_kwargs"]["enable_thinking"])
         self.assertEqual(json.loads(requests[0]["messages"][-1]["content"])["heard_words"], "Good morning.")
 
+    def test_speculative_prefix_echo_requires_model_repair(self):
+        from unittest.mock import patch
+        from sophon_harness.conversation_recovery import intent_messages
+
+        requests = []
+        caller = "Where do the migrating birds go?"
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content=json.dumps({"decision": "repair_reply", "speech": "They travel to warmer regions."}))
+
+        pcm = bytes(3200)
+        media = AudioTurn(pcm, user_text=caller, reference_transcript=caller, admission_pcm=pcm)
+        media.speculative_response = {"decision": "reply", "speech": caller + " They travel to warmer regions."}
+        history = [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": ""}]
+        prompt, choices = intent_messages(history, 1, caller, structured=True, task_speech=True)
+        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_REPLY_ADMISSION": "direct"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+                self.assertEqual(model.classify_conversation_audio(prompt, choices, media=media, cancelled=Event()), "respond")
+        verdicts = requests[0]["response_format"]["json_schema"]["schema"]["properties"]["decision"]["enum"]
+        self.assertNotIn("accept_reply", verdicts)
+        self.assertEqual(media.admitted_public_reply, "They travel to warmer regions.")
+
     def test_interruption_uses_independent_recognition_and_native_semantic_decision(self):
         from types import SimpleNamespace
 

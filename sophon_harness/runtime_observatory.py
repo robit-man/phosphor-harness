@@ -22,6 +22,7 @@ EVENT_CHANNEL = {
     "turn_committed": "INPUT", "input.committed": "INPUT", "voice_transcript": "HEARD",
     "voice_model_started": "INFERENCE", "voice_model_timing": "INFERENCE", "voice_model_request": "INFERENCE",
     "tool_call": "TOOLS", "tool_result": "TOOLS", "tool_dispatch": "TOOLS", "tool_dispatch_end": "TOOLS", "task_resumed": "TASKS",
+    "resource_inventory_started": "TOOLS", "resource_inventory_finished": "TOOLS",
     "interruption_disposition": "TASKS", "barge_in": "TASKS", "turn_failed": "TASKS",
     "turn_complete": "TASKS", "turn_ignored": "TASKS", "voice_reply_prepared": "SAID", "voice_generation_finished": "SAID", "first_generated_pcm": "SAID",
     "voice_progress_prepared": "SAID", "voice_progress_segment_done": "SAID",

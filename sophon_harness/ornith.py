@@ -1980,6 +1980,8 @@ class OrnithBackplane:
             # The same native model reviews the provisional draft against an
             # independent recognition and current conversation in one decision.
             data = json.loads(messages[-1]["content"])
+            prefix_echo = (candidate["decision"] == "reply" and media.reference_transcript
+                           and prefixed_caller_reply(candidate["speech"], media.reference_transcript))
             # Experimental one-pass operation uses the response-aligned native
             # model itself for an addressed conversational reply. Ambiguous
             # room interactions and all proposed actions retain normal admission.
@@ -1999,7 +2001,9 @@ class OrnithBackplane:
                         return "respond"
                 except (ValueError, RuntimeError, TypeError):
                     pass
-            verdicts = ["accept_reply", "repair_reply", "task", "review"]
+            verdicts = ["repair_reply", "task", "review"]
+            if not prefix_echo:
+                verdicts.insert(0, "accept_reply")
             native_turn = media.speculative_native_turn
             native_guidance = ""
             if native_turn is not None and native_turn.calls:
@@ -2021,7 +2025,9 @@ class OrnithBackplane:
                     "actual natural answer. Choose task whenever the understood addressed request needs a native tool or verification; "
                     "write only an optional natural acknowledgment of work yet to begin, with no claimed result. Choose review "
                     "for materially conflicting speech evidence, unresolved meaning, unclear addressee or missing information. "
-                    + native_guidance + "Return JSON.")},
+                    + native_guidance + ("The provisional speech begins with the complete caller transcript. "
+                                         "Use repair_reply to produce intentional spoken content when appropriate. "
+                                         if prefix_echo else "") + "Return JSON.")},
                     {"role": "user", "content": json.dumps({"conversation": data, "candidate": candidate,
                         "independent_transcript": media.reference_transcript}, ensure_ascii=False)}],
                     max_tokens=192, chat_template_kwargs={"enable_thinking": False}, response_format={
@@ -2036,7 +2042,7 @@ class OrnithBackplane:
                                                 verdict == "accept_reply" and candidate["decision"] == "reply"):
                     words = review["speech"] if verdict == "repair_reply" else candidate["speech"]
                     reply = _spoken_turn(NativeAssistantTurn(words, ())).text
-                    if reply.strip():
+                    if reply.strip() and not (verdict == "accept_reply" and prefix_echo):
                         media.admitted_public_reply = reply
                         media.speculative_reply_verified = True
                         self._admitted_conversation.set(media.user_text)
