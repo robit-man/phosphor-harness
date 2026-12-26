@@ -32,6 +32,7 @@ from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
 PLAYBACK_BYTES_PER_SECOND = 48_000
 PLAYBACK_LOW_WATER_SECONDS = 0.04
+MAX_PLAYBACK_LEAD_BYTES = 60 * PLAYBACK_BYTES_PER_SECOND
 MERGE_WINDOW_SECONDS = 2.0
 PREROLL_FRAMES = 20
 INTERRUPTION_TIMEOUT_SECONDS = 35
@@ -83,6 +84,9 @@ class _Turn:
     submitted: int = 0
     playback_started: float | None = None
     playback_queued_until: float | None = None
+    first_frame_at: float | None = None
+    first_frame_end: int = 0
+    synthesis_rate: float = 0.0
     buffering_pcm: bool = True
     segment_complete: bool = False
     first_generated_pcm: bool = False
@@ -153,6 +157,7 @@ class DuplexVoice:
         if type(prebuffer_ms) is not int or not 0 <= prebuffer_ms <= 2_000:
             raise ValueError("playback_prebuffer_ms must be an integer between 0 and 2000")
         self.prebuffer_bytes = prebuffer_ms * PLAYBACK_BYTES_PER_SECOND // 1_000
+        self.adaptive_playback = os.environ.get("PHOSPHOR_UNIFIED_MEMORY") == "1" and prebuffer_ms > 0
         reasoning_ms = profile.get("reasoning_prebuffer_ms", 1_200)
         if type(reasoning_ms) is not int or not 0 <= reasoning_ms <= 2_000:
             raise ValueError("reasoning_prebuffer_ms must be an integer between 0 and 2000")
@@ -564,6 +569,14 @@ class DuplexVoice:
                          after_turn_commit_s=round(time.monotonic() - turn.committed_at, 3))
             turn.received += len(event.pcm)
             self.pending_audio.extend(event.pcm)
+            if self.adaptive_playback:
+                now = time.monotonic()
+                if turn.first_frame_at is None:
+                    turn.first_frame_at = now
+                    turn.first_frame_end = turn.received
+                elif now > turn.first_frame_at:
+                    turn.synthesis_rate = ((turn.received - turn.first_frame_end)
+                                           / PLAYBACK_BYTES_PER_SECOND / (now - turn.first_frame_at))
             return
         if isinstance(event, NativeSpeechFailure):
             turn.failed = True
@@ -590,6 +603,8 @@ class DuplexVoice:
                 turn.buffering_pcm = True
                 turn.segment_complete = False
                 turn.playback_queued_until = None
+                turn.first_frame_at = None
+                turn.synthesis_rate = 0.0
                 turn.speech.append(_Speech(message, turn.received))
             if event.calls:
                 self.log(event="tool_call", names=[call.name for call in event.calls], generation=turn.generation)
@@ -638,14 +653,27 @@ class DuplexVoice:
             self.log(event="voice_generation_finished", generation=turn.generation, status=event.status,
                      received_pcm_bytes=turn.received, **detail)
 
+    def _playback_ready(self, turn):
+        if turn.ended or turn.segment_complete or not turn.buffering_pcm:
+            return True
+        if len(self.pending_audio) < self.prebuffer_bytes:
+            return False
+        if not self.adaptive_playback or len(self.pending_audio) >= MAX_PLAYBACK_LEAD_BYTES:
+            return True
+        # A fixed startup buffer drains repeatedly when synthesis is slower
+        # than playback. Keep collecting the original PCM until the producer
+        # is ahead of real time or the segment is complete. A refill means
+        # the initial rate was optimistic, so wait for the remaining segment.
+        if turn.submitted >= turn.first_frame_end and turn.first_frame_at is not None:
+            return False
+        return turn.synthesis_rate >= 1.05 and len(self.pending_audio) >= 1.5 * PLAYBACK_BYTES_PER_SECOND
+
     def play(self):
         self._resolve_interruption()
         turn = self.turn
         if turn is None or turn.committed_at is None:
             return
-        while not turn.ended and (not self.pending_audio or (
-            turn.buffering_pcm and not turn.segment_complete and len(self.pending_audio) < self.prebuffer_bytes
-        )):
+        while not turn.ended and (not self.pending_audio or not self._playback_ready(turn)):
             output = self.session.receive(timeout=0)
             if output is None:
                 break
@@ -659,13 +687,13 @@ class DuplexVoice:
             self.log(event="voice_playback_refill_requested", generation=turn.generation)
         if self.interruption is not None and self.pending_audio and not turn.first_pcm:
             return
-        if self.pending_audio and (not turn.buffering_pcm or turn.ended or turn.segment_complete
-                                   or len(self.pending_audio) >= self.prebuffer_bytes):
+        if self.pending_audio and self._playback_ready(turn):
             if turn.buffering_pcm:
                 turn.buffering_pcm = False
                 self.log(event="voice_playback_buffer", generation=turn.generation,
                          buffered_ms=len(self.pending_audio) * 1000 // PLAYBACK_BYTES_PER_SECOND,
                          target_ms=self.prebuffer_bytes * 1000 // PLAYBACK_BYTES_PER_SECOND,
+                         synthesis_rate=round(turn.synthesis_rate, 3),
                          segment_complete=turn.segment_complete or turn.ended)
             if self.player is None:
                 self._stop_progress()

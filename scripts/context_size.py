@@ -17,6 +17,12 @@ MIB = 1024 * 1024
 CONTEXT_TIERS = (65_536, 32_768, 16_384, 8_192, 4_096)
 HOST_MEMORY_RESERVE = 1_536 * MIB
 EMERGENCY_MEMORY_RESERVE = 512 * MIB
+# The warm Talker is already resident when planning. The portal, microphone
+# worker, first multimodal request and synthesis can still allocate memory.
+UNIFIED_TURN_RESERVE = 2_048 * MIB
+UNIFIED_LOAD_OVERHEAD = 1_536 * MIB
+UNIFIED_CHECKPOINTS = 4
+UNIFIED_MINIMUM = HOST_MEMORY_RESERVE + UNIFIED_TURN_RESERVE
 PRESSURE_SAMPLES = 8
 GROW_IDLE_SECONDS = 120
 MEMORY_UNAVAILABLE = 75
@@ -28,6 +34,25 @@ class ModelMemory:
     projector: int
     kv_per_token: int
     training_context: int
+    recurrent: int = 0
+
+
+@dataclass(frozen=True)
+class MemorySample:
+    host_available: int
+    available: int
+    service_current: int | None
+    limiting_group: str | None
+    swap_free: int
+
+    def report(self):
+        fields = {"host_available_bytes": self.host_available, "available_bytes": self.available,
+                  "swap_free_bytes": self.swap_free}
+        if self.service_current is not None:
+            fields["service_current_bytes"] = self.service_current
+        if self.limiting_group:
+            fields["reason"] = "cgroup_limit"
+        return fields
 
 
 def lower_context_tier(attempted):
@@ -42,40 +67,60 @@ def select_orin_context(available_kib):
     return 8_192
 
 
-def read_available_kib(meminfo):
+def memory_sample(meminfo, membership=Path("/proc/self/cgroup"), cgroups=Path("/sys/fs/cgroup")):
+    values = {}
     for line in meminfo.read_text().splitlines():
-        name, _, value = line.partition(":")
-        if name == "MemAvailable":
-            return int(value.split()[0])
-    raise ValueError("the kernel did not report available system memory")
-
-
-def available_host_bytes(meminfo, membership=Path("/proc/self/cgroup"), cgroups=Path("/sys/fs/cgroup")):
-    available = read_available_kib(meminfo) * 1024
+        key, _, value = line.partition(":")
+        if key in ("MemAvailable", "SwapFree"):
+            values[key] = int(value.split()[0]) * 1024
+    if "MemAvailable" not in values:
+        raise ValueError("the kernel did not report available system memory")
+    available = values["MemAvailable"]
+    current = limiting = None
     try:
         unified = next(line[3:] for line in membership.read_text().splitlines() if line.startswith("0::"))
     except (OSError, StopIteration):
-        return available
+        return MemorySample(available, available, None, None, values.get("SwapFree", 0))
     group = cgroups / unified.lstrip("/")
     for directory in (group, *group.parents):
         if directory != cgroups and cgroups not in directory.parents:
             break
-        try:
-            limit = (directory / "memory.max").read_text().strip()
-            if limit != "max":
-                current = int((directory / "memory.current").read_text())
-                inactive = 0
-                try:
-                    for line in (directory / "memory.stat").read_text().splitlines():
-                        if line.startswith("inactive_file "):
-                            inactive = int(line.split()[1])
-                            break
-                except (OSError, ValueError):
-                    pass
-                available = min(available, max(0, int(limit) - max(0, current - inactive)))
-        except (OSError, ValueError):
+        limits = []
+        for name in ("memory.max", "memory.high"):
+            try:
+                value = (directory / name).read_text().strip()
+            except FileNotFoundError:
+                continue
+            if value != "max":
+                limits.append(int(value))
+        if not limits and directory != group:
             continue
-    return available
+        try:
+            usage = int((directory / "memory.current").read_text())
+        except FileNotFoundError:
+            if limits:
+                raise
+            continue
+        if directory == group:
+            current = usage
+        if not limits:
+            continue
+        # memory.current includes reclaimable file cache. Dirty and writeback
+        # pages may need I/O to reclaim. Never count swap as allocatable RAM.
+        try:
+            stats = dict(line.split() for line in (directory / "memory.stat").read_text().splitlines())
+            inactive = max(0, int(stats.get("inactive_file", 0)) - int(stats.get("file_dirty", 0))
+                           - int(stats.get("file_writeback", 0)))
+        except (OSError, ValueError):
+            inactive = 0
+        remaining = max(0, min(limits) - max(0, usage - inactive))
+        if remaining < available:
+            available, limiting = remaining, str(directory)
+    return MemorySample(values["MemAvailable"], available, current, limiting, values.get("SwapFree", 0))
+
+
+def available_host_bytes(meminfo, membership=Path("/proc/self/cgroup"), cgroups=Path("/sys/fs/cgroup")):
+    return memory_sample(meminfo, membership, cgroups).available
 
 
 def pressure_signature(model, projector, meminfo=Path("/proc/meminfo"),
@@ -89,10 +134,11 @@ def pressure_signature(model, projector, meminfo=Path("/proc/meminfo"),
         for directory in (group, *group.parents):
             if directory != cgroups and cgroups not in directory.parents:
                 break
-            try:
-                limits.append((directory / "memory.max").read_text().strip())
-            except OSError:
-                pass
+            for name in ("memory.max", "memory.high"):
+                try:
+                    limits.append((directory / name).read_text().strip())
+                except OSError:
+                    pass
     except (OSError, StopIteration):
         pass
     files = [(path.stat().st_size, path.stat().st_mtime_ns) for path in (model, projector)]
@@ -105,24 +151,89 @@ def compile_jobs(available, maximum):
     return min(maximum, max(0, available - HOST_MEMORY_RESERVE) // (3_072 * MIB))
 
 
-def watch_host_memory(meminfo, supervisor):
+def report_memory(stage, sample, **details):
+    packet = {"event": "system_memory", "stage": stage, **sample.report(), **details}
+    print(json.dumps(packet), file=sys.stderr, flush=True)
+    return packet
+
+
+def turn_reserve(state):
+    if state is not None:
+        try:
+            measured = json.loads((state / "turn-memory.json").read_text())
+            return max(UNIFIED_TURN_RESERVE, int(measured["peak_draw_bytes"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return UNIFIED_TURN_RESERVE
+
+
+def check_turn_memory(stage, meminfo=Path("/proc/meminfo"), *, state=None):
+    """Recheck after lazy worker initialization and before starting a draft."""
+    try:
+        sample = memory_sample(meminfo)
+    except (OSError, ValueError) as error:
+        memory_unavailable(f"Phosphor cannot verify memory at {stage}: {error}")
+    required = HOST_MEMORY_RESERVE + turn_reserve(state)
+    report_memory(stage, sample, required_bytes=required)
+    if sample.available < required:
+        memory_unavailable(f"Phosphor needs {required // MIB} MiB free for a turn; "
+                           f"{sample.available // MIB} MiB available at {stage}.")
+    return sample.available
+
+
+def watch_host_memory(meminfo, supervisor, *, state=None):
     low = 0
+    reserve = HOST_MEMORY_RESERVE
+    emergency = EMERGENCY_MEMORY_RESERVE
+    interval = 0.5
+    if state is not None:
+        # On shared memory the GPU can consume the remaining RAM in one
+        # allocation. Give the supervisor time to release the workers.
+        reserve += 512 * MIB
+        emergency = 1024 * MIB
+        interval = 0.25
+    start = minimum = None
+    largest_draw = 0
     while os.getppid() == supervisor:
         try:
-            available = available_host_bytes(meminfo)
+            sample = memory_sample(meminfo) if state is not None else None
+            available = sample.available if sample is not None else available_host_bytes(meminfo)
         except (OSError, ValueError) as error:
             reason = f"cannot verify host memory: {error}"
         else:
-            if available >= HOST_MEMORY_RESERVE:
+            if state is not None:
+                try:
+                    activity = json.loads((state / "voice-activity.json").read_text())
+                    phase = activity["phase"]
+                except (OSError, KeyError, ValueError, TypeError):
+                    phase = None
+                if phase in {"hearing", "thinking", "speaking"}:
+                    if start is None:
+                        start = int(activity.get("available_bytes", available))
+                        minimum = start
+                    minimum = min(minimum, available)
+                elif phase == "listening" and start is not None:
+                    largest_draw = max(largest_draw, start - min(minimum, available))
+                    packet = report_memory("turn_end", sample, start_bytes=start,
+                                           minimum_bytes=min(minimum, available), peak_draw_bytes=largest_draw,
+                                           status=activity.get("event", "listening"))
+                    try:
+                        temporary = state / "turn-memory.next"
+                        temporary.write_text(json.dumps(packet))
+                        temporary.replace(state / "turn-memory.json")
+                    except OSError as error:
+                        print(f"Phosphor could not record the turn memory sample: {error}", file=sys.stderr)
+                    start = minimum = None
+            if available >= reserve:
                 low = 0
-                time.sleep(0.5)
+                time.sleep(interval)
                 continue
             low += 1
-            if available >= EMERGENCY_MEMORY_RESERVE and low < PRESSURE_SAMPLES:
-                time.sleep(0.5)
+            if available >= emergency and low < PRESSURE_SAMPLES:
+                time.sleep(interval)
                 continue
             reason = (f"only {available // MIB} MiB of host or cgroup memory is available; "
-                      f"Phosphor reserves {HOST_MEMORY_RESERVE // MIB} MiB")
+                      f"Phosphor reserves {reserve // MIB} MiB")
         print(f"Phosphor stopping its workers: {reason}.", file=sys.stderr, flush=True)
         if os.getppid() == supervisor:
             os.kill(supervisor, signal.SIGUSR1)
@@ -134,12 +245,12 @@ def next_context_tier(context, training_context):
                  if context < tokens <= training_context), None)
 
 
-def context_growth_headroom(current, next_context, model, placement):
-    # A unified-memory growth trial must leave the live operating reserve,
-    # room for the incremental KV allocation and an additional compute margin.
+def context_growth_headroom(current, next_context, model, placement, peak_draw=0):
+    # The already loaded weights, recurrent state and scratch are reflected
+    # in the current measurement. Charge only the incremental context here.
     multiplier = 2 if placement == "cpu-mmap" else 1
     growth = (next_context - current) * model.kv_per_token * multiplier
-    return HOST_MEMORY_RESERVE + growth + 1024 * MIB
+    return HOST_MEMORY_RESERVE + growth + max(UNIFIED_TURN_RESERVE, peak_draw)
 
 
 def backplane_idle(state):
@@ -173,9 +284,12 @@ def watch_context_growth(meminfo, supervisor, state, growth_file, context, model
     stable_since = None
     while os.getppid() == supervisor:
         try:
-            enough = target is not None and available_host_bytes(meminfo) >= context_growth_headroom(
-                context, target, model, placement)
-        except (OSError, ValueError):
+            # Idle RAM before the first turn is not evidence of spare capacity.
+            measured = json.loads((state / "turn-memory.json").read_text())
+            peak_draw = int(measured["peak_draw_bytes"])
+            enough = measured.get("status") == "turn_complete" and target is not None and available_host_bytes(meminfo) >= context_growth_headroom(
+                context, target, model, placement, peak_draw)
+        except (OSError, ValueError, KeyError, TypeError):
             enough = False
         if enough and backplane_idle(state):
             if stable_since is None:
@@ -234,10 +348,21 @@ def read_model_memory(model, projector, gguf_path):
     width = number("embedding_length") // heads
     key = number("attention.key_length", width)
     value = number("attention.value_length", width)
-    # q8_0 stores each block of 32 values in 34 bytes. Budget all layers, including hybrid models.
-    kv_per_token = layers * (((key * kv_heads + 31) // 32) + ((value * kv_heads + 31) // 32)) * 34
+    # Qwen3.5 alternates full attention with fixed-size delta-net state.
+    # llama.cpp keeps one FP32 convolution and matrix state per recurrent
+    # layer for our single sequence. Only attention layers grow with tokens.
+    attention_layers = layers
+    recurrent = 0
+    if architecture in ("qwen35", "qwen35moe") and f"{architecture}.full_attention_interval" in fields:
+        attention_layers = layers // number("full_attention_interval")
+        inner = number("ssm.inner_size")
+        size = number("ssm.state_size")
+        convolution = (number("ssm.conv_kernel") - 1) * (inner + 2 * number("ssm.group_count") * size)
+        recurrent = (layers - attention_layers) * (convolution + size * inner) * 4
+    # q8_0 stores each block of 32 values in 34 bytes.
+    kv_per_token = attention_layers * (((key * kv_heads + 31) // 32) + ((value * kv_heads + 31) // 32)) * 34
     return ModelMemory(model.stat().st_size + projector.stat().st_size, projector.stat().st_size,
-                       kv_per_token, number("context_length"))
+                       kv_per_token, number("context_length"), recurrent)
 
 
 def desktop_plans(host_free, gpu_free, model, requested=None, *, prefer_gpu=False):
@@ -251,7 +376,7 @@ def desktop_plans(host_free, gpu_free, model, requested=None, *, prefer_gpu=Fals
     for tokens in ((requested,) if requested else CONTEXT_TIERS):
         if tokens > model.training_context:
             continue
-        cache = tokens * model.kv_per_token
+        cache = tokens * model.kv_per_token + model.recurrent
         if model.weights + cache <= gpu_budget:
             plans.append((tokens, "gpu"))
         if model.weights <= gpu_budget and cache <= host_budget:
@@ -271,27 +396,30 @@ def desktop_plans(host_free, gpu_free, model, requested=None, *, prefer_gpu=Fals
     return plans
 
 
+def unified_backplane_bytes(model, tokens, placement):
+    # CPU mmap can reclaim model pages, but the projector and KV remain live.
+    # The CPU path uses FP16 values and Q8 keys. Budget both as FP16.
+    weights = model.weights
+    multiplier = 1
+    if placement == "cpu-mmap":
+        weights = model.projector + max(2_048 * MIB, (model.weights - model.projector) // 2)
+        multiplier = 2
+    return (weights + UNIFIED_LOAD_OVERHEAD + tokens * model.kv_per_token * multiplier
+            + model.recurrent * (1 + UNIFIED_CHECKPOINTS))
+
+
 def jetson_plans(host_free, model, requested=None):
-    """Use the remaining unified budget after the Talker has loaded once."""
-    budget = max(0, host_free - HOST_MEMORY_RESERVE)
+    """Shortlist placements. Actual headroom is checked again after loading."""
+    budget = max(0, host_free - UNIFIED_MINIMUM)
     contexts = [tokens for tokens in ((requested,) if requested else CONTEXT_TIERS)
                 if tokens <= model.training_context]
-    # CUDA model buffers remain resident. With CPU mmap, model pages can be reclaimed
-    # under pressure. Keep a useful working set plus the projector and non-mapped KV.
-    cuda_base = model.weights + 768 * MIB
-    cpu_base = model.projector + max(2_048 * MIB, (model.weights - model.projector) // 2) + 768 * MIB
-    return [(tokens, placement) for base, placement, kv_multiplier in ((cuda_base, "gpu", 1), (cpu_base, "cpu-mmap", 2))
-            for tokens in contexts if base + tokens * model.kv_per_token * kv_multiplier <= budget]
+    return [(tokens, placement) for placement in ("gpu", "cpu-mmap") for tokens in contexts
+            if unified_backplane_bytes(model, tokens, placement) <= budget]
 
 
 def neural_sleep_seconds(host_free, model, tokens, placement):
     """Enable idle unloading only when concurrent CPU learning will not fit."""
-    base = model.weights + 768 * MIB
-    multiplier = 1
-    if placement == "cpu-mmap":
-        base = model.projector + max(2_048 * MIB, (model.weights - model.projector) // 2) + 768 * MIB
-        multiplier = 2
-    remaining = host_free - base - tokens * model.kv_per_token * multiplier
+    remaining = host_free - unified_backplane_bytes(model, tokens, placement)
     # Perception encoders and acoustic workspaces are initialized after the
     # backplane plan. Allow their modest additional resident working set.
     learning_reserve = model.weights - model.projector + 3_072 * MIB
@@ -310,8 +438,11 @@ def main():
     parser.add_argument("--model", type=Path)
     parser.add_argument("--projector", type=Path)
     parser.add_argument("--gguf-path", type=Path)
+    parser.add_argument("--describe-model", action="store_true")
+    parser.add_argument("--dimensions", type=int, nargs=5, metavar=("WEIGHTS", "PROJECTOR", "KV", "CONTEXT", "RECURRENT"))
     parser.add_argument("--gpu", default="")
     parser.add_argument("--unified-memory", action="store_true")
+    parser.add_argument("--unified-flags", action="store_true")
     parser.add_argument("--neural-sleep-placement", choices=("gpu", "cpu-mmap"))
     parser.add_argument("--pressure-signature", action="store_true")
     parser.add_argument("--context", type=int)
@@ -319,6 +450,9 @@ def main():
     parser.add_argument("--max-context", type=int, choices=CONTEXT_TIERS)
     parser.add_argument("--lower-context", type=int)
     parser.add_argument("--host-preflight", action="store_true")
+    parser.add_argument("--plan-costs", action="store_true")
+    parser.add_argument("--measure", type=int, metavar="REQUIRED_BYTES")
+    parser.add_argument("--loaded", type=int, nargs=2, metavar=("AVAILABLE_BEFORE", "SWAP_FREE_BEFORE"))
     parser.add_argument("--talker-preflight", type=Path)
     parser.add_argument("--compile-jobs", type=int)
     parser.add_argument("--watch-supervisor", type=int)
@@ -327,6 +461,12 @@ def main():
     parser.add_argument("--grow-context", type=int)
     parser.add_argument("--placement", default="gpu")
     args = parser.parse_args()
+    if args.unified_flags:
+        # The single active slot keeps its own KV. Disable the separate
+        # 8 GiB host prompt cache and bound recurrent snapshots on every
+        # launch, including balanced and accelerated fallback.
+        print("--cache-ram 0 --ctx-checkpoints", UNIFIED_CHECKPOINTS, "--batch-size 512 --ubatch-size 128")
+        return
     if args.pressure_signature:
         if args.model is None or args.projector is None:
             parser.error("--pressure-signature requires the model and projector")
@@ -335,15 +475,41 @@ def main():
     if args.lower_context is not None:
         print(lower_context_tier(args.lower_context))
         return
+    if args.describe_model:
+        model = read_model_memory(args.model, args.projector, args.gguf_path)
+        print(model.weights, model.projector, model.kv_per_token, model.training_context, model.recurrent)
+        return
     if args.watch_supervisor is not None:
         if args.grow_context is None:
-            watch_host_memory(args.meminfo, args.watch_supervisor)
+            watch_host_memory(args.meminfo, args.watch_supervisor, state=args.state if args.unified_memory else None)
         else:
-            model = read_model_memory(args.model, args.projector, args.gguf_path)
+            model = ModelMemory(*args.dimensions) if args.dimensions else read_model_memory(args.model, args.projector, args.gguf_path)
             watch_context_growth(args.meminfo, args.watch_supervisor, args.state, args.growth_file,
                                  args.grow_context, model, args.placement)
         return
-    host_free = available_host_bytes(args.meminfo)
+    try:
+        sample = memory_sample(args.meminfo)
+    except (OSError, ValueError) as error:
+        memory_unavailable(f"Phosphor could not measure available memory: {error}")
+    host_free = sample.available
+    if args.measure is not None:
+        report_memory("backplane_load", sample, required_bytes=args.measure, context_tokens=args.context)
+        if host_free < args.measure:
+            memory_unavailable(f"Phosphor no longer has enough memory for {args.context} tokens.")
+        print(host_free, sample.swap_free)
+        return
+    if args.loaded is not None:
+        before, swap_before = args.loaded
+        # Newly swapped-out pages can make the load look smaller than it
+        # was. Leave room to fault them back in during the first turn.
+        swapped = max(0, swap_before - sample.swap_free)
+        required = UNIFIED_MINIMUM + swapped
+        report_memory("backplane_ready", sample, before_bytes=before,
+                      draw_bytes=before - host_free, swapped_bytes=swapped, required_bytes=required)
+        if host_free < required:
+            memory_unavailable(f"Phosphor backplane left {host_free // MIB} MiB free; "
+                               f"need {required // MIB} MiB before starting voice workers.")
+        return
     if args.compile_jobs is not None:
         jobs = compile_jobs(host_free, args.compile_jobs)
         if jobs < 1:
@@ -359,11 +525,11 @@ def main():
             memory_unavailable(f"Phosphor needs approximately {required // MIB} MiB of available host or unified "
                                f"memory including its reserve. The host and cgroup currently allow {host_free // MIB} MiB.")
         return
-    if args.model is None:
+    if args.model is None and args.dimensions is None:
         print(select_orin_context(host_free // 1024))
         return
     try:
-        model = read_model_memory(args.model, args.projector, args.gguf_path)
+        model = ModelMemory(*args.dimensions) if args.dimensions else read_model_memory(args.model, args.projector, args.gguf_path)
     except (ImportError, OSError, KeyError, TypeError, ValueError) as error:
         raise SystemExit(f"Phosphor could not read the backplane model metadata: {error}") from error
     if args.neural_sleep_placement:
@@ -380,7 +546,7 @@ def main():
         else:
             gpu_free = free_gpu_bytes(args.gpu)
             plans = desktop_plans(host_free, gpu_free, model, args.context, prefer_gpu=args.prefer_gpu)
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         memory_unavailable(f"Phosphor could not measure memory for the backplane: {error}")
     else:
         available = (f"{host_free // MIB} MiB unified memory" if gpu_free is None
@@ -390,7 +556,11 @@ def main():
     if not plans:
         memory_unavailable("Phosphor cannot fit the model and context into the available memory.")
     for tokens, placement in plans:
-        print(tokens, placement)
+        if args.plan_costs and args.unified_memory:
+            required = unified_backplane_bytes(model, tokens, placement) + UNIFIED_MINIMUM
+            print(tokens, placement, required)
+        else:
+            print(tokens, placement)
 
 
 if __name__ == "__main__":

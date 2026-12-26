@@ -31,11 +31,10 @@ def launch_args(profile, placement, help_text, *, unified_memory=False, gpu_memo
     args = []
     if not unified_memory and placement == "gpu" and supports(help_text, "--lazy-mode"):
         args += ["--lazy-mode", "off"]
-    if supports(help_text, "--batch-size", "--ubatch-size"):
-        # Unified memory must also accommodate the Talker and system. Unknown
-        # discrete capacity uses the smaller laptop settings.
-        batch, ubatch = ((512, 128) if unified_memory else
-                         (2048, 512) if gpu_memory_mib >= 36864 else (1024, 256))
+    if not unified_memory and supports(help_text, "--batch-size", "--ubatch-size"):
+        # The unified-memory launcher applies its own mandatory batch limits.
+        # Unknown discrete capacity uses the smaller laptop settings.
+        batch, ubatch = (2048, 512) if gpu_memory_mib >= 36864 else (1024, 256)
         args += ["--batch-size", str(batch), "--ubatch-size", str(ubatch)]
     if supports(help_text, "--metrics"):
         args += ["--metrics"]

@@ -147,6 +147,10 @@ def main() -> None:
         }
         if unified_memory:
             os.environ.update(single_session)
+            # Capture only the active single-slot DiT graph on demand. The
+            # multi-batch warmup would reserve graph pools for unused slots.
+            if os.environ.get("PHOSPHOR_MEMORY_RECOVERY") != "1":
+                os.environ["E2V2_KVCG"] = "1"
         else:
             for key, value in single_session.items():
                 os.environ.setdefault(key, value)
@@ -160,22 +164,20 @@ def main() -> None:
         gc.collect()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
-        if not unified_memory:
-            # Speech and the multimodal backplane share discrete VRAM. Keep
-            # live model tensors resident but return unused synthesis blocks
-            # before the next acoustic request allocates projector scratch.
-            application = app_args[0] if app_args else app_kwargs["app"]
+        # Retain the live tensors and graph pools, but return idle synthesis
+        # blocks to the shared pool before the next acoustic request.
+        application = app_args[0] if app_args else app_kwargs["app"]
 
-            def release_cache():
-                reserved = torch.cuda.memory_reserved()
-                torch.cuda.empty_cache()
-                remaining = torch.cuda.memory_reserved()
-                if remaining < reserved:
-                    print(json.dumps({"event": "voice_cuda_cache_released",
-                                      "reserved_before_bytes": reserved, "reserved_after_bytes": remaining,
-                                      "allocated_bytes": torch.cuda.memory_allocated()}), flush=True)
+        def release_cache():
+            reserved = torch.cuda.memory_reserved()
+            torch.cuda.empty_cache()
+            remaining = torch.cuda.memory_reserved()
+            if remaining < reserved:
+                print(json.dumps({"event": "voice_cuda_cache_released",
+                                  "reserved_before_bytes": reserved, "reserved_after_bytes": remaining,
+                                  "allocated_bytes": torch.cuda.memory_allocated()}), flush=True)
 
-            application.middlewares.append(release_idle_cuda_cache(release_cache))
+        application.middlewares.append(release_idle_cuda_cache(release_cache))
         app_kwargs["host"] = "127.0.0.1"
         if args.managed_prism_url:
             ready = profiles.advertise_prism(args.managed_prism_url)

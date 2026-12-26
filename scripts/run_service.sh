@@ -113,19 +113,32 @@ with ExitStack() as stack:
             raise SystemExit(f"Phosphor needs free loopback port {port}: {error}")
 PY
 mkdir -p "$state/workspace"
+guard_args=()
+unified_flags=()
+model=$weights/backplane/model-q4_k_m.gguf
+projector=$weights/backplane/mmproj-bf16.gguf
+model_args=(--model "$model" --projector "$projector" --gguf-path "$sources/llama_cpp/gguf-py")
 if (( ${#jetson_args[@]} )); then
     export GGML_CUDA_DISABLE_GRAPHS=1
+    export PHOSPHOR_UNIFIED_MEMORY=1
+    unlink "$state/turn-memory.json" 2>/dev/null || :
+    guard_args=(--unified-memory --state "$state")
+    flags=$("$voice_python" "$memory_tool" --unified-flags)
+    read -ra unified_flags <<< "$flags"
+    # Inspect the GGUF only once, before the Talker and its CUDA libraries
+    # occupy the shared pool. Later measurements use the same dimensions.
+    dimensions=$("$voice_python" "$memory_tool" --describe-model "${model_args[@]}")
+    read -ra model_args <<< "$dimensions"
+    model_args=(--dimensions "${model_args[@]}")
     "$voice_python" "$memory_tool" --talker-preflight "$weights/speech"
 elif [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} == 1 && "$use_broker" != yes ]]; then
     "$voice_python" "$memory_tool" --host-preflight
 fi
-start "$voice_python" "$memory_tool" --watch-supervisor "$$"
+start "$voice_python" "$memory_tool" --watch-supervisor "$$" "${guard_args[@]}"
 PYTHONPATH="$sources/fine_tuning_suite:$PYTHONPATH" start "$talker_python" -m sophon_harness.talker \
     --source "$sources/sophon_realtime" --speech-weights "$weights/speech" --voice-state "$state" "${jetson_args[@]}"
 talker_pid=${pids[-1]}
 ready http://127.0.0.1:18213/health "$talker_pid"
-model=$weights/backplane/model-q4_k_m.gguf
-projector=$weights/backplane/mmproj-bf16.gguf
 server_help=
 profile_hardware=()
 if [[ "$effective_performance" != balanced ]]; then
@@ -152,24 +165,24 @@ elif [[ -n ${PHOSPHOR_RECOVERY_MAX_CONTEXT:-} ]]; then
     context_args=(--max-context "$PHOSPHOR_RECOVERY_MAX_CONTEXT")
 fi
 if (( ${#jetson_args[@]} )); then
-    memory_args_plan=(--unified-memory)
+    memory_args_plan=(--unified-memory --plan-costs)
 else
     memory_args_plan=(--gpu "${CUDA_VISIBLE_DEVICES:-$gpu}")
     if [[ "$effective_performance" != balanced ]]; then
         memory_args_plan+=(--prefer-gpu)
     fi
 fi
-plan_text=$("$voice_python" "$memory_tool" --model "$model" --projector "$projector" \
-    --gguf-path "$sources/llama_cpp/gguf-py" "${memory_args_plan[@]}" "${context_args[@]}")
+plan_text=$("$voice_python" "$memory_tool" "${model_args[@]}" "${memory_args_plan[@]}" "${context_args[@]}")
 mapfile -t plans <<< "$plan_text"
 backplane_ready=no
+pressure_miss=no
 accelerated_timeout=no
 backplane_deadline=360
 backplane_limit=360
 if (( ${#jetson_args[@]} )); then backplane_deadline=150; backplane_limit=540; fi
 for plan in "${plans[@]}"; do
     kill -0 "$talker_pid" 2>/dev/null || { printf 'Phosphor Talker exited while allocating the backplane\n' >&2; exit 1; }
-    read -r context placement <<< "$plan"
+    read -r context placement required <<< "$plan"
     [[ "$placement" != gpu || "$accelerated_timeout" == no ]] || continue
     device_args=(--device CUDA0 --mmproj-device CUDA0)
     placement_args=(--gpu-layers 99 --fit off --flash-attn on)
@@ -191,8 +204,8 @@ for plan in "${plans[@]}"; do
     export PHOSPHOR_NEURAL_IDLE_SLEEP_SECONDS=0
     if (( ${#jetson_args[@]} && ${#memory_args[@]} )) && [[ -f "$root/neural-commits-runtime.json" ]] &&
             "$voice_python" -c 'import sys; from pathlib import Path; from sophon_harness.preferences import read_preferences; p=read_preferences(Path(sys.argv[1])); sys.exit(0 if p.get("neural_memory", p.get("memory", False)) else 1)' "$root"; then
-        if sleep_seconds=$("$voice_python" "$memory_tool" --model "$model" --projector "$projector" \
-                --gguf-path "$sources/llama_cpp/gguf-py" --context "$context" --neural-sleep-placement "$placement") &&
+        if sleep_seconds=$("$voice_python" "$memory_tool" "${model_args[@]}" \
+                --context "$context" --neural-sleep-placement "$placement") &&
                 [[ "$sleep_seconds" =~ ^[0-9]+$ ]] && (( sleep_seconds > 0 )); then
             if sleep_help=$(timeout --kill-after=1 10 "$llama" --help 2>&1) && [[ "$sleep_help" == *--sleep-idle-seconds* ]]; then
                 sleep_args=(--sleep-idle-seconds "$sleep_seconds")
@@ -219,13 +232,25 @@ for plan in "${plans[@]}"; do
         if (( ${#profile_args[@]} )); then active_performance=$effective_performance; fi
         printf 'Phosphor backplane launch profile: %s, optional flags: %s\n' \
             "$active_performance" "${profile_args[*]:-none}"
+        if (( ${#jetson_args[@]} )); then
+            if ! sample=$("$voice_python" "$memory_tool" --measure "$required" --context "$context"); then
+                pressure_miss=yes
+                break
+            fi
+            read -ra before <<< "$sample"
+        fi
         start "${launcher[@]}" --model "$model" --mmproj "$projector" \
             --alias phosphor --host 127.0.0.1 --port 18215 --no-webui --jinja \
             --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
             "${device_args[@]}" "${placement_args[@]}" --ctx-size "$context" \
-            --parallel 1 "${cache_args[@]}" "${profile_args[@]}" "${sleep_args[@]}"
+            --parallel 1 "${cache_args[@]}" "${unified_flags[@]}" "${profile_args[@]}" "${sleep_args[@]}"
         probe_status=0
         ready http://127.0.0.1:18215/health "${pids[-1]}" 200 "$backplane_deadline" "$backplane_limit" || probe_status=$?
+        if ((probe_status == 0 && ${#jetson_args[@]} > 0)) &&
+                ! "$voice_python" "$memory_tool" --loaded "${before[@]}"; then
+            pressure_miss=yes
+            probe_status=3
+        fi
         if ((probe_status == 0 && ${#jetson_args[@]} == 0)); then
             headroom=$(timeout --kill-after=1 4 nvidia-smi --id="$gpu" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null || :)
             if [[ "$headroom" =~ ^[[:space:]]*([0-9]+)[[:space:]]*$ ]] && (( BASH_REMATCH[1] < 1024 )); then
@@ -255,6 +280,7 @@ for plan in "${plans[@]}"; do
         break
     done
 done
+if [[ "$backplane_ready" != yes && "$pressure_miss" == yes ]]; then exit 75; fi
 [[ "$backplane_ready" == yes ]] || exit 1
 context=$(curl -fsS --max-time 5 http://127.0.0.1:18215/props | "$voice_python" -c \
     'import json, sys; print(int(json.load(sys.stdin)["default_generation_settings"]["n_ctx"]))')
@@ -285,13 +311,15 @@ start "$voice_python" -m sophon_harness.cli --token-file "$state/portal.token" \
     voice --suite "$sources/fine_tuning_suite" --profile "$profile" --ornith-url http://127.0.0.1:18215 \
     --ornith-model phosphor --vad "$sources/sophon_realtime/e2e/config/silero_vad.onnx" \
     "${audio_devices[@]}" --channels "$channels" --channel "$channel" --preferences-root "$root" --ready-file "$state/voice.ready"
+voice_pid=${pids[-1]}
 if [[ "$automatic_context" == yes && -n ${PHOSPHOR_CONTEXT_GROWTH_FILE:-} ]] && (( ${#jetson_args[@]} )) && ((context < 65536)); then
     start "$voice_python" "$memory_tool" --watch-supervisor "$$" --grow-context "$context" \
         --growth-file "$PHOSPHOR_CONTEXT_GROWTH_FILE" --state "$state" --placement "$placement" \
-        --model "$model" --projector "$projector" --gguf-path "$sources/llama_cpp/gguf-py"
+        "${model_args[@]}"
 fi
 worker_status=0
 wait -n -p finished_pid || worker_status=$?
+if [[ ${finished_pid:-} == "$voice_pid" && "$worker_status" == 75 ]]; then exit 75; fi
 if [[ ${finished_pid:-} == "$backplane_pid" && "$automatic_context" == yes ]] &&
         (( worker_status == 134 || worker_status == 137 )); then
     printf 'Phosphor backplane exited with signal status %s; recovering with a smaller automatic context.\n' "$worker_status" >&2

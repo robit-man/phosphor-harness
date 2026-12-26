@@ -53,8 +53,12 @@ class ProfileTests(unittest.TestCase):
         ):
             with self.subTest(memory=memory, unified=unified):
                 args = launch_args("accelerated", "gpu", HELP, unified_memory=unified, gpu_memory_mib=memory)
-                for flag, value in (("--batch-size", batch), ("--ubatch-size", ubatch),
-                                    ("--spec-ngram-mod-n-min", n_min), ("--spec-ngram-mod-n-max", n_max)):
+                if unified:
+                    self.assertNotIn("--batch-size", args)
+                else:
+                    self.assertEqual(args[args.index("--batch-size") + 1], str(batch))
+                    self.assertEqual(args[args.index("--ubatch-size") + 1], str(ubatch))
+                for flag, value in (("--spec-ngram-mod-n-min", n_min), ("--spec-ngram-mod-n-max", n_max)):
                     self.assertEqual(args[args.index(flag)+1], str(value))
                 self.assertEqual("--lazy-mode" in args, not unified)
         self.assertNotIn("--spec-type", launch_args("auto", "gpu", HELP, unified_memory=True))

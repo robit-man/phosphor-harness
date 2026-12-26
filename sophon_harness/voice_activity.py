@@ -28,8 +28,10 @@ PHASES = {
 }
 
 
-def publish_activity(root, event):
+def publish_activity(root, event, *, available_bytes=None):
     phase = PHASES.get(event)
     if root is not None and phase is not None:
-        write_file(root / "state/voice-activity.json",
-                   json.dumps({"phase": phase, "since": time.monotonic()}) + "\n")
+        activity = {"phase": phase, "since": time.monotonic(), "event": event}
+        if available_bytes is not None:
+            activity["available_bytes"] = available_bytes
+        write_file(root / "state/voice-activity.json", json.dumps(activity) + "\n")

@@ -408,10 +408,14 @@ def run_voice(args, profile, backplane, embed, metadata):
 
         def activity_log(**fields):
             log(**fields)
+            available = None
+            if os.environ.get("PHOSPHOR_UNIFIED_MEMORY") == "1" and fields["event"] in {"listening", "speech_detected"}:
+                from scripts.context_size import check_turn_memory
+                available = check_turn_memory(fields["event"], state=root / "state" if root else None)
             if fields["event"] == "microphone_reconnecting" and ready_file is not None:
                 ready_file.unlink(missing_ok=True)
             try:
-                publish_activity(root, fields["event"])
+                publish_activity(root, fields["event"], available_bytes=available)
                 publish_runtime_event(root, fields)
             except OSError as error:
                 log(event="activity_status_failed", error_type=type(error).__name__)

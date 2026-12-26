@@ -4,6 +4,7 @@ from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 try:
     from sophon_harness.duplex_voice import DuplexVoice
@@ -310,6 +311,40 @@ class DuplexVoiceTests(unittest.TestCase):
         speech.more.set()
         self.play_until(loop, lambda: loop.player is not None)
         self.assertIn("first_non_silent_pcm", [event["event"] for event in events])
+
+    def test_slow_synthesis_waits_for_contiguous_pcm_without_stalling_capture(self):
+        from sophon_harness.duplex_voice import _Turn
+        from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone
+
+        with patch.dict("os.environ", {"PHOSPHOR_UNIFIED_MEMORY": "1"}):
+            loop, _, _, _, _ = self.make_loop({}, with_tool=False, prebuffer_ms=900)
+        turn = _Turn(1, generation=1, committed_at=0)
+        loop._event(turn, NativeAssistantTurn("An audible answer.", ()))
+        frame = NativeSpeechFrame(b"\x11\x11" * 12000)
+        with patch("sophon_harness.duplex_voice.time.monotonic", side_effect=[0.2, 0.2, 0.9, 1.6, 2.3]):
+            for _ in range(4):
+                loop._event(turn, frame)
+        self.assertFalse(loop._playback_ready(turn))
+        loop._event(turn, NativeSpeechSegmentDone())
+        self.assertTrue(loop._playback_ready(turn))
+        self.assertEqual(loop.pending_audio, frame.pcm * 4)
+
+    def test_fast_synthesis_streams_and_rebuffer_waits_for_segment_end(self):
+        from sophon_harness.duplex_voice import _Turn
+        from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone
+
+        with patch.dict("os.environ", {"PHOSPHOR_UNIFIED_MEMORY": "1"}):
+            loop, _, _, _, _ = self.make_loop({}, with_tool=False, prebuffer_ms=900)
+        turn = _Turn(1, generation=1, committed_at=0)
+        frame = NativeSpeechFrame(b"\x11\x11" * 12000)
+        with patch("sophon_harness.duplex_voice.time.monotonic", side_effect=[0.2, 0.2, 0.6, 1.0]):
+            for _ in range(3):
+                loop._event(turn, frame)
+        self.assertTrue(loop._playback_ready(turn))
+        turn.submitted = turn.received
+        self.assertFalse(loop._playback_ready(turn))
+        loop._event(turn, NativeSpeechSegmentDone())
+        self.assertTrue(loop._playback_ready(turn))
 
 
 def test_learned_duplex_activation_checks_the_encoder_qualification(tmp_path, monkeypatch):

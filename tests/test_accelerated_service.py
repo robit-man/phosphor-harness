@@ -49,8 +49,16 @@ class ServiceProfileTests(unittest.TestCase):
                     print("phosphor")
                 elif args[:2] == ["-m", "sophon_harness.cli"]:
                     time.sleep(0.1)
-                elif args[0].endswith("context_size.py") and "--model" in args:
-                    print("32768 gpu")
+                elif args[0].endswith("context_size.py") and "--unified-flags" in args:
+                    os.execv(sys.executable, [sys.executable, *args])
+                elif args[0].endswith("context_size.py") and "--measure" in args:
+                    print(16000000000, 1000000000)
+                elif args[0].endswith("context_size.py") and "--loaded" in args:
+                    pass
+                elif args[0].endswith("context_size.py") and "--describe-model" in args:
+                    print("7268736000 1640239200 17408 262144 52690944")
+                elif args[0].endswith("context_size.py") and ("--model" in args or "--dimensions" in args):
+                    print("32768 gpu 12000000000" if "--plan-costs" in args else "32768 gpu")
                 elif args[0].endswith("context_size.py") and "--talker-preflight" in args:
                     pass
                 elif args[0].endswith("performance_profile.py"):
@@ -124,6 +132,13 @@ class ServiceProfileTests(unittest.TestCase):
             self.assertNotIn("--spec-type", launches[1])
             self.assertNotIn("--lazy-mode", launches[1])
             for invocation in launches:
+                if unified:
+                    for flag, value in (("--cache-ram", "0"), ("--ctx-checkpoints", "4"),
+                                        ("--batch-size", "512"), ("--ubatch-size", "128")):
+                        self.assertEqual(invocation.count(flag), 1)
+                        self.assertEqual(invocation[invocation.index(flag) + 1], value)
+                else:
+                    self.assertNotIn("--cache-ram", invocation)
                 self.assertIn("--mmproj", invocation)
                 self.assertIn("--jinja", invocation)
                 self.assertEqual(invocation[invocation.index("--ctx-size") + 1], "32768")
