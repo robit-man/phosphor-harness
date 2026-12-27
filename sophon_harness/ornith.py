@@ -35,7 +35,7 @@ from training_suite.sophon_speculative_response import (
     DIRECT_AUDIO_RESPONSE_INSTRUCTION, DIRECT_AUDIO_RESPONSE_PROMPT, DIRECT_AUDIO_RESPONSE_SCHEMA,
     DIRECT_AUDIO_RESPONSE_V2_PROMPT, DIRECT_AUDIO_RESPONSE_V2_SCHEMA,
     DIRECT_AUDIO_RESPONSE_V3_PROMPT,
-    NATIVE_ACOUSTIC_TURN_PROMPT,
+    NATIVE_ACOUSTIC_LIVE_PROMPT, NATIVE_ACOUSTIC_TURN_PROMPT, NATIVE_ACTION_GUIDANCE as _ACTION_GUIDANCE,
 )
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
@@ -72,14 +72,6 @@ _VOICE_GUIDANCE = (
     "interpretation unsupported by the request or the observations. "
     "Use get_current_time for the current date, time or zone and preserve its verified weekday. "
     + NATURAL_CONVERSATION_GUIDANCE
-)
-_ACTION_GUIDANCE = (
-    "You operate this computer through the actual native tool interfaces provided with each request. "
-    "Use Bash, direct tools, and tool_search to investigate and complete authorized work. Combine their capabilities "
-    "creatively when the method is unclear. If a tool fails, inspect its receipt and try a permitted alternative when "
-    "it can make progress. Verify requested effects. Establish limitations from current observations and actual errors, "
-    "not assumptions about what a language model can access. Answer ordinary conversation and known facts directly "
-    "when sufficient; obtain evidence for current, local, or uncertain information. Respect permissions."
 )
 _SCREEN_OBSERVATION = "_phosphor_screen_observation"
 _DESKTOP_QUERIES = frozenset({"media_status", "window_status", "application_status", "capabilities", "audio_info",
@@ -1518,12 +1510,7 @@ class OrnithBackplane:
         instruction = {"1": DIRECT_AUDIO_RESPONSE_PROMPT, "2": DIRECT_AUDIO_RESPONSE_V2_PROMPT,
                        "3": DIRECT_AUDIO_RESPONSE_V3_PROMPT, "native": NATIVE_ACOUSTIC_TURN_PROMPT}[version]
         if version == "native" and self.direct_acoustic_streaming:
-            # The acoustic response template replaces the ordinary system
-            # message. Keep its live tool and spoken task instructions here
-            # so the first native call can carry the model's own preface.
-            from training_suite.sophon_runtime import _TASK_SPEECH_GUIDANCE
-
-            instruction += "\n\n" + _ACTION_GUIDANCE + "\n\n" + _TASK_SPEECH_GUIDANCE
+            instruction = NATIVE_ACOUSTIC_LIVE_PROMPT
         if version != "1" and history:
             base = history[0].get("content", "")
             marker = "Personality and vocal delivery preferences."
