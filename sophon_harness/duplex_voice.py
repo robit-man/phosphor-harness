@@ -578,8 +578,20 @@ class DuplexVoice:
             pcm = bytes(len(pcm))
         self.input_frames.append((seq, pcm))
         self.session.append_audio(seq, pcm)
+        update_playback = getattr(self.boundary, "set_playback_active", None)
+        if callable(update_playback):
+            update_playback(self.turn is not None and self.turn.first_pcm and self.turn.password is None)
+        was_paused = getattr(self.boundary, "interruption_pending", False)
         for event in self.boundary.feed(seq, pcm):
-            if event.kind in {"speech_started", "speech_resumed"}:
+            if event.kind == "interruption_pending":
+                self.speaking = True
+                self.session.discard_before(max(0, seq + 1 - self.preroll_frames))
+                self.log(event="interruption_pending", generation=self.turn.generation)
+            elif event.kind == "backchannel":
+                self.speaking = False
+                self.session.discard_before(seq + 1)
+                self.log(event="backchannel", generation=self.turn.generation)
+            elif event.kind in {"speech_started", "speech_resumed"}:
                 self.log(event="speech_detected")
                 inventory = getattr(self.tools, "current_resources", None)
                 if callable(inventory) and (event.kind == "speech_started" or self.resource_future is None):
@@ -605,7 +617,7 @@ class DuplexVoice:
                     self.log(event="interruption_pending", generation=old.generation)
                 else:
                     self._speech_started(event.kind == "speech_resumed")
-                    if event.kind == "speech_started":
+                    if event.kind == "speech_started" and not was_paused:
                         self.session.discard_before(max(0, seq + 1 - self.preroll_frames))
             elif event.kind == "draft" and self.turn is None and self.deferred_start is None:
                 self._draft(event.through_seq)
@@ -733,7 +745,7 @@ class DuplexVoice:
     def play(self):
         self._resolve_interruption()
         turn = self.turn
-        if turn is None or turn.committed_at is None:
+        if turn is None or turn.committed_at is None or getattr(self.boundary, "interruption_pending", False):
             return
         while not turn.ended and (not self.pending_audio or not self._playback_ready(turn)):
             output = self.session.receive(timeout=0)
