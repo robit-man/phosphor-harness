@@ -27,6 +27,32 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
+    def test_reference_recognition_runs_during_native_acoustic_inference(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        started = Event()
+        pcm = bytes(3200)
+
+        def recognize(audio, cancelled):
+            assert audio == pcm and not cancelled.is_set()
+            started.set()
+            return "The second room."
+
+        def perceive(media):
+            assert started.wait(2)
+            media.user_text = "The second route."
+            media.pcm = b""
+
+        reference = SimpleNamespace(recognize=recognize, close=lambda: None)
+        media = AudioTurn(pcm)
+        with OrnithBackplane("http://127.0.0.1", "ornith", reference=reference) as model:
+            with patch.object(model, "_perceive", side_effect=perceive):
+                model.prepare_conversation_media(media)
+        self.assertEqual(media.admission_pcm, pcm)
+        self.assertEqual(media.reference_transcript, "The second room.")
+        self.assertEqual(media.recognition_review["interpretation"], "recognizers_disagree")
+
     def test_compact_acoustic_admission_uses_actual_recognition_and_bounded_decision(self):
         from unittest.mock import patch
         from sophon_harness.conversation_recovery import intent_messages
