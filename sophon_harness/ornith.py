@@ -1552,12 +1552,16 @@ class OrnithBackplane:
         native_tools = self._speculative_tools(tools, history, audio_index)
         try:
             with self.interruptible(Event(), timing=timing):
-                self._chat(prompt, tools=native_tools, tool_choice="auto", max_tokens=1,
-                           timing_stage="native_acoustic_prefix_warmup")
-        except OrnithTokenLimit:
-            # The one-token warmup deliberately exhausts its output budget.
-            # The server's evaluated prompt remains available for reuse.
-            pass
+                if os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") == "stream-private":
+                    admission, schema = self._native_admission_request("", history, native_tools, None, task_speech=True)
+                    with suppress(OrnithTokenLimit):
+                        self._chat(admission, max_tokens=1, timing_stage="native_admission_prefix_warmup",
+                                   response_format=schema)
+                # A single token leaves the evaluated prefix available without
+                # producing speech or dispatching a tool.
+                with suppress(OrnithTokenLimit):
+                    self._chat(prompt, tools=native_tools, tool_choice="auto", max_tokens=1,
+                               timing_stage="native_acoustic_prefix_warmup")
         except (ValueError, RuntimeError, httpx.HTTPError) as error:
             logging.getLogger(__name__).info("Native acoustic prefix warmup deferred: %s", type(error).__name__)
 
@@ -1578,13 +1582,10 @@ class OrnithBackplane:
         return self.direct_acoustic_streaming and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
             "stream-private", "stream-private-direct", "stream-private-evidence"}
 
-    def classify_native_acoustic_admission(self, reference, history, tools, cancelled, runtime_state=None, *, media=None):
-        """Use the resident comprehension model to decide whether native effects are needed."""
-        if cancelled.is_set() or not reference:
-            return None
+    @staticmethod
+    def _native_admission_request(reference, history, tools, runtime_state, *, task_speech):
         schema = {"type": "object", "additionalProperties": False, "properties": {
             "decision": {"type": "string", "enum": ["reply", "task", "elsewhere", "review"]}}, "required": ["decision"]}
-        task_speech = media is not None and self.private_acoustic_prefix_approval
         guidance = ""
         if task_speech:
             schema["properties"]["preface"] = {"type": "string", "maxLength": 160}
@@ -1592,11 +1593,16 @@ class OrnithBackplane:
             guidance = (" For a task, you may also speak a brief, specific intention before work begins. "
                         "Use the speaker's actual request and the available tools. Avoid claims about results, "
                         "repeated words or filler. Leave preface empty for immediate work and all other decisions.")
-        evidence = {"latest_speech": reference, "recent_dialogue": [row for row in history[:-1]
-                    if row.get("role") in {"user", "assistant"}][-4:],
-                    "available_tools": [{"name": tool["function"]["name"], "description": tool["function"].get("description", "")}
-                                        for tool in tools], "observed_runtime_state": runtime_state}
-        result = self._chat([{"role": "system", "content": (
+        # Keep the invariant tool menu ahead of all changing dialogue so
+        # the second slot can reuse it across turns and resumed utterances.
+        evidence = {
+            "available_tools": [{"name": tool["function"]["name"], "description": tool["function"].get("description", "")}
+                                for tool in tools],
+            "recent_dialogue": [row for row in history[:-1] if row.get("role") in {"user", "assistant"}][-4:],
+            "observed_runtime_state": runtime_state,
+            "latest_speech": reference,
+        }
+        messages = [{"role": "system", "content": (
             "Interpret the latest speech in the actual conversation. Choose reply for an addressed ordinary question, "
             "creative request, reaction, or answer that can be given from knowledge and supplied facts. Choose task when "
             "the desired result requires observing or changing external state, using a requested tool, or verifying current "
@@ -1605,12 +1611,20 @@ class OrnithBackplane:
             "A question about an unobserved current fact in the active environment needs inspection. Choose elsewhere "
             "only with positive evidence of another addressee or unrelated room conversation. Choose review when the "
             "meaning or addressee is genuinely unresolved." + guidance + " Return JSON.")},
-            {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)}],
-            max_tokens=80 if task_speech else 24, chat_template_kwargs={"enable_thinking": False},
-            timing_stage="parallel_native_admission",
-            response_format={"type": "json_schema", "json_schema": {"name": "native_acoustic_admission", "strict": True, "schema": schema}})
+            {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)}]
+        return messages, {"type": "json_schema", "json_schema": {"name": "native_acoustic_admission", "strict": True, "schema": schema}}
+
+    def classify_native_acoustic_admission(self, reference, history, tools, cancelled, runtime_state=None, *, media=None):
+        """Use the resident comprehension model to decide whether native effects are needed."""
+        if cancelled.is_set() or not reference:
+            return None
+        task_speech = media is not None and self.private_acoustic_prefix_approval
+        messages, response_format = self._native_admission_request(reference, history, tools, runtime_state,
+                                                                   task_speech=task_speech)
+        result = self._chat(messages, max_tokens=80 if task_speech else 24, timing_stage="parallel_native_admission",
+                            response_format=response_format)
         response = _arguments(result.get("content"))
-        if cancelled.is_set() or not Draft202012Validator(schema).is_valid(response):
+        if cancelled.is_set() or not Draft202012Validator(response_format["json_schema"]["schema"]).is_valid(response):
             return None
         decision = response["decision"]
         if task_speech and decision == "task" and (text := response["preface"].strip()):
@@ -1666,8 +1680,10 @@ class OrnithBackplane:
         prompt = self._speculative_prompt(history, audio_index, version, pcm)
         parallel_admission = native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
             "stream-admission", "stream-incremental", "stream-private"}
-        executor = ThreadPoolExecutor(max_workers=2 if parallel_admission else 1)
-        recognition = executor.submit(self.reference.recognize, _condition_recognition_pcm(pcm), cancelled)
+        # A resumed draft can arrive while the cancelled draft still owns the
+        # recognizer. Queue on its existing worker instead of losing evidence
+        # to the recognizer's non-blocking lock.
+        recognition = self.recognition_worker.submit(self.reference.recognize, _condition_recognition_pcm(pcm), cancelled)
         media.reference_recognition = recognition
 
         def record_reference(result):
@@ -1676,7 +1692,9 @@ class OrnithBackplane:
 
         recognition.add_done_callback(record_reference)
         admission = None
+        executor = None
         if parallel_admission:
+            executor = ThreadPoolExecutor(max_workers=1)
             def assess():
                 try:
                     reference = recognition.result(timeout=8)
@@ -1811,7 +1829,8 @@ class OrnithBackplane:
             if diagnostics := self._diagnostics.get():
                 diagnostics(speculative_response_version=version, speculative_failure=type(error).__name__)
         finally:
-            executor.shutdown(wait=False, cancel_futures=True)
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
 
     def prepare_conversation_media(self, media):
         if media.user_text is None:

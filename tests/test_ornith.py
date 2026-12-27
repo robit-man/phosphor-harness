@@ -326,6 +326,54 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(requests[0]["messages"][-1]["content"][0]["type"], "text")
         self.assertEqual(requests[1]["messages"][-1]["content"][0]["type"], "input_audio")
 
+    def test_parallel_admission_reuses_static_prefix_and_waits_for_previous_recognition(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        previous, release = Event(), Event()
+        cancelled = Event()
+        requests = []
+
+        def recognize(pcm, stop):
+            if stop is cancelled:
+                previous.set()
+                self.assertTrue(release.wait(2))
+                return None
+            return "What is a glacier?"
+
+        def handler(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            if payload["max_tokens"] == 1:
+                return completion(content="A", finish="length")
+            if "response_format" in payload:
+                return completion(content='{"decision":"reply","preface":""}')
+            release.set()
+            return completion(content="A glacier is a moving mass of ice.")
+
+        reference = SimpleNamespace(recognize=recognize, close=lambda: None)
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+        tool = {"type": "function", "function": {"name": "shell", "description": "Run a command",
+                "parameters": {"type": "object", "properties": {}}}}
+        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native",
+                                      "PHOSPHOR_SPECULATIVE_REPLY_ADMISSION": "stream-private"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith", reference=reference,
+                                 transport=httpx.MockTransport(handler)) as model:
+                model.warm_speculative_prefix(history, [tool])
+                model.recognition_worker.submit(recognize, bytes(3200), cancelled)
+                self.assertTrue(previous.wait(2))
+                cancelled.set()
+                history.insert(1, {"role": "assistant", "content": "We were discussing ice."})
+                turn = model.complete_direct_acoustic_turn(history, AudioTurn(bytes(3200)), [tool], 2, 256, Event())
+        self.assertEqual(turn.text, "A glacier is a moving mass of ice.")
+        warm, live = [r for r in requests if "response_format" in r]
+        self.assertEqual(warm["response_format"], live["response_format"])
+        self.assertEqual(warm["messages"][0], live["messages"][0])
+        prefix = warm["messages"][1]["content"].split('"recent_dialogue"')[0]
+        self.assertIn("shell", prefix)
+        self.assertTrue(live["messages"][1]["content"].startswith(prefix))
+        self.assertEqual(json.loads(live["messages"][1]["content"])["latest_speech"], "What is a glacier?")
+
     def test_continuation_uses_independent_pending_words_before_decode_finishes(self):
         from concurrent.futures import Future
         from types import SimpleNamespace
