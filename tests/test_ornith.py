@@ -163,6 +163,32 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(media.speculative_response["decision"], "reply")
         self.assertGreaterEqual(len(requests), 2)
 
+    def test_parallel_admission_only_speaks_a_model_preface_with_a_valid_native_call(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        reference = SimpleNamespace(recognize=lambda *_: "Read the sensor.", close=lambda: None)
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+        tool = {"type": "function", "function": {"name": "shell", "description": "Read a sensor",
+                "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
+                               "required": ["command"], "additionalProperties": False}}}
+        for arguments, expected in [({"command": "read_sensor"}, "I'll check the sensor."), ({}, "")]:
+            with self.subTest(arguments=arguments):
+                def generate(_prompt, **options):
+                    if options.get("timing_stage") == "parallel_native_admission":
+                        return {"content": json.dumps({"decision": "task", "preface": "I'll check the sensor."})}
+                    return {"content": "", "tool_calls": [{"id": "one", "type": "function",
+                              "function": {"name": "shell", "arguments": json.dumps(arguments)}}]}
+
+                with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native",
+                                              "PHOSPHOR_SPECULATIVE_REPLY_ADMISSION": "stream-private"}):
+                    with OrnithBackplane("http://127.0.0.1", "ornith", reference=reference) as model:
+                        with patch.object(model, "_chat", side_effect=generate):
+                            turn = model.complete_direct_acoustic_turn(history, AudioTurn(bytes(3200)), [tool],
+                                                                       1, 256, Event())
+                assert turn.text == expected
+                assert turn.calls[0].arguments == arguments
+
     def test_reference_recognition_runs_during_native_acoustic_inference(self):
         from types import SimpleNamespace
         from unittest.mock import patch

@@ -181,6 +181,7 @@ class AudioTurn:
     speculative_response: dict | None = None
     speculative_attempted: bool = False
     speculative_admission: str | None = None
+    speculative_task_preface: str = ""
     speculative_reply_verified: bool = False
     speculative_task_verified: bool = False
     speculative_native_turn: NativeAssistantTurn | None = None
@@ -1577,12 +1578,20 @@ class OrnithBackplane:
         return self.direct_acoustic_streaming and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
             "stream-private", "stream-private-direct", "stream-private-evidence"}
 
-    def classify_native_acoustic_admission(self, reference, history, tools, cancelled, runtime_state=None):
+    def classify_native_acoustic_admission(self, reference, history, tools, cancelled, runtime_state=None, *, media=None):
         """Use the resident comprehension model to decide whether native effects are needed."""
         if cancelled.is_set() or not reference:
             return None
         schema = {"type": "object", "additionalProperties": False, "properties": {
             "decision": {"type": "string", "enum": ["reply", "task", "elsewhere", "review"]}}, "required": ["decision"]}
+        task_speech = media is not None and self.private_acoustic_prefix_approval
+        guidance = ""
+        if task_speech:
+            schema["properties"]["preface"] = {"type": "string", "maxLength": 160}
+            schema["required"].append("preface")
+            guidance = (" For a task, you may also speak a brief, specific intention before work begins. "
+                        "Use the speaker's actual request and the available tools. Avoid claims about results, "
+                        "repeated words or filler. Leave preface empty for immediate work and all other decisions.")
         evidence = {"latest_speech": reference, "recent_dialogue": [row for row in history[:-1]
                     if row.get("role") in {"user", "assistant"}][-4:],
                     "available_tools": [{"name": tool["function"]["name"], "description": tool["function"].get("description", "")}
@@ -1595,12 +1604,19 @@ class OrnithBackplane:
             "Use the available native interfaces, including general-purpose tools, to resolve uncertain current state. "
             "A question about an unobserved current fact in the active environment needs inspection. Choose elsewhere "
             "only with positive evidence of another addressee or unrelated room conversation. Choose review when the "
-            "meaning or addressee is genuinely unresolved. Return JSON.")},
+            "meaning or addressee is genuinely unresolved." + guidance + " Return JSON.")},
             {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)}],
-            max_tokens=24, chat_template_kwargs={"enable_thinking": False}, timing_stage="parallel_native_admission",
+            max_tokens=80 if task_speech else 24, chat_template_kwargs={"enable_thinking": False},
+            timing_stage="parallel_native_admission",
             response_format={"type": "json_schema", "json_schema": {"name": "native_acoustic_admission", "strict": True, "schema": schema}})
-        decision = _arguments(result.get("content")).get("decision")
-        return decision if decision in {"reply", "task", "elsewhere", "review"} and not cancelled.is_set() else None
+        response = _arguments(result.get("content"))
+        if cancelled.is_set() or not Draft202012Validator(schema).is_valid(response):
+            return None
+        decision = response["decision"]
+        if task_speech and decision == "task" and (text := response["preface"].strip()):
+            if not copied_caller_reply(text, reference) and not prefixed_caller_reply(text, reference):
+                media.speculative_task_preface = _spoken_turn(NativeAssistantTurn(text, ())).text
+        return decision
 
     def complete_direct_acoustic_turn(self, history, media, tools, audio_index, max_new_tokens, cancelled, *,
                                       on_speech_prefix=None, trace_decode=None, on_speech_approved=None):
@@ -1620,6 +1636,11 @@ class OrnithBackplane:
         if candidate["decision"] == "elsewhere":
             return NativeAssistantTurn("", (), disposition="ignored")
         if candidate["decision"] == "task" and native is not None and native.calls:
+            # The same model can choose words in either native pass. Prefer
+            # the actual call's own text and never speak a rejected proposal.
+            if (not native.text and not media.speculative_speech_prefix and media.speculative_task_preface
+                    and not candidate.get("schema_issues") and all(call.name != "conversation_update" for call in native.calls)):
+                native = replace(native, text=media.speculative_task_preface)
             return _spoken_turn(native)
         text = _spoken_turn(NativeAssistantTurn(candidate["speech"], ())).text
         if not text.strip() or copied_caller_reply(text, media.reference_transcript) or prefixed_caller_reply(text, media.reference_transcript):
@@ -1660,7 +1681,7 @@ class OrnithBackplane:
                 try:
                     reference = recognition.result(timeout=8)
                     return self.classify_native_acoustic_admission(reference, history,
-                        self._speculative_tools(tools, history, audio_index), cancelled, media.runtime_state)
+                        self._speculative_tools(tools, history, audio_index), cancelled, media.runtime_state, media=media)
                 except (ValueError, RuntimeError, TimeoutError, httpx.HTTPError):
                     return None
             admission = executor.submit(copy_context().run, assess)
@@ -1760,7 +1781,8 @@ class OrnithBackplane:
                     native_turn = None
                 else:
                     candidate = {"decision": "task" if native_turn.calls else "reply", "speech": native_turn.text,
-                                 "native_calls": [call.as_message_call() for call in native_turn.calls]}
+                                 "native_calls": [call.as_message_call() for call in native_turn.calls],
+                                 "schema_issues": schema_issues}
             else:
                 candidate = _arguments(message.get("content"))
                 Draft202012Validator(schema).validate(candidate)
