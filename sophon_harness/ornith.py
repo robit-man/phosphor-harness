@@ -1501,6 +1501,29 @@ class OrnithBackplane:
         failure = _PUBLIC_SPEECH_FAILURE if isinstance(last_error, OrnithSpeechFormatError) else _NATIVE_TOOL_FAILURE
         return NativeAssistantTurn(failure, ())
 
+    def native_floor(self, pcm, *, previous_reply=""):
+        """Take the four-way decision on the same 9B server as the private reply."""
+        from training_suite.sophon_model_floor import LETTERS, probabilities, question
+
+        text, order = question(previous_reply)
+        content = [_audio_part(pcm), {"type": "text", "text": text}]
+        response = self.client.post("/v1/chat/completions", json={
+            "model": self.model, "messages": [{"role": "user", "content": content}],
+            "max_tokens": 1, "temperature": 0, "logprobs": True, "top_logprobs": 20,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }, timeout=8)
+        response.raise_for_status()
+        try:
+            top = response.json()["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
+            scores = {}
+            for token in top:
+                letter = token["token"].strip()
+                if letter in LETTERS and len(letter) == 1:
+                    scores[letter] = max(token["logprob"], scores.get(letter, float("-inf")))
+            return probabilities(scores, order)
+        except (KeyError, TypeError, IndexError) as error:
+            raise ValueError("invalid native turn decision") from error
+
     def _speculative_prompt(self, history, audio_index, version, pcm=None):
         # Use the same acoustic instruction the response projector was fitted on.
         # Prior conversational turns provide context without a new inference pass.
@@ -1796,19 +1819,26 @@ class OrnithBackplane:
             else:
                 candidate = _arguments(message.get("content"))
                 Draft202012Validator(schema).validate(candidate)
-            reference = recognition.result(timeout=8)
-            if cancelled.is_set() or not reference:
-                return
+            if native and os.environ.get("PHOSPHOR_TEST_MODEL_FLOOR") == "phosphor":
+                # The native proposal is complete. Recognition is supporting
+                # evidence for dialogue history and task verification only.
+                reference = media.reference_transcript
+            else:
+                reference = recognition.result(timeout=8)
+                if cancelled.is_set() or not reference:
+                    return
             media.admission_pcm = pcm
-            media.user_text = _spoken_extensions(candidate.get("heard", "").strip() or reference)
-            media.reference_transcript = reference
-            media.recognition_review = {"independent_transcript": reference,
-                                        "interpretation": "independent_recognition_for_speculative_draft"}
+            if reference:
+                media.user_text = _spoken_extensions(candidate.get("heard", "").strip() or reference)
+                media.reference_transcript = reference
+                media.recognition_review = {"independent_transcript": reference,
+                                            "interpretation": "independent_recognition_for_speculative_draft"}
             media.speculative_response = candidate
             media.speculative_native_turn = native_turn
             if admission is not None:
                 media.speculative_admission = admission.result(timeout=8)
-            media.pcm = b""
+            if reference:
+                media.pcm = b""
             if diagnostics := self._diagnostics.get():
                 diagnostics(speculative_decision=candidate["decision"],
                             speculative_speech_characters=len(candidate["speech"]),
@@ -1828,7 +1858,7 @@ class OrnithBackplane:
         if media.user_text is None:
             media.admission_pcm = media.pcm
             cancelled = self._cancel.get() or Event()
-            if self.recognition_worker is not None and not cancelled.is_set():
+            if self.recognition_worker is not None and media.reference_recognition is None and not cancelled.is_set():
                 # The CPU reference can process the same immutable input while
                 # the native model extracts acoustic evidence on the device.
                 def reference():

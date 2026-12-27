@@ -272,7 +272,7 @@ class DuplexVoice:
                     await_commit=await_addressed_commit, max_new_tokens=self.profile["max_new_tokens"],
                     max_tool_rounds=self.runtime.backplane.tool_rounds, language=self.profile["language"], **native_options,
                 ):
-                    turn.heard = model_audio.user_text or ""
+                    turn.heard = model_audio.user_text or getattr(model_audio, "reference_transcript", None) or ""
                     if isinstance(event, NativeAssistantTurn):
                         if event.text:
                             turn.progress_cancelled.set()
@@ -297,7 +297,7 @@ class DuplexVoice:
                 turn.failure_type = type(error).__name__
                 raise
             finally:
-                turn.heard = model_audio.user_text or ""
+                turn.heard = model_audio.user_text or getattr(model_audio, "reference_transcript", None) or ""
                 log_transcript()
 
     def _conversation_messages(self):
@@ -881,7 +881,7 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                    preferences_root=None, prefer_default=False):
     from .learned_duplex import load_turn_policy, speech_boundaries
 
-    turn_policy = load_turn_policy(log)
+    turn_policy = load_turn_policy(log, backplane=runtime.backplane)
     history = deque(maxlen=6)
     capture_channels, capture_channel = (1, 0) if with_aec else (channels, channel)
     waiting = False

@@ -197,6 +197,21 @@ def install_acoustic_reference(profile):
                 media.perception_pcm = pcm
             if future is None:
                 return media
+            if os.environ.get("PHOSPHOR_TEST_MODEL_FLOOR") == "prism":
+                # The native audio projection is ready. Keep ASR evidence on
+                # this turn and never block the initial decoder on its worker.
+                def keep_reference(result):
+                    if not cancelled.is_set() and not result.cancelled() and result.exception() is None:
+                        if text := result.result():
+                            media.transcript_evidence = text
+                            media.user_text = text
+                    print(json.dumps({"type": "trace.acoustic.reference", "elapsed_s": round(time.monotonic()-started, 3),
+                                      "native_encoding_s": round(encoded-started, 3),
+                                      "available": bool(getattr(media, "transcript_evidence", None)),
+                                      "worker_ready": reference.ready}), flush=True)
+
+                future.add_done_callback(keep_reference)
+                return media
             while not future.done() and not cancelled.is_set():
                 cancelled.wait(.02)
             if cancelled.is_set():
@@ -211,6 +226,7 @@ def install_acoustic_reference(profile):
                               "available": bool(text), "worker_ready": reference.ready}), flush=True)
             return media
 
+        embed_with_reference.floor_embed = embed
         return backplane, embed_with_reference, {**metadata, **({"acoustic_reference": "cpu"} if reference else {})}
 
     sophon_native_server.load_acoustic_stack = load_with_reference
