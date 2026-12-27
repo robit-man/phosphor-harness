@@ -37,6 +37,7 @@ def load_turn_policy(log):
             raise ValueError("Original turn decisions require the scoped native timing replay")
         configure_scoped_cuda(10488)
         policy = NativeTeacherPolicy(Path(original), Path(upstream), threads=4, device="cuda:0")
+        policy.warmup(log)
         log(event="duplex_turn_policy_ready", threshold=policy.threshold, device="cuda",
             decision_model="DuplexJev-4B-Para")
         return policy

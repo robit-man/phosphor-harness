@@ -564,6 +564,11 @@ class DuplexVoice:
             if (len(messages) == 1 and messages[0].get("_phosphor_interrupted") and self.history
                     and len(self.history[-1]) == 1 and self.history[-1][0].get("_phosphor_interrupted")):
                 self.history.pop()
+            if hasattr(self.boundary, "record_playback"):
+                for message in reversed(messages):
+                    if message["role"] == "assistant" and message.get("content"):
+                        self.boundary.record_playback(message["content"])
+                        break
             self.history.append(messages)
             if self.recorder is not None and (len(messages) > 1 or not messages[0].get("_phosphor_interrupted")):
                 self.recorder.record(messages)
