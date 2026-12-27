@@ -158,6 +158,8 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
     data = {"latest_room_speech": caller, "recent_conversation": recent[-4:],
             "ongoing_addressed_conversation": engaged,
             "recent_unaddressed_room_speech": list(recent_room_speech)}
+    if available_tools:
+        data["available_tool_interfaces"] = list(available_tools)
     if outcomes := prior_turn_outcomes(history[:audio_index]):
         data["recent_turn_outcomes"] = outcomes
     if recognition_review:
@@ -202,8 +204,6 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
                 data["speaking_preferences"] = base[base.index(marker):].split("\n\n", 1)[0]
     else:
         data["proposed_response"] = draft
-        if available_tools:
-            data["available_tool_interfaces"] = list(available_tools)
         # Bind each observation to the native action that produced it. A raw
         # truncated JSON prefix can omit stdout or the command that establishes
         # what a returned number, path or status actually means.

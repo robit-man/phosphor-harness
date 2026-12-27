@@ -446,6 +446,19 @@ class OrnithTests(unittest.TestCase):
         self.assertNotIn("_phosphor_interrupted", prior)
         self.assertEqual(history[0]["content"], "Please describe the scenery.")
 
+    def test_timeout_reports_the_failure_without_request_content(self):
+        def handler(request):
+            raise httpx.ReadTimeout("Private request details", request=request)
+
+        timings = []
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            with model.interruptible(Event(), timing=lambda **fields: timings.append(fields)):
+                with self.assertRaisesRegex(RuntimeError, "ReadTimeout"):
+                    model._chat([{"role": "user", "content": "Private input"}], max_tokens=32)
+        self.assertEqual(timings[-1]["status"], "error")
+        self.assertEqual(timings[-1]["error_type"], "ReadTimeout")
+        self.assertNotIn("Private", str(timings))
+
     def test_request_timing_records_stage_and_counts_without_message_content(self):
         timings = []
 

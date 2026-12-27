@@ -35,6 +35,8 @@ class ModelMemory:
     kv_per_token: int
     training_context: int
     recurrent: int = 0
+    blocks: int = 0
+    max_block_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -157,24 +159,38 @@ def report_memory(stage, sample, **details):
     return packet
 
 
-def turn_reserve(state):
+def backplane_sleeping():
+    if os.environ.get("PHOSPHOR_NEURAL_IDLE_SLEEP_SECONDS", "0") == "0":
+        return False
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open("http://127.0.0.1:18215/props", timeout=1) as response:
+        return json.load(response).get("is_sleeping") is True
+
+
+def turn_reserve(state, *, sleeping=False):
     if state is not None:
         try:
             measured = json.loads((state / "turn-memory.json").read_text())
-            return max(UNIFIED_TURN_RESERVE, int(measured["peak_draw_bytes"]))
+            key = "wake_peak_draw_bytes" if sleeping else "peak_draw_bytes"
+            return max(UNIFIED_TURN_RESERVE, int(measured[key]))
         except (OSError, ValueError, KeyError, TypeError):
             pass
     return UNIFIED_TURN_RESERVE
 
 
-def check_turn_memory(stage, meminfo=Path("/proc/meminfo"), *, state=None):
-    """Recheck after lazy worker initialization and before starting a draft."""
-    try:
-        sample = memory_sample(meminfo)
-    except (OSError, ValueError) as error:
-        memory_unavailable(f"Phosphor cannot verify memory at {stage}: {error}")
-    required = HOST_MEMORY_RESERVE + turn_reserve(state)
-    report_memory(stage, sample, required_bytes=required)
+def check_turn_memory(stage, meminfo=Path("/proc/meminfo"), *, state=None, sleeping=False):
+    """Check the remaining allocation before a new turn, allowing brief dips."""
+    required = HOST_MEMORY_RESERVE + turn_reserve(state, sleeping=sleeping)
+    for attempt in range(PRESSURE_SAMPLES):
+        try:
+            sample = memory_sample(meminfo)
+        except (OSError, ValueError) as error:
+            memory_unavailable(f"Phosphor cannot verify memory at {stage}: {error}")
+        if sample.available >= required or sample.available < HOST_MEMORY_RESERVE + 512 * MIB:
+            break
+        if attempt + 1 < PRESSURE_SAMPLES:
+            time.sleep(0.25)
+    report_memory(stage, sample, required_bytes=required, sleeping=sleeping)
     if sample.available < required:
         memory_unavailable(f"Phosphor needs {required // MIB} MiB free for a turn; "
                            f"{sample.available // MIB} MiB available at {stage}.")
@@ -193,7 +209,8 @@ def watch_host_memory(meminfo, supervisor, *, state=None):
         emergency = 1024 * MIB
         interval = 0.25
     start = minimum = None
-    largest_draw = 0
+    largest_draw = wake_draw = 0
+    sleeping = False
     while os.getppid() == supervisor:
         try:
             sample = memory_sample(meminfo) if state is not None else None
@@ -210,13 +227,20 @@ def watch_host_memory(meminfo, supervisor, *, state=None):
                 if phase in {"hearing", "thinking", "speaking"}:
                     if start is None:
                         start = int(activity.get("available_bytes", available))
+                        sleeping = activity.get("sleeping", False)
                         minimum = start
                     minimum = min(minimum, available)
                 elif phase == "listening" and start is not None:
-                    largest_draw = max(largest_draw, start - min(minimum, available))
-                    packet = report_memory("turn_end", sample, start_bytes=start,
+                    # A cold turn includes loading the backplane. Charging that
+                    # allocation again to a resident model can reject every turn.
+                    draw = start - min(minimum, available)
+                    if sleeping:
+                        wake_draw = max(wake_draw, draw)
+                    else:
+                        largest_draw = max(largest_draw, draw)
+                    packet = report_memory("turn_end", sample, start_bytes=start, sleeping=sleeping,
                                            minimum_bytes=min(minimum, available), peak_draw_bytes=largest_draw,
-                                           status=activity.get("event", "listening"))
+                                           wake_peak_draw_bytes=wake_draw, status=activity.get("event", "listening"))
                     try:
                         temporary = state / "turn-memory.next"
                         temporary.write_text(json.dumps(packet))
@@ -330,7 +354,8 @@ def read_model_memory(model, projector, gguf_path):
     sys.path.insert(0, str(gguf_path))
     from gguf import GGUFReader
 
-    fields = GGUFReader(model).fields
+    reader = GGUFReader(model)
+    fields = reader.fields
     architecture = fields["general.architecture"].contents()
 
     def number(key, default=None):
@@ -361,8 +386,17 @@ def read_model_memory(model, projector, gguf_path):
         recurrent = (layers - attention_layers) * (convolution + size * inner) * 4
     # q8_0 stores each block of 32 values in 34 bytes.
     kv_per_token = attention_layers * (((key * kv_heads + 31) // 32) + ((value * kv_heads + 31) // 32)) * 34
+    # The last N transformer blocks are offloaded. Keep an upper bound
+    # across blocks because attention and recurrent layers differ in size.
+    sizes = [0] * layers
+    for tensor in getattr(reader, "tensors", ()):
+        prefix, _, name = tensor.name.partition(".")
+        block = name.partition(".")[0]
+        if prefix == "blk" and block.isdecimal() and int(block) < layers:
+            sizes[int(block)] += tensor.n_bytes
     return ModelMemory(model.stat().st_size + projector.stat().st_size, projector.stat().st_size,
-                       kv_per_token, number("context_length"), recurrent)
+                       kv_per_token, number("context_length"), recurrent, layers,
+                       max(sizes) if all(sizes) else 0)
 
 
 def desktop_plans(host_free, gpu_free, model, requested=None, *, prefer_gpu=False):
@@ -404,6 +438,11 @@ def unified_backplane_bytes(model, tokens, placement):
     if placement == "cpu-mmap":
         weights = model.projector + max(2_048 * MIB, (model.weights - model.projector) // 2)
         multiplier = 2
+    elif placement.startswith("hybrid-"):
+        # GPU blocks stay resident. The remaining language and projector
+        # tensors are mapped from disk, with a working set for both.
+        gpu_bytes = int(placement.split("-")[1]) * model.max_block_bytes
+        weights = gpu_bytes + max(2_048 * MIB, (model.weights - gpu_bytes) // 2)
     return (weights + UNIFIED_LOAD_OVERHEAD + tokens * model.kv_per_token * multiplier
             + model.recurrent * (1 + UNIFIED_CHECKPOINTS))
 
@@ -413,8 +452,17 @@ def jetson_plans(host_free, model, requested=None):
     budget = max(0, host_free - UNIFIED_MINIMUM)
     contexts = [tokens for tokens in ((requested,) if requested else CONTEXT_TIERS)
                 if tokens <= model.training_context]
-    return [(tokens, placement) for placement in ("gpu", "cpu-mmap") for tokens in contexts
-            if unified_backplane_bytes(model, tokens, placement) <= budget]
+    plans = [(tokens, "gpu") for tokens in contexts if unified_backplane_bytes(model, tokens, "gpu") <= budget]
+    if model.max_block_bytes:
+        for tokens in contexts:
+            for blocks in range(model.blocks - 1, 0, -1):
+                placement = f"hybrid-{blocks}"
+                if unified_backplane_bytes(model, tokens, placement) <= budget:
+                    plans.append((tokens, placement))
+                    break
+    plans.extend((tokens, "cpu-mmap") for tokens in contexts
+                 if unified_backplane_bytes(model, tokens, "cpu-mmap") <= budget)
+    return plans
 
 
 def neural_sleep_seconds(host_free, model, tokens, placement):
@@ -439,11 +487,11 @@ def main():
     parser.add_argument("--projector", type=Path)
     parser.add_argument("--gguf-path", type=Path)
     parser.add_argument("--describe-model", action="store_true")
-    parser.add_argument("--dimensions", type=int, nargs=5, metavar=("WEIGHTS", "PROJECTOR", "KV", "CONTEXT", "RECURRENT"))
+    parser.add_argument("--dimensions", type=int, nargs="+", metavar="BYTES")
     parser.add_argument("--gpu", default="")
     parser.add_argument("--unified-memory", action="store_true")
     parser.add_argument("--unified-flags", action="store_true")
-    parser.add_argument("--neural-sleep-placement", choices=("gpu", "cpu-mmap"))
+    parser.add_argument("--neural-sleep-placement")
     parser.add_argument("--pressure-signature", action="store_true")
     parser.add_argument("--context", type=int)
     parser.add_argument("--prefer-gpu", action="store_true")
@@ -477,7 +525,8 @@ def main():
         return
     if args.describe_model:
         model = read_model_memory(args.model, args.projector, args.gguf_path)
-        print(model.weights, model.projector, model.kv_per_token, model.training_context, model.recurrent)
+        print(model.weights, model.projector, model.kv_per_token, model.training_context, model.recurrent,
+              model.blocks, model.max_block_bytes)
         return
     if args.watch_supervisor is not None:
         if args.grow_context is None:

@@ -100,7 +100,8 @@ class PrismPerformanceTests(unittest.TestCase):
             result = subprocess.run([sys.executable, str(wrapper), "--profile", str(path),
                                      "--performance-profile", "accelerated", "--cuda-memory-limit-mib",
                                      "12000", "--port", "8765"], capture_output=True, text=True,
-                                    env=dict(os.environ, PYTHONPATH=str(root)), timeout=10)
+                                    env=dict(os.environ, PYTHONPATH=os.pathsep.join((str(root), str(wrapper.parents[1])))),
+                                    timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("retrying the unmodified profile", result.stderr)
             self.assertTrue(any(ready_message(line) for line in result.stdout.splitlines()))

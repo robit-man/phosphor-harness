@@ -50,10 +50,24 @@ if [[ ${2:-} != --scoped ]]; then
 fi
 
 pids=()
+stop_workers() {
+    local pid deadline=$((SECONDS + 5))
+    for pid in "$@"; do kill -TERM "$pid" 2>/dev/null || :; done
+    for pid in "$@"; do
+        while kill -0 "$pid" 2>/dev/null; do
+            if (( SECONDS >= deadline )); then
+                printf 'Phosphor worker %s did not stop after SIGTERM; forcing shutdown.\n' "$pid" >&2
+                kill -KILL "$pid" 2>/dev/null || :
+                break
+            fi
+            sleep 0.1
+        done
+        wait "$pid" 2>/dev/null || :
+    done
+}
 cleanup() {
     unlink "$state/voice.ready" 2>/dev/null || :
-    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || :; done
-    wait || :
+    stop_workers "${pids[@]}"
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT HUP
@@ -183,7 +197,7 @@ if (( ${#jetson_args[@]} )); then backplane_deadline=150; backplane_limit=540; f
 for plan in "${plans[@]}"; do
     kill -0 "$talker_pid" 2>/dev/null || { printf 'Phosphor Talker exited while allocating the backplane\n' >&2; exit 1; }
     read -r context placement required <<< "$plan"
-    [[ "$placement" != gpu || "$accelerated_timeout" == no ]] || continue
+    [[ "$placement" == cpu-mmap || "$accelerated_timeout" == no ]] || continue
     device_args=(--device CUDA0 --mmproj-device CUDA0)
     placement_args=(--gpu-layers 99 --fit off --flash-attn on)
     cache_args=(--cache-type-k q8_0 --cache-type-v q8_0)
@@ -192,6 +206,11 @@ for plan in "${plans[@]}"; do
         host-kv) placement_args+=(--no-kv-offload) ;;
         fit-kv) placement_args=(--gpu-layers auto --fit on --fit-target 1536 --flash-attn on) ;;
         fit) placement_args=(--gpu-layers auto --fit on --fit-target 1536 --no-kv-offload --flash-attn on) ;;
+        hybrid-*)
+            device_args=(--device CUDA0 --no-mmproj-offload)
+            placement_args=(--gpu-layers "${placement#hybrid-}" --fit off --load-mode mmap --no-repack --no-warmup --flash-attn on)
+            launcher=(env PHOSPHOR_MMAP_CPU_PROJECTOR=1 "$llama")
+            ;;
         cpu-mmap)
             device_args=(--device none --no-mmproj-offload)
             placement_args=(--gpu-layers 0 --fit off --no-kv-offload --load-mode mmap --no-repack --no-warmup --flash-attn off)
@@ -263,12 +282,11 @@ for plan in "${plans[@]}"; do
             backplane_pid=${pids[-1]}
             break 2
         fi
-        if ((probe_status == 2 && ${#jetson_args[@]} > 0 && ${#profile_args[@]} == 0)) && [[ "$placement" == gpu ]]; then
+        if ((probe_status == 2 && ${#jetson_args[@]} > 0 && ${#profile_args[@]} == 0)) && [[ "$placement" != cpu-mmap ]]; then
             accelerated_timeout=yes
             printf 'Phosphor will try the CPU-mapped backplane after the Jetson GPU load timed out\n' >&2
         fi
-        kill "${pids[-1]}" 2>/dev/null || :
-        wait "${pids[-1]}" 2>/dev/null || :
+        stop_workers "${pids[-1]}"
         unset 'pids[-1]'
         if (( ${#profile_args[@]} && probe_status != 3 )); then
             kill -0 "$talker_pid" 2>/dev/null || exit 1

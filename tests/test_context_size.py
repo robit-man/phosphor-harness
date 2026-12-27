@@ -85,6 +85,14 @@ def test_jetson_context_respects_one_shared_memory_budget_and_keeps_vision():
     assert jetson_plans(4000 * MIB, model) == []
 
 
+def test_jetson_uses_bounded_partial_offload_when_full_gpu_misses():
+    model = ModelMemory(6932 * MIB, 1564 * MIB, 17408, 262144, 50 * MIB, 32, 138 * MIB)
+    plans = jetson_plans(9874 * MIB, model, requested=4096)
+    assert plans == [(4096, "hybrid-14"), (4096, "cpu-mmap")]
+    assert jetson_plans(13000 * MIB, model, requested=4096)[0] == (4096, "gpu")
+    assert not jetson_plans(6000 * MIB, model, requested=4096)
+
+
 def test_cuda_build_scales_to_current_host_memory():
     assert compile_jobs(4_600 * MIB, 4) == 0
     assert compile_jobs(4_608 * MIB, 4) == 1
@@ -201,6 +209,39 @@ def test_first_turn_rechecks_headroom_after_other_processes_allocate(tmp_path):
     with unittest.TestCase().assertRaises(SystemExit) as stopped:
         check_turn_memory("speech_detected", meminfo)
     assert stopped.exception.code == MEMORY_UNAVAILABLE
+
+
+def test_turn_admission_charges_a_wakeup_only_once(tmp_path):
+    from sophon_harness.voice_activity import TurnAdmission
+
+    (tmp_path / "turn-memory.json").write_text(json.dumps({
+        "peak_draw_bytes": 2 * 1024 * MIB, "wake_peak_draw_bytes": 8958 * MIB,
+    }))
+    admission = TurnAdmission(tmp_path)
+    cold = memory_sample_from_mib(12000)
+    warm = memory_sample_from_mib(6400)
+    with patch("scripts.context_size.backplane_sleeping", side_effect=[True, False]), \
+            patch("scripts.context_size.memory_sample", side_effect=[cold, warm]) as sample:
+        assert admission.check("speech_detected")["sleeping"]
+        admission.check("turn_committed")
+        assert admission.check("speech_detected") == {}
+        admission.check("turn_complete")
+        assert not admission.check("speech_detected")["sleeping"]
+        assert sample.call_count == 2
+
+
+def memory_sample_from_mib(mib):
+    from scripts.context_size import MemorySample
+
+    return MemorySample(mib * MIB, mib * MIB, None, None, 0)
+
+
+def test_admission_rechecks_a_transient_memory_dip():
+    with patch("scripts.context_size.memory_sample", side_effect=[
+            memory_sample_from_mib(3500), memory_sample_from_mib(3700)]), \
+            patch("scripts.context_size.time.sleep") as sleep:
+        assert check_turn_memory("speech_detected") == 3700 * MIB
+    sleep.assert_called_once_with(0.25)
 
 
 def test_idle_growth_does_not_use_pre_turn_idle_memory(tmp_path):

@@ -906,15 +906,22 @@ class OrnithBackplane:
                 if timing is not None:
                     timing(phase="start", request_id=request_id, stage=stage, **request_metrics)
                 response = None
+                failure = None
                 try:
                     response = (self._stream_chat(payload, progress) if progress is not None else
                                 self._post("/v1/chat/completions", json=payload))
+                except (httpx.HTTPError, OrnithTurnInterrupted) as error:
+                    failure = error
+                    raise
                 finally:
                     if timing is not None:
                         fields = {"phase": "end", "request_id": request_id, "stage": stage,
                                   "elapsed_s": round(time.monotonic() - started, 3),
                                   "http_status": response.status_code if response is not None else None,
                                   **request_metrics}
+                        if failure is not None:
+                            fields["status"] = "cancelled" if isinstance(failure, OrnithTurnInterrupted) else "error"
+                            fields["error_type"] = type(failure).__name__
                         if response is not None and response.is_success:
                             with suppress(ValueError, TypeError, AttributeError):
                                 body = response.json()
@@ -967,7 +974,7 @@ class OrnithBackplane:
                 raise ValueError("invalid Ornith response role")
             return message
         except httpx.HTTPError as error:
-            raise RuntimeError("Ornith request failed") from error
+            raise RuntimeError(f"Ornith request failed: {type(error).__name__}") from error
         except (IndexError, KeyError, TypeError, AttributeError) as error:
             raise ValueError("invalid Ornith response") from error
 
@@ -1824,7 +1831,7 @@ class OrnithBackplane:
             data = json.loads(messages[-1]["content"])
             evidence = {key: data[key] for key in ("recent_conversation", "ongoing_addressed_conversation",
                         "recent_unaddressed_room_speech", "speaking_preferences", "identity_observations",
-                        "observed_runtime_state") if key in data}
+                        "observed_runtime_state", "available_tool_interfaces") if key in data}
             reference_transcript = getattr(media, "reference_transcript", None)
             primary = reference_transcript or media.user_text or data["latest_room_speech"]
             evidence["heard_words"] = primary
@@ -1856,7 +1863,8 @@ class OrnithBackplane:
                         "current information or tool verification. RESPOND means ordinary conversation, a known fact "
                         "or creative expression. REVIEW means material ambiguity or a request for verbatim repetition. "
                         "Use heard_words as the primary speech recognition and the generative acoustic hypothesis only "
-                        "as evidence of genuinely ambiguous details. "
+                        "as evidence of genuinely ambiguous details. Consider the available tool interfaces when "
+                        "deciding whether the request needs a real action or observation. "
                     ), options)
                     if decision == "task" and not cancelled.is_set():
                         if reference_transcript:

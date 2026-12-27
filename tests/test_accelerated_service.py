@@ -19,7 +19,10 @@ class ServiceProfileTests(unittest.TestCase):
     def test_orin_speculation_retries_original_args(self):
         self.check_service(True)
 
-    def check_service(self, unified):
+    def test_jetson_hybrid_placement_keeps_the_projector_and_bounds_shutdown(self):
+        self.check_service(True, hybrid=True)
+
+    def check_service(self, unified, hybrid=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             bindir = root / "bin"
@@ -58,7 +61,10 @@ class ServiceProfileTests(unittest.TestCase):
                 elif args[0].endswith("context_size.py") and "--describe-model" in args:
                     print("7268736000 1640239200 17408 262144 52690944")
                 elif args[0].endswith("context_size.py") and ("--model" in args or "--dimensions" in args):
-                    print("32768 gpu 12000000000" if "--plan-costs" in args else "32768 gpu")
+                    if os.environ.get("TEST_HYBRID"):
+                        print("32768 hybrid-14 10000000000")
+                    else:
+                        print("32768 gpu 12000000000" if "--plan-costs" in args else "32768 gpu")
                 elif args[0].endswith("context_size.py") and "--talker-preflight" in args:
                     pass
                 elif args[0].endswith("performance_profile.py"):
@@ -84,6 +90,9 @@ class ServiceProfileTests(unittest.TestCase):
                     f.write(json.dumps(args) + "\n")
                 if "--spec-type" in args:
                     sys.exit(1)
+                if os.environ.get("TEST_HYBRID"):
+                    import signal
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 (root / "backplane.ready").touch()
                 time.sleep(60)
             """)
@@ -119,11 +128,23 @@ class ServiceProfileTests(unittest.TestCase):
                               + ("\njetson_args=(--unified-memory)\n" if unified else "\njetson_args=()\n")
                               + "camera=()\n")
             env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"], TEST_ROOT=str(root))
+            if hybrid:
+                env["TEST_HYBRID"] = "1"
             # Workers and HTTP calls are mocked, including port preflight. No
             # real GPU, audio device, tools, or localhost service is touched.
             result = subprocess.run(["bash", str(SCRIPT), str(config)], env=env,
                                     capture_output=True, text=True, timeout=20)
             launches = [json.loads(line) for line in (root / "launches.jsonl").read_text().splitlines()]
+            if hybrid:
+                self.assertEqual(len(launches), 1, result.stdout + result.stderr)
+                args = launches[0]
+                self.assertEqual(args[args.index("--gpu-layers") + 1], "14")
+                self.assertIn("--mmproj", args)
+                self.assertIn("--no-mmproj-offload", args)
+                self.assertIn("forcing shutdown", result.stderr)
+                self.assertIn("placement hybrid-14", result.stdout)
+                self.assertEqual(result.returncode, 1)
+                return
             self.assertEqual(len(launches), 2, result.stdout + result.stderr)
             self.assertIn("--spec-type", launches[0])
             self.assertEqual(launches[0][launches[0].index("--ubatch-size") + 1], "128" if unified else "256")

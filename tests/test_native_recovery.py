@@ -239,6 +239,34 @@ def test_whole_speech_review_asks_the_model_for_a_substantive_replacement():
     assert events[-1].text == 'I finished reviewing the index.'
 
 
+def test_direct_reply_can_be_rephrased_before_ordinary_generation():
+    from types import SimpleNamespace
+    from training_suite.sophon_runtime import NativeTurnRuntime
+
+    class Backplane:
+        prefer_acoustic_conversation_intent = True
+
+        def classify_conversation_audio(self, messages, choices, *, media, **options):
+            media.admitted_public_reply = "Would you like help with something else?"
+            return "respond"
+
+        def review_speech_sentences(self, messages, **options):
+            return ["service_invitation" if "something else" in messages[-1]["content"] else "requested_content"]
+
+        def rephrase_public_speech(self, messages, **options):
+            return "The last scan finished this morning."
+
+        def complete_turn(self, *args, **kwargs):
+            pytest.fail("The replacement should finish the direct reply.")
+
+    media = SimpleNamespace(user_text="When did the scan finish?", admission_pcm=bytes(640))
+    events = list(NativeTurnRuntime(Backplane()).run_committed_turn(
+        [{"role": "user", "content": media.user_text}], media=media, speak=False,
+        conversation_disposition=True,
+    ))
+    assert events[-1].text == "The last scan finished this morning."
+
+
 def test_retrospective_review_exposes_missing_and_actual_tool_receipts():
     from sophon_harness.conversation_recovery import prior_turn_outcomes
     import json

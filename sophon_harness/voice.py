@@ -34,7 +34,7 @@ from .preferences import read_preferences, voice_profile
 from .speak_thinking import start_reasoning_player
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE, spoken_password
 from .tools import VOICE_TOOL_ROUNDS, PortalTools, active_tools
-from .voice_activity import publish_activity
+from .voice_activity import TurnAdmission, publish_activity
 from .runtime_observatory import publish_runtime_event
 from .personality import prompt_suffix
 from .voice_sources import DEFAULT, VoiceSources
@@ -406,16 +406,17 @@ def run_voice(args, profile, backplane, embed, metadata):
             return
         ready_file = getattr(args, "ready_file", None)
 
+        admission = None
+        if os.environ.get("PHOSPHOR_UNIFIED_MEMORY") == "1":
+            admission = TurnAdmission(root / "state" if root else None)
+
         def activity_log(**fields):
             log(**fields)
-            available = None
-            if os.environ.get("PHOSPHOR_UNIFIED_MEMORY") == "1" and fields["event"] in {"listening", "speech_detected"}:
-                from scripts.context_size import check_turn_memory
-                available = check_turn_memory(fields["event"], state=root / "state" if root else None)
+            memory = admission.check(fields["event"]) if admission is not None else {}
             if fields["event"] == "microphone_reconnecting" and ready_file is not None:
                 ready_file.unlink(missing_ok=True)
             try:
-                publish_activity(root, fields["event"], available_bytes=available)
+                publish_activity(root, fields["event"], **memory)
                 publish_runtime_event(root, fields)
             except OSError as error:
                 log(event="activity_status_failed", error_type=type(error).__name__)
