@@ -373,6 +373,22 @@ class OrnithTests(unittest.TestCase):
         self.assertIn("shell", prefix)
         self.assertTrue(live["messages"][1]["content"].startswith(prefix))
         self.assertEqual(json.loads(live["messages"][1]["content"])["latest_speech"], "What is a glacier?")
+        acoustic = next(r for r in requests if r["max_tokens"] > 1 and "tools" in r)
+        content = acoustic["messages"][-1]["content"]
+        self.assertEqual(content[0]["type"], "input_audio")
+        self.assertIn("What is a glacier?", content[-1]["text"])
+
+    def test_parallel_admission_with_inconsistent_speech_defers_to_review(self):
+        from unittest.mock import patch
+
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native",
+                                      "PHOSPHOR_SPECULATIVE_REPLY_ADMISSION": "stream-private"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith") as model:
+                with patch.object(model, "_chat", return_value={"content": '{"decision":"reply","preface":"I will check."}'}):
+                    decision = model.classify_native_acoustic_admission(
+                        "Look up the current status.", history, [], Event(), media=AudioTurn(bytes(3200)))
+        self.assertIsNone(decision)
 
     def test_continuation_uses_independent_pending_words_before_decode_finishes(self):
         from concurrent.futures import Future

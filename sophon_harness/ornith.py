@@ -1627,6 +1627,10 @@ class OrnithBackplane:
         if cancelled.is_set() or not Draft202012Validator(response_format["json_schema"]["schema"]).is_valid(response):
             return None
         decision = response["decision"]
+        if task_speech and decision != "task" and response["preface"].strip():
+            # The decision and the proposed speech disagree. Leave both
+            # private so the ordinary review can resolve the ambiguity.
+            return None
         if task_speech and decision == "task" and (text := response["preface"].strip()):
             if not copied_caller_reply(text, reference) and not prefixed_caller_reply(text, reference):
                 media.speculative_task_preface = _spoken_turn(NativeAssistantTurn(text, ())).text
@@ -1753,7 +1757,8 @@ class OrnithBackplane:
                 pass
 
         try:
-            if native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream-evidence", "stream-private-evidence"}:
+            if native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
+                    "stream-evidence", "stream-private-evidence", "stream-private"}:
                 recognized = recognition.result(timeout=8)
                 if cancelled.is_set() or not recognized:
                     return
