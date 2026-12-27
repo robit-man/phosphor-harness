@@ -1514,6 +1514,13 @@ class OrnithBackplane:
                         and row["content"].strip()]
         instruction = {"1": DIRECT_AUDIO_RESPONSE_PROMPT, "2": DIRECT_AUDIO_RESPONSE_V2_PROMPT,
                        "3": DIRECT_AUDIO_RESPONSE_V3_PROMPT, "native": NATIVE_ACOUSTIC_TURN_PROMPT}[version]
+        if version == "native" and self.direct_acoustic_streaming:
+            # The acoustic response template replaces the ordinary system
+            # message. Keep its live tool and spoken task instructions here
+            # so the first native call can carry the model's own preface.
+            from training_suite.sophon_runtime import _TASK_SPEECH_GUIDANCE
+
+            instruction += "\n\n" + _ACTION_GUIDANCE + "\n\n" + _TASK_SPEECH_GUIDANCE
         if version != "1" and history:
             base = history[0].get("content", "")
             marker = "Personality and vocal delivery preferences."
