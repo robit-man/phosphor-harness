@@ -222,6 +222,27 @@ def test_managed_voice_forwards_incremental_words_on_the_selected_voice(tmp_path
     assert captured == [("omni-male", "The leaves", "en", final, updates)]
 
 
+def test_stable_native_prefix_keeps_progress_in_the_current_tool_message():
+    from scripts.run_prism_backend import compact_round_prompt
+    from training_suite.sophon_runtime import with_tool_round_context
+
+    messages = [
+        {"role": "system", "content": "Speak naturally."},
+        {"role": "user", "content": ""},
+        {"role": "tool", "name": "inspect", "tool_call_id": "one",
+         "content": json.dumps({"status": "ok", "data": {"value": 123}})},
+    ]
+    prompt = compact_round_prompt(messages, [], 1, stable_native_prefix=True)
+    prompt = with_tool_round_context(prompt, "One receipt.")
+    assert prompt[:-1] == messages[:-1]
+    assert prompt[-1]["tool_call_id"] == "one"
+    payload = json.loads(prompt[-1]["content"])
+    assert payload["data"] == {"value": 123}
+    assert "Review the actual current request" in payload["runtime_guidance"]
+    assert payload["runtime_guidance"].endswith("One receipt.")
+    assert "runtime_guidance" not in messages[-1]["content"]
+
+
 def test_managed_prism_reloads_personality_on_each_native_round(tmp_path):
     from sophon_harness.personality import save_personality
     from scripts.run_prism_backend import compact_round_prompt

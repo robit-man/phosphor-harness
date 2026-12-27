@@ -267,7 +267,8 @@ def compact_live_prompt(instructions):
     )
 
 
-def compact_round_prompt(messages, visible_tools, audio_index, *, personality_root=None, affect_available=False):
+def compact_round_prompt(messages, visible_tools, audio_index, *, personality_root=None, affect_available=False,
+                         stable_native_prefix=False):
     """Let the native model choose when its actual receipts satisfy the request."""
     from sophon_harness.tools import current_turn
     from sophon_harness.tool_workflows import receipt_progress
@@ -294,6 +295,10 @@ def compact_round_prompt(messages, visible_tools, audio_index, *, personality_ro
     if progress['unchanged_repeats']:
         guidance += (f" In this request, {progress['unchanged_repeats']} repeated calls returned the same observation. "
                      "Assess whether those observations established anything new before choosing the next action.")
+    if stable_native_prefix and messages[-1]["role"] == "tool":
+        from training_suite.sophon_runtime import with_tool_round_context
+
+        return with_tool_round_context(messages, guidance)
     return [{**system, "content": f"{system['content']}\n\n{guidance}"}, *history]
 
 
@@ -314,7 +319,8 @@ def install_compact_voice_context(profile=None):
             if package.parent.name == "releases" else
             Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "phosphor-harness")
     sophon_harness_session.phosphor_round_prompt = partial(compact_round_prompt, personality_root=root,
-                                                           affect_available=bool((profile or {}).get("speech_affect")))
+                                                           affect_available=bool((profile or {}).get("speech_affect")),
+                                                           stable_native_prefix=bool((profile or {}).get("qwen4", {}).get("stable_native_prefix")))
     sophon_harness_session.PhosphorConversation = with_acoustic_history(sophon_harness_session.PhosphorConversation)
 
 
