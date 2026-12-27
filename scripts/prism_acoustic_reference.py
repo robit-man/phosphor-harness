@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -177,25 +178,36 @@ def install_acoustic_reference(profile):
         reference = AcousticReference(model, os.environ.get("PHOSPHOR_PRISM_REFERENCE_PYTHON", "/usr/bin/python3"), language)
         if not reference.start():
             print("Prism: CPU acoustic reference is not ready; will retry on later turns.", file=sys.stderr, flush=True)
+    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="prism-acoustic-reference") if reference else None
     original_load = sophon_native_server.load_acoustic_stack
 
     def load_with_reference(*args, **kwargs):
         backplane, embed, metadata = original_load(*args, **kwargs)
 
         def embed_with_reference(pcm, cancelled):
+            started = time.monotonic()
+            future = executor.submit(reference.recognize, pcm, cancelled) if executor is not None else None
             media = embed(pcm, cancelled)
             if media is None or cancelled.is_set():
+                if future is not None:
+                    future.cancel()
                 return media
+            encoded = time.monotonic()
             if read_preferences(root).get("perception_memory", False):
                 media.perception_pcm = pcm
-            if reference is None:
+            if future is None:
                 return media
-            started = time.monotonic()
-            text = reference.recognize(pcm, cancelled)
+            while not future.done() and not cancelled.is_set():
+                cancelled.wait(.02)
+            if cancelled.is_set():
+                future.cancel()
+                return media
+            text = future.result()
             if text and not cancelled.is_set():
                 media.transcript_evidence = text
                 media.user_text = text
             print(json.dumps({"type": "trace.acoustic.reference", "elapsed_s": round(time.monotonic()-started, 3),
+                              "native_encoding_s": round(encoded-started, 3),
                               "available": bool(text), "worker_ready": reference.ready}), flush=True)
             return media
 

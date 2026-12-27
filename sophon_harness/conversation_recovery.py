@@ -52,6 +52,12 @@ def prefixed_caller_reply(reply, caller):
     return len(request) >= 4 and len(draft) > len(request) + 2 and draft[:len(request)] == request
 
 
+def partial_caller_reply(reply, caller):
+    """Keep an unfinished verbatim caller prefix private until its meaning is clear."""
+    request, draft = _words(caller), _words(reply)
+    return bool(draft and len(draft) <= len(request) and request[:len(draft)] == draft)
+
+
 def accumulated_reply(reply, caller, previous):
     """A prior assistant reply copied and followed by the current utterance."""
     request, earlier, draft = _words(caller), _words(previous), _words(reply)
@@ -168,6 +174,8 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
         data["identity_observations"] = perception_evidence
     if runtime_state:
         data["observed_runtime_state"] = runtime_state
+    if available_tools:
+        data["available_tool_interfaces"] = list(available_tools)
     if draft is None:
         system = (
             "Determine the addressee and intent of the latest speech as Phosphor, a computer-based conversational participant. "
@@ -185,6 +193,9 @@ def intent_messages(history, audio_index, caller, draft=None, *, recent_room_spe
             "statement, or follow-up. Choose UNCERTAIN when the addressee is genuinely unclear."
         )
         choices = ("ignore", "repeat", "respond", "uncertain")
+        if available_tools:
+            system += (" The available_tool_interfaces are actual capabilities of this computer. "
+                       "Use this evidence when deciding whether the addressed request requires a native action.")
         if task_speech:
             choices += ("task",)
             system += (" Choose TASK when the addressed caller requests concrete work that needs inspecting the device, "

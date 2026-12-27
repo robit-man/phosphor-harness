@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from pathlib import Path
 
 import httpx
+import pytest
 
 from sophon_harness.resources import available_catalog, filter_discovery, resource_context
 from sophon_harness.tools import PortalTools
@@ -56,12 +57,14 @@ def test_discovery_filters_all_model_visible_metadata():
     assert 'camera' not in str(result)
 
 
-def test_real_turn_refreshes_resources_on_same_portal_connection(tmp_path):
+@pytest.mark.parametrize("stable", [False, True])
+def test_real_turn_refreshes_resources_on_same_portal_connection(tmp_path, stable):
     token = tmp_path / 'token'
     token.write_text('z' * 32)
     token.chmod(0o600)
     resources = {'audio_input': 1, 'hardware_monitors': 2}
     seen = []
+    warm_context = None
 
     def handler(request):
         if request.url.path == '/api/tools':
@@ -76,14 +79,23 @@ def test_real_turn_refreshes_resources_on_same_portal_connection(tmp_path):
         from training_suite.models.native_turn import NativeToolCall
         names = [tool['function']['name'] for tool in tools]
         result = dispatch(NativeToolCall('discovery', 'tool_search', {'family': 'uncertain'}), Event())
+        if stable:
+            assert messages[0]['content'] == 'Talk naturally.\n\n' + warm_context
+            assert messages[-1]['content'].startswith('Hello\n\nCurrent local runtime observations')
+            assert 'actual_mic' not in messages[-1]['content']
+            assert 'activity_state' in messages[-1]['content']
         seen.append((messages[0]['content'], names, result.data))
         yield result
 
-    runtime = SimpleNamespace(backplane=SimpleNamespace(observe_camera=lambda *_: ''), run_committed_turn=turn)
+    runtime = SimpleNamespace(backplane=SimpleNamespace(observe_camera=lambda *_: '', stable_native_prefix=stable),
+                              run_committed_turn=turn)
     with PortalTools('http://127.0.0.1', token, transport=httpx.MockTransport(handler)) as portal:
         for _ in range(3):
+            if stable:
+                _, warm_context = portal.native_prefix_context(visual_session=True)
+            options = {'media': SimpleNamespace()} if stable else {}
             list(portal.run_committed_turn(runtime, [{'role': 'system', 'content': 'Talk naturally.'},
-                                                    {'role': 'user', 'content': 'Hello'}]))
+                                                    {'role': 'user', 'content': 'Hello'}], **options))
             if 'camera' in resources:
                 del resources['camera']
             else:

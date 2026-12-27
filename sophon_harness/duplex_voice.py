@@ -1,6 +1,7 @@
 """Run the native acoustic session over a continuously open local audio stream."""
 
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 import os
@@ -20,7 +21,6 @@ from training_suite.sophon_acoustic_session import (
     INPUT_FRAME_BYTES, AcousticTurnCancelled, AcousticTurnDone, AcousticTurnSession,
 )
 from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame, NativeSpeechSegmentDone, NativeToolResult
-from training_suite.sophon_vad import SophonVoiceBoundaries
 
 from .episode_recording import EpisodeRecorder
 from .ornith import InvalidAcousticEvidence, NoIntelligibleSpeech, OrnithBackplane
@@ -97,6 +97,7 @@ class _Turn:
     failure_type: str | None = None
     progress_cancelled: Event = field(default_factory=Event)
     reasoning_speech: LiveReasoningSpeech | None = None
+    resource_future: Future | None = None
 
     def close_segment(self):
         if self.speech and self.speech[-1].end is None:
@@ -173,10 +174,13 @@ class DuplexVoice:
         self.speaking = False
         self.number = 0
         self.input_frames = deque(maxlen=1500)
+        self.preroll_frames = 30 if os.environ.get("PHOSPHOR_NATIVE_DUPLEX_TIMING") == "1" else PREROLL_FRAMES
         self.deferred_start = None
         self.interruption = None
         self.pending_interruption = None
         self.followup_pcm = None
+        self.resource_future = None
+        self.resource_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="phosphor-resource-inventory")
         self.session = AcousticTurnSession(self._generate, lambda pcm, _cancel: pcm, max_output_events=8)
 
     def close(self):
@@ -193,7 +197,10 @@ class DuplexVoice:
                 self._stop_player()
             finally:
                 self.turn = None
-                self.session.close()
+                try:
+                    self.session.close()
+                finally:
+                    self.resource_executor.shutdown(wait=True, cancel_futures=True)
 
     def _generate(self, messages, *, media, cancelled, await_commit):
         turn = self.turn
@@ -202,6 +209,15 @@ class DuplexVoice:
         turn.pcm = (turn.prefix + media)[-960_000:]
         model_audio = None
         transcript_logged = False
+
+        def await_addressed_commit():
+            if not await_commit():
+                return False
+            while not cancelled.is_set() and self.turn is turn:
+                if turn.first_pcm or turn.launched_tools or (self.deferred_start is None and self.interruption is None):
+                    return True
+                cancelled.wait(.02)
+            return False
 
         def log_transcript():
             nonlocal transcript_logged
@@ -247,11 +263,13 @@ class DuplexVoice:
             model_audio = turn.media = self.embed(turn.pcm, cancelled)
             try:
                 native_options = {"activity_observer": lambda **fields: self.log(generation=turn.generation, **fields)}
+                if turn.resource_future is not None:
+                    native_options["resource_future"] = turn.resource_future
                 if isinstance(self.runtime.backplane, OrnithBackplane):
                     native_options["tool_observer"] = lambda **fields: self.log(generation=turn.generation, **fields)
                 for event in self.tools.run_committed_turn(
                     self.runtime, [*messages[:-1], user], media=model_audio, cancelled=cancelled,
-                    await_commit=await_commit, max_new_tokens=self.profile["max_new_tokens"],
+                    await_commit=await_addressed_commit, max_new_tokens=self.profile["max_new_tokens"],
                     max_tool_rounds=self.runtime.backplane.tool_rounds, language=self.profile["language"], **native_options,
                 ):
                     turn.heard = model_audio.user_text or ""
@@ -282,14 +300,29 @@ class DuplexVoice:
                 turn.heard = model_audio.user_text or ""
                 log_transcript()
 
-    def _draft(self, through=None, *, pcm=None):
-        self.number += 1
+    def _conversation_messages(self):
         messages = [{"role": "system", "content": self.profile["system_prompt"] + prompt_suffix(
             self.preferences_root, affect_available=os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1")}]
         for previous in self.history:
             messages.extend(previous)
+        return messages
+
+    def warm_native_prefix(self):
+        if os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") != "native":
+            return
+        from .tools import TURN_AUDIO_TOOL
+        messages = [*self._conversation_messages(), {"role": "user", "content": ""}]
+        def timing(**fields):
+            self.log(event="voice_model_started" if fields.get("phase") == "start" else "voice_model_timing",
+                     generation=0, committed=False, **fields)
+        self.runtime.warm_acoustic_prefix(messages, [*self.tools.definitions, TURN_AUDIO_TOOL], timing=timing)
+
+    def _draft(self, through=None, *, pcm=None):
+        self.number += 1
+        messages = self._conversation_messages()
         messages.append({"role": "user", "content": "", "voice_turn": self.number})
-        turn = self.turn = _Turn(self.number, self.prefix, password=self.tools.password_request)
+        turn = self.turn = _Turn(self.number, self.prefix, password=self.tools.password_request,
+                                 resource_future=self.resource_future)
         if pcm is None:
             turn.generation = self.session.speech_stopped(messages, through_seq=through)
         else:
@@ -302,6 +335,7 @@ class DuplexVoice:
         if turn.password is not None:
             self.tools.password_request = None
         self.session.commit(turn.generation)
+        self.resource_future = None
         self.prefix = b""
         self.speaking = False
         self.log(event="turn_committed", generation=turn.generation)
@@ -319,7 +353,7 @@ class DuplexVoice:
             return
         self.interruption = candidate
         classifier = self.runtime.backplane.classify_interruption_audio
-        previous = old.heard or getattr(old.media, "user_text", "") or ""
+        previous = old.heard or getattr(old.media, "reference_transcript", "") or getattr(old.media, "user_text", "") or ""
         task_active = old.launched_tools
 
         def decide():
@@ -327,11 +361,13 @@ class DuplexVoice:
                 def timing(**fields):
                     self.log(event="voice_model_started" if fields.get("phase") == "start" else "voice_model_timing",
                              generation=candidate.generation, committed=True, **fields)
-                options = {"timing": timing} if isinstance(self.runtime.backplane, OrnithBackplane) else {}
+                native = isinstance(self.runtime.backplane, OrnithBackplane)
+                options = {"timing": timing} if native else {}
                 with self.runtime.backplane.interruptible(candidate.cancelled, **options):
+                    extra = {"pending_media": old.media} if native else {}
                     decision = classifier(candidate.pcm, previous_request=previous,
                                           task_active=task_active, cancelled=candidate.cancelled,
-                                          request_complete=bool(getattr(old.media, "request_complete", False)))
+                                          request_complete=bool(getattr(old.media, "request_complete", False)), **extra)
             except (ValueError, RuntimeError, OSError, httpx.HTTPError) as error:
                 self.log(event="interruption_assessment_failed", generation=candidate.generation,
                          error_type=type(error).__name__)
@@ -379,9 +415,8 @@ class DuplexVoice:
         if old is None or old.generation != candidate.generation:
             self.pending_interruption = None
             return
-        if decision == "continue" and getattr(old.media, "request_complete", False):
-            # Admission may finish while the interruption assessment is in flight.
-            # Keep that already-understood reply unless the new request explicitly changes it.
+        if decision == "continue" and (old.launched_tools or old.first_pcm):
+            # A completed effect or an already audible answer cannot be erased.
             decision = "waiting"
         self.log(event="interruption_disposition", generation=candidate.generation,
                  decision=decision or "uncertain", elapsed_s=round(time.monotonic()-candidate.started, 3),
@@ -541,12 +576,26 @@ class DuplexVoice:
         for event in self.boundary.feed(seq, pcm):
             if event.kind in {"speech_started", "speech_resumed"}:
                 self.log(event="speech_detected")
+                inventory = getattr(self.tools, "current_resources", None)
+                if callable(inventory) and (event.kind == "speech_started" or self.resource_future is None):
+                    # Start the read-only device inventory during speech, sharing
+                    # its result across revisions of the same acoustic turn.
+                    def prefetch_inventory():
+                        started = time.monotonic()
+                        activity_id = f"resources-{time.monotonic_ns()}"
+                        self.log(event="resource_inventory_started", phase="start", activity_id=activity_id)
+                        try:
+                            return inventory()
+                        finally:
+                            self.log(event="resource_inventory_finished", phase="end", activity_id=activity_id,
+                                     elapsed_s=round(time.monotonic() - started, 3))
+                    self.resource_future = self.resource_executor.submit(prefetch_inventory)
                 if self.deferred_start is not None:
                     continue
                 old = self.turn
                 if (old is not None and old.committed_at is not None and not old.first_pcm
                         and old.password is None and callable(getattr(self.runtime.backplane, "classify_interruption_audio", None))):
-                    self.deferred_start = max(0, seq - PREROLL_FRAMES + 1)
+                    self.deferred_start = max(0, seq - self.preroll_frames + 1)
                     self.speaking = True
                     self.log(event="interruption_pending", generation=old.generation)
                 else:
@@ -559,7 +608,7 @@ class DuplexVoice:
                 elif self.turn is not None and self.turn.committed_at is None:
                     self._commit_current()
         if not self.speaking or self.deferred_start is not None:
-            self.session.discard_before(max(0, seq + 1 - PREROLL_FRAMES))
+            self.session.discard_before(max(0, seq + 1 - self.preroll_frames))
 
     def _event(self, turn, event):
         if isinstance(event, NativeSpeechFrame):
@@ -600,12 +649,18 @@ class DuplexVoice:
             message = event.as_message()
             turn.messages.append(message)
             if event.text:
-                turn.buffering_pcm = True
-                turn.segment_complete = False
-                turn.playback_queued_until = None
-                turn.first_frame_at = None
-                turn.synthesis_rate = 0.0
-                turn.speech.append(_Speech(message, turn.received))
+                start = turn.speech[-1].end if turn.speech else 0
+                if start is None:
+                    start = turn.received
+                if turn.received == start:
+                    turn.buffering_pcm = True
+                    turn.segment_complete = False
+                    turn.playback_queued_until = None
+                    turn.first_frame_at = None
+                    turn.synthesis_rate = 0.0
+                # A native streamed prefix may have reached the player before
+                # the final text event. Associate those bytes with the utterance.
+                turn.speech.append(_Speech(message, start))
             if event.calls:
                 self.log(event="tool_call", names=[call.name for call in event.calls], generation=turn.generation)
         elif isinstance(event, NativeToolResult):
@@ -685,7 +740,7 @@ class DuplexVoice:
                 and turn.playback_queued_until - time.monotonic() < PLAYBACK_LOW_WATER_SECONDS):
             turn.buffering_pcm = True
             self.log(event="voice_playback_refill_requested", generation=turn.generation)
-        if self.interruption is not None and self.pending_audio and not turn.first_pcm:
+        if (self.interruption is not None or self.deferred_start is not None) and self.pending_audio and not turn.first_pcm:
             return
         if self.pending_audio and self._playback_ready(turn):
             if turn.buffering_pcm:
@@ -817,7 +872,7 @@ def _capture_stream(source, channels, channel, loop, verify_route, ready, replay
 def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed, tools,
                    player, password_reply, log, ready, *, reasoning_player=None, with_aec=True,
                    preferences_root=None, prefer_default=False):
-    from .learned_duplex import load_turn_policy, make_turn_gate
+    from .learned_duplex import load_turn_policy, speech_boundaries
 
     turn_policy = load_turn_policy(log)
     history = deque(maxlen=6)
@@ -835,10 +890,7 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                 with echo_cancel(*physical, with_aec, channel=channel) as (microphone, speaker):
                     vad.reset()
                     silence = profile.get("turn_silence_ms", 512)
-                    detector = SophonVoiceBoundaries(vad.stream_probabilities, start_ms=128,
-                                                     draft_silence_ms=min(64, silence - 32),
-                                                     commit_silence_ms=silence, min_draft_speech_ms=320,
-                                                     learned_turn_gate=make_turn_gate(turn_policy, log))
+                    detector = speech_boundaries(turn_policy, log, vad.stream_probabilities, silence, start_ms=128)
                     try:
                         progress_enabled = tools.thinking_status()
                     except (httpx.HTTPError, ValueError):
@@ -862,6 +914,7 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                         waiting = False
 
                     try:
+                        loop.warm_native_prefix()
                         _capture_stream(microphone, capture_channels, capture_channel, loop,
                                         verify_route, listening, replay)
                     finally:

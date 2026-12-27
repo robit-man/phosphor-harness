@@ -10,6 +10,17 @@ def recognition_text(media):
             + json.dumps(evidence.strip()[:4096], ensure_ascii=False).replace('<', r'\u003c').replace('>', r'\u003e'))
 
 
+def with_recognition_text(content, reference):
+    """Keep one fallible recognition observation alongside the native audio."""
+    if isinstance(content, list):
+        if any(part.get('type') == 'text' and part.get('text') == reference for part in content if isinstance(part, dict)):
+            return content
+        return [*content, {'type': 'text', 'text': reference}]
+    if reference in content:
+        return content
+    return (content + '\n' + reference).strip()
+
+
 def with_acoustic_history(conversation_type):
     """Extend the pinned native history without replacing its projected audio."""
     class AcousticReferenceConversation(conversation_type):
@@ -17,11 +28,7 @@ def with_acoustic_history(conversation_type):
             reference = recognition_text(media)
             if reference:
                 *history, user = messages
-                content = user['content']
-                if isinstance(content, list):
-                    content = [*content, {'type': 'text', 'text': reference}]
-                else:
-                    content = (content + '\n' + reference).strip()
+                content = with_recognition_text(user['content'], reference)
                 messages = [*history, {**user, 'content': content}]
             yield from super().__call__(messages, media=media, **options)
 
@@ -50,11 +57,7 @@ def with_acoustic_history(conversation_type):
                     yield message
                     continue
                 updated = {key: value for key, value in message.items() if key != '_phosphor_recognition_reference'}
-                content = updated['content']
-                if isinstance(content, list):
-                    updated['content'] = [*content, {'type': 'text', 'text': reference}]
-                else:
-                    updated['content'] = (content + '\n' + reference).strip()
+                updated['content'] = with_recognition_text(updated['content'], reference)
                 yield updated
 
     return AcousticReferenceConversation

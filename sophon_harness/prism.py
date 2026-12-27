@@ -12,7 +12,7 @@ from websockets.exceptions import WebSocketException
 
 from training_suite.sophon_live_client import INPUT_FRAME_BYTES, SAMPLE_RATE, run_live, stop_process
 from training_suite.sophon_acoustic_websocket import PROTOCOL, read_acoustic_token
-from training_suite.sophon_vad import SileroSpeechProbability, SophonVoiceBoundaries
+from training_suite.sophon_vad import SileroSpeechProbability
 
 from .control import settings, validated_prism
 from .preferences import read_preferences
@@ -57,17 +57,13 @@ def trace_options(client):
 async def listen_route(args, config, token, prefs, route):
     source, sink = route
     silence = prefs.get("silence_ms", config["silence_ms"])
-    from .learned_duplex import load_turn_policy, make_turn_gate
+    from .learned_duplex import load_turn_policy, speech_boundaries
 
     def turn_log(**fields):
         log_event(args.root, fields.pop("event"), **fields)
 
     turn_policy = load_turn_policy(turn_log)
-    boundaries = SophonVoiceBoundaries(
-        SileroSpeechProbability(args.vad), draft_silence_ms=min(64, silence - 32),
-        commit_silence_ms=silence, min_draft_speech_ms=320,
-        learned_turn_gate=make_turn_gate(turn_policy, turn_log),
-    )
+    boundaries = speech_boundaries(turn_policy, turn_log, SileroSpeechProbability(args.vad), silence, start_ms=256)
     reply_active = pcm_started = False
     with ExitStack() as routes:
         # Prism's default path preserves the native microphone and PCM rate.

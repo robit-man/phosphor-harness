@@ -28,6 +28,18 @@ def available_memory_bytes():
 def load_turn_policy(log):
     selected = os.environ.get('PHOSPHOR_DUPLEX_COMPONENT')
     upstream = os.environ.get('PHOSPHOR_DUPLEX_UPSTREAM')
+    original = os.environ.get("PHOSPHOR_TEST_NATIVE_FLOOR")
+    if original:
+        from training_suite.sophon_native_server import configure_scoped_cuda
+        from training_suite.sophon_original_turn import NativeTeacherPolicy
+
+        if not upstream or os.environ.get("PHOSPHOR_NATIVE_DUPLEX_TIMING") != "1":
+            raise ValueError("Original turn decisions require the scoped native timing replay")
+        configure_scoped_cuda(10488)
+        policy = NativeTeacherPolicy(Path(original), Path(upstream), threads=4, device="cuda:0")
+        log(event="duplex_turn_policy_ready", threshold=policy.threshold, device="cuda",
+            decision_model="DuplexJev-4B-Para")
+        return policy
     if not selected or not upstream:
         return None
     root = Path(selected)
@@ -50,8 +62,13 @@ def load_turn_policy(log):
         from training_suite.sophon_duplex_policy import LearnedDuplexTurnPolicy
 
         torch.set_num_threads(min(torch.get_num_threads(), 4))
-        policy = LearnedDuplexTurnPolicy(root, Path(upstream))
-        log(event='duplex_turn_policy_ready', encoder_bytes=weights.stat().st_size, threshold=policy.threshold)
+        # Private scoped qualification can compare the exact CUDA acoustic
+        # tower with the host implementation under a larger reserved budget.
+        device = os.environ.get('PHOSPHOR_DUPLEX_TEST_DEVICE', 'cpu')
+        if device not in {'cpu', 'cuda'}:
+            raise ValueError('invalid duplex qualification device')
+        policy = LearnedDuplexTurnPolicy(root, Path(upstream), device=device)
+        log(event='duplex_turn_policy_ready', encoder_bytes=weights.stat().st_size, threshold=policy.threshold, device=device)
         return policy
     except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
         log(event='duplex_turn_policy_unavailable', error_type=type(error).__name__)
@@ -62,4 +79,16 @@ def make_turn_gate(policy, log):
     if policy is None:
         return None
     from training_suite.sophon_duplex_policy import DuplexTurnGate
+    if os.environ.get("PHOSPHOR_NATIVE_DUPLEX_TIMING") == "1":
+        return DuplexTurnGate(policy, log=log, native_timing=True)
     return DuplexTurnGate(policy, log=log)
+
+
+def speech_boundaries(policy, log, probabilities, silence, *, start_ms):
+    from training_suite.sophon_vad import SophonVoiceBoundaries
+
+    gate = make_turn_gate(policy, log)
+    if os.environ.get("PHOSPHOR_NATIVE_DUPLEX_TIMING") == "1":
+        return SophonVoiceBoundaries.native_timing(gate)
+    return SophonVoiceBoundaries(probabilities, start_ms=start_ms, draft_silence_ms=min(64, silence - 32),
+                                 commit_silence_ms=silence, min_draft_speech_ms=320, learned_turn_gate=gate)
