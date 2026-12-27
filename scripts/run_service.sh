@@ -261,7 +261,11 @@ for plan in "${plans[@]}"; do
         elif [[ ${2:-} == --scoped && ${PHOSPHOR_TEST_THINKER_SLOTS:-1} == 2 ]]; then
             thinker_slots=2
         fi
-        start "${launcher[@]}" --model "$model" --mmproj "$projector" \
+        adapter_args=()
+        if [[ ${2:-} == --scoped && ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor && -f "$weights/backplane/attention.gguf" ]]; then
+            adapter_args=(--lora "$weights/backplane/attention.gguf")
+        fi
+        start "${launcher[@]}" --model "$model" --mmproj "$projector" "${adapter_args[@]}" \
             --alias phosphor --host 127.0.0.1 --port 18215 --no-webui --jinja \
             --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
             "${device_args[@]}" "${placement_args[@]}" --ctx-size "$((context * thinker_slots))" \
