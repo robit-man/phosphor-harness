@@ -699,6 +699,7 @@ class OrnithBackplane:
                 raise ValueError("transcription_url must point to a loopback audio transcription endpoint")
         self.transcription_url = transcription_url
         self.reference = reference
+        self.recognition_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="phosphor-reference") if reference else None
         self.learning_root = learning_root
         self.model = model
         # Multimodal prefill on a shared GPU can take longer than a short text request.
@@ -721,7 +722,8 @@ class OrnithBackplane:
 
     def __exit__(self, *exc):
         self.client.close()
-        if self.reference is not None:
+        if self.recognition_worker is not None:
+            self.recognition_worker.shutdown(wait=True, cancel_futures=True)
             self.reference.close()
 
     @contextmanager
@@ -1792,27 +1794,34 @@ class OrnithBackplane:
     def prepare_conversation_media(self, media):
         if media.user_text is None:
             media.admission_pcm = media.pcm
+            cancelled = self._cancel.get() or Event()
+            if self.recognition_worker is not None and not cancelled.is_set():
+                # The CPU reference can process the same immutable input while
+                # the native model extracts acoustic evidence on the device.
+                def reference():
+                    try:
+                        available = next(int(line.split()[1]) for line in Path("/proc/meminfo").read_text().splitlines()
+                                         if line.startswith("MemAvailable:"))
+                        if available < 1_500_000:
+                            self.reference.close()
+                            return None
+                        return self.reference.recognize(_condition_recognition_pcm(media.admission_pcm), cancelled)
+                    except (OSError, ValueError, StopIteration, RuntimeError):
+                        logging.getLogger(__name__).info("Independent recognition unavailable for this turn")
+                        return None
+
+                media.reference_recognition = self.recognition_worker.submit(reference)
             self._perceive(media)
-            if self.reference is not None:
-                cancelled = self._cancel.get() or Event()
-                try:
-                    available = next(int(line.split()[1]) for line in Path("/proc/meminfo").read_text().splitlines()
-                                     if line.startswith("MemAvailable:"))
-                    if available < 1_500_000:
-                        self.reference.close()
-                    else:
-                        started = time.monotonic()
-                        alternate = self.reference.recognize(_condition_recognition_pcm(media.admission_pcm), cancelled)
-                        if alternate and not cancelled.is_set():
-                            media.reference_transcript = alternate
-                            normalized = lambda words: re.findall(r"\w+", words.casefold())
-                            if normalized(alternate) != normalized(media.user_text):
-                                media.recognition_review = {"independent_transcript": alternate,
-                                                            "interpretation": "recognizers_disagree"}
-                            logging.getLogger(__name__).info("Independent recognition in %.3fs (disagreement=%s)",
-                                                            time.monotonic() - started, bool(media.recognition_review))
-                except (OSError, ValueError, StopIteration, RuntimeError):
-                    logging.getLogger(__name__).info("Independent recognition unavailable for this turn")
+            pending = media.reference_recognition
+            if pending is not None:
+                while not pending.done() and not cancelled.is_set():
+                    cancelled.wait(.02)
+                if not cancelled.is_set() and not pending.cancelled() and (alternate := pending.result()):
+                    media.reference_transcript = alternate
+                    normalized = lambda words: re.findall(r"\w+", words.casefold())
+                    if normalized(alternate) != normalized(media.user_text):
+                        media.recognition_review = {"independent_transcript": alternate,
+                                                    "interpretation": "recognizers_disagree"}
         if getattr(media, "perception_provider", None) is not None:
             provider, media.perception_provider = media.perception_provider, None
             cancelled = self._cancel.get() or Event()

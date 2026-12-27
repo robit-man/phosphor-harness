@@ -605,6 +605,8 @@ class DuplexVoice:
                     self.log(event="interruption_pending", generation=old.generation)
                 else:
                     self._speech_started(event.kind == "speech_resumed")
+                    if event.kind == "speech_started":
+                        self.session.discard_before(max(0, seq + 1 - self.preroll_frames))
             elif event.kind == "draft" and self.turn is None and self.deferred_start is None:
                 self._draft(event.through_seq)
             elif event.kind == "commit":

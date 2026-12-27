@@ -163,6 +163,32 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(media.speculative_response["decision"], "reply")
         self.assertGreaterEqual(len(requests), 2)
 
+    def test_reference_recognition_runs_during_native_acoustic_inference(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        started = Event()
+        pcm = bytes(3200)
+
+        def recognize(audio, cancelled):
+            assert audio == pcm and not cancelled.is_set()
+            started.set()
+            return "The second room."
+
+        def perceive(media):
+            assert started.wait(2)
+            media.user_text = "The second route."
+            media.pcm = b""
+
+        reference = SimpleNamespace(recognize=recognize, close=lambda: None)
+        media = AudioTurn(pcm)
+        with OrnithBackplane("http://127.0.0.1", "ornith", reference=reference) as model:
+            with patch.object(model, "_perceive", side_effect=perceive):
+                model.prepare_conversation_media(media)
+        self.assertEqual(media.admission_pcm, pcm)
+        self.assertEqual(media.reference_transcript, "The second room.")
+        self.assertEqual(media.recognition_review["interpretation"], "recognizers_disagree")
+
     def test_native_private_prefix_prepares_before_independent_words(self):
         from types import SimpleNamespace
         from unittest.mock import patch
