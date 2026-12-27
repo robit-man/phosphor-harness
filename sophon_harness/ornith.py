@@ -2084,6 +2084,32 @@ class OrnithBackplane:
             return "task", decision.get("acknowledgment", "")
         return "repeat" if decision["intent"] == "requested_words" else "respond"
 
+    def clarify_unresolved_address(self, messages, *, media, cancelled):
+        """Ask the model for a grounded question when a private silence proposal was rejected."""
+        if cancelled.is_set() or not media.admission_pcm:
+            return None
+        schema = {"type": "object", "additionalProperties": False,
+                  "properties": {"question": {"type": "string", "minLength": 1, "maxLength": 200}},
+                  "required": ["question"]}
+        instruction = (
+            "The latest speech has no clear evidence of another addressee. Listen to the recording and use "
+            "the recognition hypotheses and recent conversation. Ask one short, natural question to resolve "
+            "the uncertainty about the speaker's intent or who they are addressing. Avoid repeating their "
+            "words, assuming a task, or claiming any action. Return the question as JSON."
+        )
+        reply = self._chat([
+            {"role": "system", "content": instruction},
+            {"role": "user", "content": [_audio_part(media.admission_pcm),
+                                         {"type": "text", "text": messages[-1]["content"]}]},
+        ], max_tokens=96, chat_template_kwargs={"enable_thinking": False},
+            response_format={"type": "json_schema", "json_schema": {
+                "name": "address_clarification", "strict": True, "schema": schema}})
+        if cancelled.is_set():
+            return None
+        result = _arguments(reply.get("content"))
+        Draft202012Validator(schema).validate(result)
+        return _spoken_turn(NativeAssistantTurn(result["question"], ())).text
+
     def classify_address_evidence(self, messages, *, media, cancelled):
         if cancelled.is_set() or not media.admission_pcm:
             return None
