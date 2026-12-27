@@ -28,12 +28,11 @@ def available_memory_bytes():
 def load_turn_policy(log, *, backplane=None):
     selected = os.environ.get('PHOSPHOR_DUPLEX_COMPONENT')
     upstream = os.environ.get('PHOSPHOR_DUPLEX_UPSTREAM')
-    original = os.environ.get("PHOSPHOR_TEST_NATIVE_FLOOR")
     native = os.environ.get("PHOSPHOR_TEST_MODEL_FLOOR")
     if native:
         from training_suite.sophon_model_floor import ModelTurnPolicy, RemoteTurnPolicy
 
-        if original or os.environ.get("PHOSPHOR_NATIVE_DUPLEX_TIMING") != "1":
+        if os.environ.get("PHOSPHOR_NATIVE_DUPLEX_TIMING") != "1":
             raise ValueError("native model floor requires the matching capture clock")
         if native == "phosphor" and backplane is not None:
             policy = ModelTurnPolicy(backplane.native_floor)
@@ -43,18 +42,6 @@ def load_turn_policy(log, *, backplane=None):
         else:
             raise ValueError("native floor must use the active model")
         log(event="duplex_turn_policy_ready", threshold=policy.threshold, decision_model=native)
-        return policy
-    if original:
-        from training_suite.sophon_native_server import configure_scoped_cuda
-        from training_suite.sophon_original_turn import NativeTeacherPolicy
-
-        if not upstream or os.environ.get("PHOSPHOR_NATIVE_DUPLEX_TIMING") != "1":
-            raise ValueError("Original turn decisions require the scoped native timing replay")
-        configure_scoped_cuda(10488)
-        policy = NativeTeacherPolicy(Path(original), Path(upstream), threads=4, device="cuda:0")
-        policy.warmup(log)
-        log(event="duplex_turn_policy_ready", threshold=policy.threshold, device="cuda",
-            decision_model="DuplexJev-4B-Para")
         return policy
     if not selected or not upstream:
         return None
