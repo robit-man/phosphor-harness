@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from functools import partial
 from pathlib import Path
 
 
@@ -35,8 +36,11 @@ def load_turn_policy(log, *, backplane=None):
         if os.environ.get("PHOSPHOR_NATIVE_DUPLEX_TIMING") != "1":
             raise ValueError("native model floor requires the matching capture clock")
         if native == "phosphor" and backplane is not None:
+            # The first audio projection may fault mapped weights into memory.
+            # Keep the longer startup deadline out of the live turn scheduler.
+            warmup = ModelTurnPolicy(partial(backplane.native_floor, timeout_s=90))
+            warmup.warmup(log)
             policy = ModelTurnPolicy(backplane.native_floor)
-            policy.warmup(log)
         elif native == "prism" and backplane is None:
             policy = RemoteTurnPolicy()
         else:

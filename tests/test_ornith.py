@@ -329,6 +329,31 @@ class OrnithTests(unittest.TestCase):
                 self.assertIn("shell", [item["function"]["name"] for item in requests[-1]["tools"]])
                 self.assertEqual(media.speculative_response["decision"], "reply")
 
+    def test_native_floor_cold_start_has_its_own_deadline_and_live_timeout_is_recoverable(self):
+        from unittest.mock import patch
+        from sophon_harness.learned_duplex import load_turn_policy
+
+        deadlines = []
+
+        def handler(request):
+            deadlines.append(request.extensions["timeout"]["read"])
+            if len(deadlines) == 4:
+                raise httpx.ReadTimeout("slow projection", request=request)
+            logits = [{"token": "A", "logprob": -0.1}]
+            return httpx.Response(200, json={"choices": [
+                {"logprobs": {"content": [{"top_logprobs": logits}]}}
+            ]})
+
+        settings = {"PHOSPHOR_TEST_MODEL_FLOOR": "phosphor", "PHOSPHOR_NATIVE_DUPLEX_TIMING": "1"}
+        with patch.dict("os.environ", settings):
+            with OrnithBackplane("http://127.0.0.1", "phosphor", transport=httpx.MockTransport(handler)) as model:
+                policy = load_turn_policy(lambda **event: None, backplane=model)
+                with self.assertRaisesRegex(RuntimeError, "ReadTimeout"):
+                    policy(bytes(32000))
+                self.assertAlmostEqual(sum(policy(bytes(32000)).values()), 1.0)
+
+        self.assertEqual(deadlines, [90, 90, 90, 8, 8])
+
     def test_native_warmup_uses_same_system_and_tools_as_acoustic_turn(self):
         from types import SimpleNamespace
         from unittest.mock import patch

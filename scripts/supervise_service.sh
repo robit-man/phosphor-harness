@@ -4,6 +4,7 @@ set -euo pipefail
 worker="$(dirname "$0")/run_service.sh"
 delay=30
 recovering=0
+growing=0
 context_cap=""
 cap_file=""
 cap_signature=""
@@ -39,6 +40,7 @@ while true; do
     : > "$context_attempt"
     : > "$context_growth"
     PHOSPHOR_MEMORY_RECOVERY=$recovering PHOSPHOR_RECOVERY_MAX_CONTEXT="$context_cap" \
+        PHOSPHOR_CONTEXT_GROWING=$growing \
         PHOSPHOR_CONTEXT_ATTEMPT_FILE="$context_attempt" PHOSPHOR_CONTEXT_GROWTH_FILE="$context_growth" \
         bash "$worker" "$@" || status=$?
     if ((status == 76)) && [[ -s "$context_growth" ]]; then
@@ -46,6 +48,7 @@ while true; do
         remember_cap
         printf 'Phosphor will expand to up to %s tokens after sustained idle headroom.\n' "$context_cap" >&2
         recovering=1
+        growing=1
         delay=30
         continue
     fi
@@ -61,5 +64,6 @@ while true; do
     printf 'Phosphor released its workers for memory pressure. Checking capacity again in %s seconds.\n' "$delay" >&2
     sleep "$delay"
     recovering=1
+    growing=0
     if ((delay < 120)); then delay=$((delay * 2)); fi
 done

@@ -14,6 +14,22 @@ class PulseAudioTests(unittest.TestCase):
         self.assertEqual(select_input(sources[:2], None, "nx_remapped_out"), other)
         self.assertIsNone(select_input(sources[:2], preferred, other))
 
+    def test_usb_profile_change_stays_on_the_configured_card(self):
+        card = "usb-Array-00"
+        old = f"alsa_input.{card}.analog-surround-21"
+        current = f"alsa_input.{card}.analog-surround-51"
+        speaker = f"alsa_output.{card}.iec958-stereo"
+        sources = [{"name": current}, {"name": "alsa_input.usb-Other-00.analog-stereo"}]
+        defaults = '{"default_source_name": "alsa_input.usb-Other-00.analog-stereo", "default_sink_name": "other"}'
+        with patch("sophon_harness.pulse_audio._pactl", return_value=defaults), \
+                patch("sophon_harness.pulse_audio._inventory", return_value=[{"name": speaker + ".2"}]):
+            self.assertEqual(select_devices(old, speaker, sources), (current, speaker + ".2"))
+            self.assertEqual(select_devices(current, speaker + ".1", sources), (current, speaker + ".2"))
+            with self.assertRaises(AudioRouteChanged):
+                select_devices(old, speaker, sources + [{"name": f"alsa_input.{card}.analog-stereo"}])
+            with self.assertRaises(AudioRouteChanged):
+                select_devices(old, speaker, sources[1:])
+
     def test_auto_route_ignores_monitor_or_disappeared_defaults(self):
         microphone = "alsa_input.platform-default.analog-stereo"
         speaker = "bluez_output.example.a2dp"

@@ -207,11 +207,14 @@ elif [[ -n ${PHOSPHOR_RECOVERY_MAX_CONTEXT:-} ]]; then
 fi
 if (( ${#jetson_args[@]} )); then
     memory_args_plan=(--unified-memory --plan-costs)
-    if [[ ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor && ${PHOSPHOR_MEMORY_RECOVERY:-0} != 1 ]]; then
-        memory_args_plan+=(--prefer-gpu)
-        if [[ "$automatic_context" == yes && ${#context_args[@]} == 0 ]]; then
-            # Two 8192-token slots at startup. The existing idle headroom
-            # watchdog can expand the context after observed turns.
+    if [[ ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor ]]; then
+        if [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} != 1 ]]; then
+            memory_args_plan+=(--prefer-gpu)
+        fi
+        if [[ "$automatic_context" == yes && ${PHOSPHOR_CONTEXT_GROWING:-0} != 1 ]] &&
+                (( ${PHOSPHOR_RECOVERY_MAX_CONTEXT:-65536} >= 16384 )); then
+            # A saved pressure ceiling is an upper bound. Start with two 8192-token
+            # slots even after a reboot, then grow only with measured idle headroom.
             context_args=(--max-context 16384)
         fi
     fi

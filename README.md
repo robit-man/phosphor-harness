@@ -87,6 +87,20 @@ request up to 1,048,576 tokens only when supported by model metadata and
 available memory. A smaller resident window can be preferred over a larger
 offloaded window. There is no promise of a million-token window for Ornith.
 
+On native Phosphor with Jetson and automatic context, a cold start uses at
+most 16,384 tokens across both slots. A saved pressure limit can lower this
+ceiling. The idle headroom check can raise it after the service starts.
+The native 9B turn detector runs three acoustic checks before opening the
+microphone. Each cold check has a 90-second request timeout to allow for
+loading mapped weights. Live assessments keep the eight-second timeout.
+An HTTP failure leaves the turn undecided so the detector can retry at its
+next checkpoint. Check `duplex_turn_warmup`, `duplex_turn_policy_ready` and
+`listening` in `phosphor logs` to distinguish startup from live capture.
+If a USB microphone reconnects with a different PulseAudio profile, Phosphor
+can follow a single matching input on that card. It also follows a unique
+numeric suffix change on a configured USB speaker. If the route is ambiguous,
+select the device in the tray. The configured capture channel must still exist.
+
 Compare both profiles while the microphone, tools, and dreaming are idle:
 
 ```bash

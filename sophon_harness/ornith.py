@@ -1515,18 +1515,23 @@ class OrnithBackplane:
         failure = _PUBLIC_SPEECH_FAILURE if isinstance(last_error, OrnithSpeechFormatError) else _NATIVE_TOOL_FAILURE
         return NativeAssistantTurn(failure, ())
 
-    def native_floor(self, pcm, *, previous_reply=""):
+    def native_floor(self, pcm, *, previous_reply="", timeout_s=8):
         """Take the four-way decision on the same 9B server as the private reply."""
         from training_suite.sophon_model_floor import LETTERS, probabilities, question
 
         text, order = question(previous_reply)
         content = [_audio_part(pcm), {"type": "text", "text": text}]
-        response = self.client.post("/v1/chat/completions", json={
+        payload = {
             "model": self.model, "messages": [{"role": "user", "content": content}],
             "id_slot": 1, "max_tokens": 1, "temperature": 0, "logprobs": True, "top_logprobs": 20,
             "chat_template_kwargs": {"enable_thinking": False},
-        }, timeout=8)
-        response.raise_for_status()
+        }
+        try:
+            response = self.client.post("/v1/chat/completions", json=payload, timeout=timeout_s)
+            response.raise_for_status()
+        except httpx.HTTPError as error:
+            # The duplex gate can retry a failed assessment at the next checkpoint.
+            raise RuntimeError(f"Native turn assessment failed: {type(error).__name__}") from error
         try:
             top = response.json()["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
             scores = {}
