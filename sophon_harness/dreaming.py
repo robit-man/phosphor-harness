@@ -5,6 +5,7 @@ from copy import deepcopy
 from hashlib import blake2b
 import json
 import math
+import os
 from pathlib import Path
 import re
 from threading import Event, Lock
@@ -149,7 +150,6 @@ def term_vector(text):
 
 def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, legacy_archive=None):
     import atexit
-    import os
 
     from portal.episodic_memory import ENCODING_POLICY, ENCODING_SCHEMA, EpisodicMemoryService
     from qwen_omni_adapters.idle_power import DEFAULT_BATTERY_STATE, IdlePowerBudget, battery_facts
@@ -240,6 +240,9 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
         last = read_json(state / "voice-activity.json", {})
         since = time.monotonic() - last.get("since", time.monotonic())
         idle_seconds = read_preferences(root).get("idle_seconds", 60)
+        if os.environ.get("PHOSPHOR_TEST_MODEL_FLOOR") == "phosphor" and os.environ.get("PHOSPHOR_UNIFIED_MEMORY") == "1":
+            # Keep the newly warmed 9B response cache available during a conversation.
+            idle_seconds = max(idle_seconds, 180)
         return last.get("phase") == "listening" and since >= idle_seconds
 
     native_learning_pause = Event()
@@ -283,6 +286,9 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
                    "chat_template_kwargs": {"enable_thinking": False},
                    "response_format": {"type": "json_schema", "json_schema": {
                        "name": "episodic_memory_encoding", "strict": True, "schema": compact_encoding_schema(ENCODING_SCHEMA)}}}
+        if os.environ.get("PHOSPHOR_TEST_MODEL_FLOOR") == "phosphor":
+            # Never evict the long-lived voice prefix for memory encoding.
+            payload["id_slot"] = 1
         async def request():
             # The read timeout measures time without streamed data. An active
             # encoding can take longer than a fixed wall limit on a slower

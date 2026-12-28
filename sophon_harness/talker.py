@@ -102,6 +102,19 @@ def release_idle_cuda_cache(empty_cache):
     return release
 
 
+def enable_single_session_graphs(engine, graphs):
+    """Capture only active shapes on Jetson, avoiding the batched warmup."""
+    original = engine.Core.__init__
+
+    def initialize(core):
+        original(core)
+        core.adg = graphs.GraphFn(lambda x: core.m2(x)[1], buckets=(1,), max_graphs=6)
+        core.hg = graphs.HiftGraph(core.hift, max_b=1)
+        print("Phosphor single-slot graphs enabled", flush=True)
+
+    engine.Core.__init__ = initialize
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True, help="Pinned Sophon Realtime source")
@@ -140,6 +153,8 @@ def main() -> None:
     # A desktop Talker shares VRAM with the backplane. The default 16-slot
     # warmup can exhaust a 16 GiB device before microphone capture starts.
     unified_memory = args.orin or args.unified_memory
+    optimize_native = (unified_memory and os.environ.get("PHOSPHOR_TEST_MODEL_FLOOR") == "phosphor"
+                       and os.environ.get("PHOSPHOR_MEMORY_RECOVERY") != "1")
     if unified_memory or memory_budget <= 16 * 1024**3:
         single_session = {
             "S220_SLOTS": "1", "S220_PREP_WARM": "0", "S220_KVC_WARM": "0", "S220_AD_GRAPH": "0",
@@ -156,6 +171,13 @@ def main() -> None:
                 os.environ.setdefault(key, value)
     provide_triton_when_absent()
     sys.path.insert(0, str(source))
+    if optimize_native:
+        os.environ.update(S220_AHEAD="0", S220_E2B_ALL="1", S220_START_TOK="3")
+        sys.path.insert(0, str(entry.parent))
+        import engine220
+        import graphs220
+
+        enable_single_session_graphs(engine220, graphs220)
     run_app = web.run_app
     ready = None
 

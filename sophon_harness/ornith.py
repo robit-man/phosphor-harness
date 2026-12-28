@@ -877,7 +877,8 @@ class OrnithBackplane:
         # large request reaches the backplane, with exact rejection recovery
         # below for multimodal/tokenization cases the estimate cannot predict.
         if self.context_window:
-            budget = self.context_window - max_tokens - 256
+            reserved = 768 if timing_stage == "native_acoustic_prefix_warmup" else max_tokens
+            budget = self.context_window - reserved - 256
             estimated = estimated_prompt_tokens(messages, full_tools)
             exact = (self._exact_text_prompt_tokens(messages, options)
                      if full_tools and estimated > budget else None)
@@ -904,6 +905,12 @@ class OrnithBackplane:
                                  for message in messages],
                     "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "cache_prompt": True, **options,
                 }
+                if os.environ.get("PHOSPHOR_TEST_MODEL_FLOOR") == "phosphor":
+                    # Native speech owns slot zero. Auxiliary completions
+                    # can replace the floor's short context on slot one.
+                    payload["id_slot"] = 0 if timing_stage in {
+                        "speculative_native_turn", "native_acoustic_prefix_warmup",
+                    } else 1
                 if diagnostics is not None:
                     diagnostics(tools=[tool["function"]["name"] for tool in payload.get("tools", ())],
                                 tool_choice=payload.get("tool_choice"), streaming=progress is not None,
@@ -944,6 +951,7 @@ class OrnithBackplane:
                         if response is not None and response.is_success:
                             if first_content_ns := response.extensions.get("first_content_ns"):
                                 fields["first_content_ns"] = first_content_ns
+                                fields["first_content_s"] = round(first_content_ns / 1e9 - started, 4)
                             with suppress(ValueError, TypeError, AttributeError):
                                 body = response.json()
                                 usage = body.get("usage", {})
@@ -1515,7 +1523,7 @@ class OrnithBackplane:
         content = [_audio_part(pcm), {"type": "text", "text": text}]
         response = self.client.post("/v1/chat/completions", json={
             "model": self.model, "messages": [{"role": "user", "content": content}],
-            "max_tokens": 1, "temperature": 0, "logprobs": True, "top_logprobs": 20,
+            "id_slot": 1, "max_tokens": 1, "temperature": 0, "logprobs": True, "top_logprobs": 20,
             "chat_template_kwargs": {"enable_thinking": False},
         }, timeout=8)
         response.raise_for_status()
@@ -1775,7 +1783,11 @@ class OrnithBackplane:
         try:
             if native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
                     "stream-evidence", "stream-private-evidence", "stream-private"}:
+                start_recognition = time.monotonic()
                 recognized = recognition.result(timeout=8)
+                if self._timing.get() is not None:
+                    self._timing.get()(phase="end", stage="independent_recognition", elapsed_s=round(time.monotonic()-start_recognition,3),
+                                       character_count=len(recognized or ""), thinking_enabled=False)
                 if cancelled.is_set() or not recognized:
                     return
                 # An independent observation can disambiguate lexical content

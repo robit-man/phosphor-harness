@@ -93,6 +93,14 @@ def test_jetson_uses_bounded_partial_offload_when_full_gpu_misses():
     assert not jetson_plans(6000 * MIB, model, requested=4096)
 
 
+def test_jetson_can_keep_the_output_and_projector_on_gpu_with_mapped_embeddings():
+    model = ModelMemory(6934 * MIB, 1565 * MIB, 17408, 262144, 50 * MIB, 32, 138 * MIB, 545 * MIB)
+    assert jetson_plans(12800 * MIB, model, 16384, prefer_mapped=True)[0] == (16384, "gpu")
+    assert jetson_plans(11400 * MIB, model, 16384, prefer_mapped=True)[0] == (16384, "gpu-mapped")
+    assert not any(p == "gpu-mapped" for _, p in jetson_plans(10800 * MIB, model, 16384, prefer_mapped=True))
+    assert not any(p == "gpu-mapped" for _, p in jetson_plans(11400 * MIB, model, 16384))
+
+
 def test_cuda_build_scales_to_current_host_memory():
     assert compile_jobs(4_600 * MIB, 4) == 0
     assert compile_jobs(4_608 * MIB, 4) == 1

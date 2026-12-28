@@ -23,7 +23,7 @@ if [[ "$weights" == "$root/weights" && -f "$weights/.hub-components.json" ]]; th
     if [[ "$graft" == native ]]; then
         export PHOSPHOR_TEST_MODEL_FLOOR="$selected" PHOSPHOR_NATIVE_DUPLEX_TIMING=1
         if [[ "$selected" == phosphor ]]; then
-            export PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE=native PHOSPHOR_SPECULATIVE_REPLY_ADMISSION=stream-private-direct
+            export PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE=native PHOSPHOR_SPECULATIVE_REPLY_ADMISSION=stream-private-evidence
             export PHOSPHOR_TEST_THINKER_SLOTS=2
         fi
         printf 'Phosphor native duplex graft active for %s\n' "$selected"
@@ -173,6 +173,13 @@ PYTHONPATH="$sources/fine_tuning_suite:$PYTHONPATH" start "$talker_python" -m so
     --source "$sources/sophon_realtime" --speech-weights "$weights/speech" --voice-state "$state" "${jetson_args[@]}"
 talker_pid=${pids[-1]}
 ready http://127.0.0.1:18213/health "$talker_pid"
+# Reuse the existing advertised n-gram profile on native Jetson when
+# the installer picked the default. Respect explicit operator profiles.
+if [[ ${#jetson_args[@]} -gt 0 && ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor &&
+      ${PHOSPHOR_MEMORY_RECOVERY:-0} != 1 && ${performance_profile_explicit:-no} == no &&
+      "$requested_performance" == balanced ]]; then
+    effective_performance=accelerated
+fi
 server_help=
 profile_hardware=()
 if [[ "$effective_performance" != balanced ]]; then
@@ -200,6 +207,14 @@ elif [[ -n ${PHOSPHOR_RECOVERY_MAX_CONTEXT:-} ]]; then
 fi
 if (( ${#jetson_args[@]} )); then
     memory_args_plan=(--unified-memory --plan-costs)
+    if [[ ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor && ${PHOSPHOR_MEMORY_RECOVERY:-0} != 1 ]]; then
+        memory_args_plan+=(--prefer-gpu)
+        if [[ "$automatic_context" == yes && ${#context_args[@]} == 0 ]]; then
+            # Two 8192-token slots at startup. The existing idle headroom
+            # watchdog can expand the context after observed turns.
+            context_args=(--max-context 16384)
+        fi
+    fi
 else
     memory_args_plan=(--gpu "${CUDA_VISIBLE_DEVICES:-$gpu}")
     if [[ "$effective_performance" != balanced ]]; then
@@ -230,6 +245,9 @@ for plan in "${plans[@]}"; do
         host-kv) placement_args+=(--no-kv-offload) ;;
         fit-kv) placement_args=(--gpu-layers auto --fit on --fit-target 1536 --flash-attn on) ;;
         fit) placement_args=(--gpu-layers auto --fit on --fit-target 1536 --no-kv-offload --flash-attn on) ;;
+        gpu-mapped)
+            placement_args+=(--load-mode mmap --no-repack --no-warmup)
+            ;;
         hybrid-*)
             device_args=(--device CUDA0 --no-mmproj-offload)
             placement_args=(--gpu-layers "${placement#hybrid-}" --fit off --load-mode mmap --no-repack --no-warmup --flash-attn on)
@@ -242,10 +260,20 @@ for plan in "${plans[@]}"; do
             launcher=(env PHOSPHOR_MMAP_CPU_PROJECTOR=1 "$llama")
             ;;
     esac
+    interactive_gpu=no
+    if (( ${#jetson_args[@]} )); then
+        export GGML_CUDA_DISABLE_GRAPHS=1
+    fi
+    if [[ ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor && ${#jetson_args[@]} -gt 0 &&
+          ${PHOSPHOR_MEMORY_RECOVERY:-0} != 1 && "$placement" == gpu* ]]; then
+        interactive_gpu=yes
+        unset GGML_CUDA_DISABLE_GRAPHS
+        printf 'Native CUDA graph capture enabled on resident GPU placement.\n'
+    fi
     printf 'Phosphor memory plan: %s tokens, placement %s\n' "$context" "$placement"
     sleep_args=()
     export PHOSPHOR_NEURAL_IDLE_SLEEP_SECONDS=0
-    if (( ${#jetson_args[@]} && ${#memory_args[@]} )) && [[ -f "$root/neural-commits-runtime.json" ]] &&
+    if [[ "$interactive_gpu" == no ]] && (( ${#jetson_args[@]} && ${#memory_args[@]} )) && [[ -f "$root/neural-commits-runtime.json" ]] &&
             "$voice_python" -c 'import sys; from pathlib import Path; from sophon_harness.preferences import read_preferences; p=read_preferences(Path(sys.argv[1])); sys.exit(0 if p.get("neural_memory", p.get("memory", False)) else 1)' "$root"; then
         if sleep_seconds=$("$voice_python" "$memory_tool" "${model_args[@]}" \
                 --context "$context" --neural-sleep-placement "$placement") &&
@@ -257,13 +285,16 @@ for plan in "${plans[@]}"; do
             fi
         fi
     fi
+    if [[ "$interactive_gpu" == yes ]]; then
+        printf 'Keeping the 9B voice backplane resident while listening. Idle memory work checks headroom.\n'
+    fi
     if [[ -n ${PHOSPHOR_CONTEXT_ATTEMPT_FILE:-} ]]; then
         printf '%s\n' "$context" > "$PHOSPHOR_CONTEXT_ATTEMPT_FILE"
     fi
     profile_args=()
     if [[ "$effective_performance" != balanced ]]; then
         if profile_lines=$(printf '%s\n' "$server_help" | "$voice_python" "$performance_tool" \
-                --profile "$effective_performance" --placement "$placement" "${profile_hardware[@]}"); then
+                --profile "$effective_performance" --placement "${placement%-mapped}" "${profile_hardware[@]}"); then
             if [[ -n "$profile_lines" ]]; then mapfile -t profile_args <<< "$profile_lines"; fi
         else
             printf 'Phosphor performance profile selection failed; keeping the balanced flags.\n' >&2
@@ -340,6 +371,10 @@ export PHOSPHOR_FAST_ACOUSTIC_ADMISSION=1
 # On constrained discrete GPUs, keep the initial typed menu compact. The
 # model can discover all other available interfaces through tool_search.
 export PHOSPHOR_TOOL_SCHEMA_BUDGET=0
+if [[ "$interactive_gpu" == yes ]]; then
+    export PHOSPHOR_TOOL_SCHEMA_BUDGET=2048
+    export PHOSPHOR_STREAMING_PLAYBACK=1
+fi
 if (( ${#jetson_args[@]} == 0 && context <= 32768 )) && [[ "$effective_performance" != balanced ]]; then
     export PHOSPHOR_TOOL_SCHEMA_BUDGET=4096
 fi

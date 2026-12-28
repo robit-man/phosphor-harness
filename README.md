@@ -55,7 +55,7 @@ package). Retain any existing manual install overrides:
 ./quickstart.sh --manual --performance-profile accelerated --context auto
 ```
 
-- `balanced`: capacity-first context planning. Default on unified memory and discrete GPUs with at least 36 GiB.
+- `balanced`: capacity-first context planning. Default on discrete GPUs with at least 36 GiB and on unified-memory systems outside the native Phosphor 9B path.
 - `auto` is the default on smaller discrete GPUs; an explicit profile selection persists across updates.
 - `auto`: on discrete NVIDIA GPUs, prefer fully resident GPU contexts over
   larger CPU-KV placements; test fitted placement with GPU KV allowed before
@@ -80,9 +80,8 @@ the pinned llama.cpp and its existing media, schema, and CPU-projector patches
 are preserved. Unsupported optional flags are omitted. If optional flags cause
 a startup failure, the same memory placement is retried without those flags;
 existing host-KV/CPU placement fallback remains. Recovery after host memory
-pressure uses the balanced policy. Orin keeps the existing CUDA graph guard,
-unified-memory preflight and CPU-mapped fallback; it does not force eager tensor
-residency. The effective context is still read from the running server. Auto
+pressure uses the balanced policy. Jetson checks shared memory before loading,
+after loading and on each turn. The effective context comes from the running server. Auto
 context retains the existing tiered planner; an explicit `--context` may
 request up to 1,048,576 tokens only when supported by model metadata and
 available memory. A smaller resident window can be preferred over a larger
@@ -145,7 +144,11 @@ first PCM, interruptions, native tools, audio/camera comprehension, and Talker
 playback. Test both original and accelerated paths on the exact devices.
 Do not enable these experimental profiles fleet-wide before those checks pass.
 
-On Jetson, the service sizes its context using the available unified memory after the Talker loads. When the full GPU placement exceeds the budget, Phosphor can offload a subset of language blocks and map the remaining weights and projector from disk. The journal reports the number of offloaded blocks in the placement name. If acceleration cannot start, the CPU backplane can map the verified language, image and audio weights directly from disk. The mapped path keeps all input modalities and may take longer to answer. The Sophon Talker still requires a working CUDA runtime.
+On Jetson, native Phosphor 9B uses the accelerated profile by default when the operator has not explicitly selected a profile. It starts automatic context at up to 16,384 total tokens across two inference slots. Sustained headroom allows growth. One slot retains the native speech prompt. The second answers the acoustic floor question and handles auxiliary inference, including memory consolidation. Both slots use the same verified 9B weights. The resident path keeps the backplane loaded while listening. Memory consolidation waits for at least three minutes idle, and native CPU learning requires adequate headroom.
+
+When the model and projector fit on CUDA, the harness uses the original Talker with single-session graphs, warms the selected voice privately and streams approved speech with short playback buffers. The independent CPU recognizer supplies tentative lexical evidence alongside the original acoustic input. The model still selects speech and tools. The initial tool menu uses a compact schema budget and retains typed discovery. A short recording can be sent to the private recorded-input socket in a single datagram with the `PCMF` header, the zero-based last voiced frame as an unsigned little-endian 32-bit integer and up to 131,064 bytes of contiguous PCM16 audio in complete 20 ms frames. The capture loop clocks each frame at the microphone cadence. The timing log records the last voiced frame and full frame count.
+
+The service sizes its context using the available unified memory after the Talker loads. A `gpu-mapped` plan keeps the input embedding file-backed while moving the output matrix, language blocks and projector to CUDA. When the full GPU placement exceeds the budget, Phosphor can offload a subset of language blocks and map the remaining weights and projector from disk. The journal reports the number of offloaded blocks in the placement name. If acceleration cannot start, the CPU backplane can map the verified language, image and audio weights directly from disk. The mapped path keeps all input modalities and may take longer to answer. The Sophon Talker still requires a working CUDA runtime.
 
 Supply explicit settings with `--manual`. For example:
 

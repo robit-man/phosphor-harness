@@ -37,6 +37,7 @@ class ModelMemory:
     recurrent: int = 0
     blocks: int = 0
     max_block_bytes: int = 0
+    mapped_input_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -389,14 +390,21 @@ def read_model_memory(model, projector, gguf_path):
     # The last N transformer blocks are offloaded. Keep an upper bound
     # across blocks because attention and recurrent layers differ in size.
     sizes = [0] * layers
+    mapped_input_bytes = 0
+    has_output_weight = False
     for tensor in getattr(reader, "tensors", ()):
+        if tensor.name == "token_embd.weight":
+            mapped_input_bytes = tensor.n_bytes
+        elif tensor.name == "output.weight":
+            has_output_weight = True
         prefix, _, name = tensor.name.partition(".")
         block = name.partition(".")[0]
         if prefix == "blk" and block.isdecimal() and int(block) < layers:
             sizes[int(block)] += tensor.n_bytes
     return ModelMemory(model.stat().st_size + projector.stat().st_size, projector.stat().st_size,
                        kv_per_token, number("context_length"), recurrent, layers,
-                       max(sizes) if all(sizes) else 0)
+                       max(sizes) if all(sizes) else 0,
+                       mapped_input_bytes if has_output_weight else 0)
 
 
 def desktop_plans(host_free, gpu_free, model, requested=None, *, prefer_gpu=False):
@@ -435,7 +443,15 @@ def unified_backplane_bytes(model, tokens, placement):
     # The CPU path uses FP16 values and Q8 keys. Budget both as FP16.
     weights = model.weights
     multiplier = 1
-    if placement == "cpu-mmap":
+    overhead = UNIFIED_LOAD_OVERHEAD
+    if placement == "gpu-mapped":
+        # Keep the input lookup file-backed. The output matrix is independent
+        # and resident on the GPU with the blocks and multimodal projector.
+        weights -= model.mapped_input_bytes
+        # This path uses mmap, no repack and no warmup. The supervisor still
+        # measures actual headroom after startup and on each turn.
+        overhead = 768 * MIB
+    elif placement == "cpu-mmap":
         weights = model.projector + max(2_048 * MIB, (model.weights - model.projector) // 2)
         multiplier = 2
     elif placement.startswith("hybrid-"):
@@ -443,16 +459,20 @@ def unified_backplane_bytes(model, tokens, placement):
         # tensors are mapped from disk, with a working set for both.
         gpu_bytes = int(placement.split("-")[1]) * model.max_block_bytes
         weights = gpu_bytes + max(2_048 * MIB, (model.weights - gpu_bytes) // 2)
-    return (weights + UNIFIED_LOAD_OVERHEAD + tokens * model.kv_per_token * multiplier
+    return (weights + overhead + tokens * model.kv_per_token * multiplier
             + model.recurrent * (1 + UNIFIED_CHECKPOINTS))
 
 
-def jetson_plans(host_free, model, requested=None):
+def jetson_plans(host_free, model, requested=None, *, prefer_mapped=False):
     """Shortlist placements. Actual headroom is checked again after loading."""
     budget = max(0, host_free - UNIFIED_MINIMUM)
     contexts = [tokens for tokens in ((requested,) if requested else CONTEXT_TIERS)
                 if tokens <= model.training_context]
     plans = [(tokens, "gpu") for tokens in contexts if unified_backplane_bytes(model, tokens, "gpu") <= budget]
+    if prefer_mapped and model.mapped_input_bytes and model.max_block_bytes:
+        for tokens in contexts:
+            if unified_backplane_bytes(model, tokens, "gpu-mapped") <= budget:
+                plans.append((tokens, "gpu-mapped"))
     if model.max_block_bytes:
         for tokens in contexts:
             for blocks in range(model.blocks - 1, 0, -1):
@@ -526,7 +546,7 @@ def main():
     if args.describe_model:
         model = read_model_memory(args.model, args.projector, args.gguf_path)
         print(model.weights, model.projector, model.kv_per_token, model.training_context, model.recurrent,
-              model.blocks, model.max_block_bytes)
+              model.blocks, model.max_block_bytes, model.mapped_input_bytes)
         return
     if args.watch_supervisor is not None:
         if args.grow_context is None:
@@ -591,7 +611,7 @@ def main():
     try:
         if args.unified_memory:
             gpu_free = None
-            plans = jetson_plans(host_free, model, args.context)
+            plans = jetson_plans(host_free, model, args.context, prefer_mapped=args.prefer_gpu)
         else:
             gpu_free = free_gpu_bytes(args.gpu)
             plans = desktop_plans(host_free, gpu_free, model, args.context, prefer_gpu=args.prefer_gpu)

@@ -156,12 +156,15 @@ class DuplexVoice:
         self.interrupt_replies = profile.get("interrupt_replies", True)
         self.turn = None
         self.pending_audio = bytearray()
-        default_buffer = 200 if os.environ.get("PHOSPHOR_TEST_MODEL_FLOOR") == "phosphor" else 900
+        native_floor = os.environ.get("PHOSPHOR_TEST_MODEL_FLOOR") == "phosphor"
+        default_buffer = 200 if native_floor else 900
         prebuffer_ms = profile.get("playback_prebuffer_ms", default_buffer)
         if type(prebuffer_ms) is not int or not 0 <= prebuffer_ms <= 2_000:
             raise ValueError("playback_prebuffer_ms must be an integer between 0 and 2000")
         self.prebuffer_bytes = prebuffer_ms * PLAYBACK_BYTES_PER_SECOND // 1_000
         self.adaptive_playback = os.environ.get("PHOSPHOR_UNIFIED_MEMORY") == "1" and prebuffer_ms > 0
+        self.stream_native_speech = (self.adaptive_playback and native_floor
+                                     and os.environ.get("PHOSPHOR_STREAMING_PLAYBACK") == "1")
         reasoning_ms = profile.get("reasoning_prebuffer_ms", 1_200)
         if type(reasoning_ms) is not int or not 0 <= reasoning_ms <= 2_000:
             raise ValueError("reasoning_prebuffer_ms must be an integer between 0 and 2000")
@@ -743,6 +746,12 @@ class DuplexVoice:
             return True
         if len(self.pending_audio) < self.prebuffer_bytes:
             return False
+        if self.stream_native_speech:
+            # Buffer the first two Talker blocks and refill as soon as another
+            # block is ready. Waiting for the complete segment here can leave
+            # a long silence even though the decoder is already producing PCM.
+            lead_ms = 320 if turn.first_pcm else 480
+            return len(self.pending_audio) >= lead_ms * PLAYBACK_BYTES_PER_SECOND // 1000
         if not self.adaptive_playback or len(self.pending_audio) >= MAX_PLAYBACK_LEAD_BYTES:
             return True
         # A fixed startup buffer drains repeatedly when synthesis is slower
@@ -859,6 +868,9 @@ def _capture_stream(source, channels, channel, loop, verify_route, ready, replay
         try:
             size = INPUT_FRAME_BYTES * channels
             seq, pending = 0, bytearray()
+            fixture = None
+            fixture_index = 0
+            last_voiced = -1
             fd = capture.stdout.fileno()
             last_capture = time.monotonic()
             check_at = last_capture + 0.25
@@ -883,10 +895,29 @@ def _capture_stream(source, channels, channel, loop, verify_route, ready, replay
                             # packets. Ambient microphone speech must not enter
                             # a frozen replay or contaminate its retained history.
                             pcm = bytes(INPUT_FRAME_BYTES)
-                            with suppress(BlockingIOError):
-                                fixture = replay.recv(INPUT_FRAME_BYTES + 1)
-                                if len(fixture) == INPUT_FRAME_BYTES:
-                                    pcm = fixture
+                            if fixture is None:
+                                with suppress(BlockingIOError):
+                                    packet = replay.recv(131073)
+                                    if len(packet) == INPUT_FRAME_BYTES:
+                                        pcm = packet
+                                    elif packet.startswith(b"PCMF") and 8 < len(packet) <= 131072:
+                                        # An entire short recording can be clocked on the
+                                        # capture stream, without inter-packet silence.
+                                        frames, trailing = divmod(len(packet) - 8, INPUT_FRAME_BYTES)
+                                        voiced = int.from_bytes(packet[4:8], "little")
+                                        if not trailing and voiced < frames:
+                                            fixture = memoryview(packet)[8:]
+                                            fixture_index = 0
+                                            last_voiced = voiced
+                            if fixture is not None:
+                                offset = fixture_index * INPUT_FRAME_BYTES
+                                pcm = bytes(fixture[offset:offset + INPUT_FRAME_BYTES])
+                                if fixture_index == last_voiced:
+                                    loop.log(event="fixture_last_voice", seq=seq, capture_clock_s=time.monotonic())
+                                fixture_index += 1
+                                if fixture_index * INPUT_FRAME_BYTES == len(fixture):
+                                    loop.log(event="fixture_end", seq=seq, frame_count=fixture_index)
+                                    fixture = None
                         if seq == 0:
                             ready()
                         loop.feed(seq, pcm)
@@ -945,6 +976,13 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
 
                     try:
                         loop.warm_native_prefix()
+                        if loop.stream_native_speech:
+                            # Exercise the selected voice and single-session graphs privately.
+                            started = time.monotonic()
+                            pcm_bytes = sum(len(frame) for frame in runtime.speech.frames(
+                                "This is a voice and sound check.", profile["language"]))
+                            log(event="voice_synthesis_warmup", received_pcm_bytes=pcm_bytes,
+                                elapsed_s=round(time.monotonic() - started, 3))
                         _capture_stream(microphone, capture_channels, capture_channel, loop,
                                         verify_route, listening, replay)
                     finally:
