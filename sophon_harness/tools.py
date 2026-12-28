@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date
+from functools import partial
 import hashlib
 import json
 import time
@@ -24,6 +26,7 @@ from .speak_thinking import SPEAK_THINKING_TOOL, TOOL_NAME as THINKING_TOOL
 from .news import NEWS_TOOL, get_headlines
 from .portal_server import read_token
 from .regex_tools import REGEX_BUILD_TOOL, REGEX_EXAMPLE_TOOL, REGEX_FIELDS_TOOL, build_regex, infer_workspace_field_regex, read_regex_example
+from .read_policy import select_read
 from .wifi import WIFI_SCAN_TOOL, wifi_observation
 from .computer import COMPUTER_TOOL, display_available, run_computer
 from .workspace_zip import MAX_MEMBERS
@@ -370,11 +373,13 @@ class PortalTools:
             trust_env=False, transport=transport,
         )
         self._definitions = self._discover()
+        self.context_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="phosphor-context")
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
+        self.context_workers.shutdown(wait=False, cancel_futures=True)
         self.client.close()
         if self.perception is not None:
             self.perception.close()
@@ -490,7 +495,6 @@ class PortalTools:
                 except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError):
                     pass
         try:
-            from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=1) as capture:
                 pending_faces = capture.submit(observe_faces)
                 if pcm:
@@ -617,6 +621,88 @@ class PortalTools:
 
     def memory_status(self) -> dict:
         return self._request("GET", "/api/harness/memory", timeout=4)
+
+    def recall_for_speech(self, transcript):
+        return self._request("POST", "/api/harness/memory/context",
+                             json={"transcript": transcript[:500]}, timeout=0.12)["evidence"]
+
+    def first_reply_context(self, transcript, *, media, definitions, memory, cancelled, commit, observe):
+        """Overlap evidence reads and bound their cost to the first speech request."""
+        if cancelled.is_set():
+            return {}
+        started = time.monotonic()
+        pending = {}
+        if memory:
+            pending["history"] = self.context_workers.submit(self.recall_for_speech, transcript)
+        if media.learned_lookup is not None:
+            pending["learned"] = self.context_workers.submit(media.learned_lookup, transcript)
+            media.learned_lookup = None
+
+        offered = {item["function"]["name"]: item["function"] for item in definitions}
+        name = select_read(transcript, offered)
+        if name in {"get_current_time", "get_system_snapshot"} and commit is not None:
+            # Only local, argument-free observations. Never dispatch a speculative
+            # action, or let a predicted name bypass the registered tool schema.
+            from jsonschema import Draft202012Validator
+            from training_suite.models.native_turn import NativeToolCall
+
+            if (Draft202012Validator(offered[name]["parameters"]).is_valid({})
+                    and commit() and not cancelled.is_set()):
+                call = NativeToolCall(uuid4().hex, name, {})
+                pending["observation"] = self.context_workers.submit(self.dispatch, call, cancelled)
+        # Desktop snapshots include a GPU query. Give that read a little more
+        # time, but never wait for the full tool timeout on the speech path.
+        budget = 0.25 if "observation" in pending and name == "get_system_snapshot" else 0.12
+        ready, late = wait(pending.values(), timeout=budget)
+        for future in late:
+            future.cancel()
+        evidence = {}
+        failures = 0
+        for key, future in pending.items():
+            if future not in ready or cancelled.is_set():
+                continue
+            try:
+                result = future.result()
+            except (httpx.HTTPError, KeyError, OSError, RuntimeError, ValueError):
+                failures += 1
+                continue
+            if key == "observation":
+                if result.status != "ok":
+                    failures += 1
+                    continue
+                data = self._first_read_fields(name, result.data)
+                if data:
+                    media.first_observation = result
+                    evidence[key] = {"tool": name, "data": data}
+            elif result:
+                evidence[key] = result
+                if key == "learned":
+                    media.learned_evidence = result
+        if observe is not None:
+            observe(event="memory_first_reply_context", elapsed_ms=round((time.monotonic() - started) * 1000, 2),
+                    status="cancelled" if cancelled.is_set() else "partial" if late or failures else "ok",
+                    timeout_count=len(late), error_count=failures,
+                    source_event_ids=[item["event_id"] for item in evidence.get("history", ())],
+                    facts=len(evidence.get("learned", ())), name=evidence.get("observation", {}).get("tool"))
+        return {} if cancelled.is_set() else evidence
+
+    @staticmethod
+    def _first_read_fields(name, result):
+        """Use only actual initial observations. Leave the complete receipt to native tools."""
+        if name == "get_current_time":
+            return {key: result[key] for key in ("time", "timezone", "weekday") if key in result}
+        data = {key: result[key] for key in ("platform", "memory") if key in result}
+        cpu = result.get("cpu", {})
+        if cpu:
+            data["cpu"] = {key: cpu[key] for key in ("model", "logical_cpus", "load_1m_percent_of_logical_capacity")
+                           if key in cpu}
+        battery = result.get("battery", {})
+        if battery.get("available"):
+            data["battery"] = {key: battery[key] for key in ("percentage", "external") if key in battery}
+        if result.get("gpus"):
+            data["gpus"] = [{key: gpu[key] for key in ("name", "utilization_percent") if key in gpu}
+                            for gpu in result["gpus"][:1]]
+        return data if len(json.dumps(data)) <= 900 else {}
 
     def thinking_status(self) -> bool:
         return self._request("GET", "/api/harness/speak-thinking", timeout=4).get("enabled") is True
@@ -985,6 +1071,7 @@ class PortalTools:
         options.setdefault("conversation_disposition", options.get("media") is not None)
         tool_observer = options.pop("tool_observer", None)
         resource_future = options.pop("resource_future", None)
+        automatic_context = options.pop("automatic_context", False)
         observe = getattr(runtime.backplane, "observe_camera", None)
         media = options.get("media")
         cancelled = options.get("cancelled")
@@ -1017,6 +1104,12 @@ class PortalTools:
                 media.learned_lookup = neural.recall
             elif reference:
                 media.learned_evidence = neural.recall(getattr(media, "transcript_evidence", ""))
+        if automatic_context and hasattr(media, "first_context") and cancelled is not None:
+            media.first_context = partial(
+                self.first_reply_context, media=media, definitions=definitions,
+                memory=bool(resources.get("episodic_memory")), cancelled=cancelled,
+                commit=options.get("await_commit"), observe=tool_observer,
+            )
         if "get_identity_context" in names and media is not None:
             def observe_identity(pcm, cancel):
                 return self._observe_perception(pcm, bool(resources.get("camera")), cancel)
@@ -1059,6 +1152,16 @@ class PortalTools:
 
         def invoke_dispatch(call, cancelled):
             request = getattr(media, "user_text", None) or messages[-1].get("content", "")
+            observed = getattr(media, "first_observation", None)
+            if observed is not None:
+                # A new action or a second read needs fresh evidence. Reuse the
+                # complete receipt once, for an identical first native call only.
+                media.first_observation = None
+                if (not cancelled.is_set() and call.name == observed.call.name
+                        and call.arguments == observed.call.arguments):
+                    if tool_observer is not None:
+                        tool_observer(event="tool_observation_reused", name=call.name, call_id=call.id)
+                    return NativeToolResult(call, observed.status, observed.data)
             if call.name in {"get_identity_context", "remember_person"}:
                 from .runtime_observatory import publish_runtime_event
                 observation = getattr(media, "perception_observation", None)

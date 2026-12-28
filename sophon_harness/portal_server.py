@@ -246,6 +246,7 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
                         "/api/harness/attachments", "/api/harness/location", "/api/harness/camera",
                         "/api/harness/camera-capability", "/api/harness/resources",
                         "/api/harness/terminal-password", "/api/harness/memory", "/api/harness/memory/recall",
+                        "/api/harness/memory/context",
                         "/api/harness/speak-thinking", "/api/harness/voices"} and not path.startswith(
             ("/api/tools/", "/api/mcp/servers", "/api/files/")
         ):
@@ -353,6 +354,21 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         if len(query) > 500:
             abort(400)
         return jsonify(memory.search(owner, query, limit=6))
+
+    @app.post("/api/harness/memory/context")
+    def first_reply_memory():
+        from .voice_recall import recall_for_speech
+
+        require_voice_session()
+        if not request.content_length or request.content_length > 4096:
+            abort(400)
+        data = request.get_json(silent=True)
+        if (not isinstance(data, dict) or not isinstance(data.get("transcript"), str)
+                or not 0 < len(data["transcript"].strip()) <= 500):
+            abort(400)
+        # Keep the transcript out of request URLs and access logs.
+        evidence = recall_for_speech(memory, owner, data["transcript"]) if memory is not None else []
+        return jsonify({"evidence": evidence})
 
     @app.post("/api/harness/memory")
     def remember_voice_turn():

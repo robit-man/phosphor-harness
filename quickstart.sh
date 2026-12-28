@@ -324,6 +324,7 @@ runtime_version=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1
 code=$root/releases/$runtime_version
 mkdir -p "$code/sophon_harness" "$code/scripts" "$state"
 cp "$here"/sophon_harness/*.py "$here/sophon_harness/observatory-icon.png" "$code/sophon_harness/"
+cp "$here/sophon_harness/read_policy.json" "$code/sophon_harness/"
 mkdir -p "$code/sophon_harness/voice_presets"
 cp "$here"/sophon_harness/voice_presets/*.safetensors "$code/sophon_harness/voice_presets/"
 cp "$here/scripts/supervise_service.sh" "$here/scripts/run_service.sh" "$here/scripts/context_size.py" "$here/scripts/performance_profile.py" "$here/scripts/benchmark_backplane.py" "$here/scripts/run_prism_backend.py" "$here/scripts/prism_acoustic_reference.py" \

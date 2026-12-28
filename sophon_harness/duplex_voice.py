@@ -273,6 +273,8 @@ class DuplexVoice:
                     native_options["resource_future"] = turn.resource_future
                 if isinstance(self.runtime.backplane, OrnithBackplane):
                     native_options["tool_observer"] = lambda **fields: self.log(generation=turn.generation, **fields)
+                    # A replay must never receive unrelated real conversation history.
+                    native_options["automatic_context"] = not self.profile.get("live_validation_audio", False)
                 for event in self.tools.run_committed_turn(
                     self.runtime, [*messages[:-1], user], media=model_audio, cancelled=cancelled,
                     await_commit=await_addressed_commit, max_new_tokens=self.profile["max_new_tokens"],
