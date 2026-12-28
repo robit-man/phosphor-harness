@@ -32,7 +32,11 @@ fi
 if [[ "$selected" == prism ]]; then
     export PHOSPHOR_DUPLEX_COMPONENT="$weights/voice-components/Phosphor-Prism/speech/duplex-turn"
     "$voice_python" -m sophon_harness.control start-managed-prism "$root"
-    export PYTHONPATH="$sources/prism_client:$PYTHONPATH"
+    if [[ ${PHOSPHOR_TEST_MODEL_FLOOR:-} == prism ]]; then
+        export PYTHONPATH="$sources/fine_tuning_suite:$PYTHONPATH"
+    else
+        export PYTHONPATH="$sources/prism_client:$PYTHONPATH"
+    fi
     exec "$voice_python" -m sophon_harness.prism --root "$root" \
         --vad "$sources/sophon_realtime/e2e/config/silero_vad.onnx" \
         --ready "$state/voice.ready" --source "$microphone" --sink "$speaker"
