@@ -377,6 +377,11 @@ export PHOSPHOR_TOOL_SCHEMA_BUDGET=0
 if [[ "$interactive_gpu" == yes ]]; then
     export PHOSPHOR_TOOL_SCHEMA_BUDGET=2048
     export PHOSPHOR_STREAMING_PLAYBACK=1
+    if (( context <= 4096 )); then
+        # Keep independent recognition and echo checks in parallel with
+        # the native speech request on the smallest two-slot deployment.
+        export PHOSPHOR_SPECULATIVE_REPLY_ADMISSION=stream-private-direct
+    fi
 fi
 if (( ${#jetson_args[@]} == 0 && context <= 32768 )) && [[ "$effective_performance" != balanced ]]; then
     export PHOSPHOR_TOOL_SCHEMA_BUDGET=4096

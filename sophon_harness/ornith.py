@@ -877,8 +877,21 @@ class OrnithBackplane:
         # large request reaches the backplane, with exact rejection recovery
         # below for multimodal/tokenization cases the estimate cannot predict.
         if self.context_window:
+            native_speech = timing_stage in {"native_acoustic_prefix_warmup", "speculative_native_turn"}
             reserved = 768 if timing_stage == "native_acoustic_prefix_warmup" else max_tokens
             budget = self.context_window - reserved - 256
+            if native_speech and self.tool_schema_budget and self.context_window <= 4096:
+                # The recurrent cache can only rewind to a shared prefix. Keep
+                # changing dialogue and audio out of the initial menu decision.
+                base = [messages[0], {"role": "user", "content": ""}]
+                limit = min(self.tool_schema_budget, budget - estimated_prompt_tokens(base, ()) - 1024)
+                if limit > 0:
+                    selected = fit_tool_menu([], full_tools, limit, preferred=preferred_tools)
+                    if len(selected) != len(full_tools):
+                        messages = _system_instruction(messages,
+                            "Use tool_search to discover other available interfaces when needed. "
+                            "Use shell for local work. Continue with verified tool evidence.")
+                        options["tools"] = full_tools = selected
             estimated = estimated_prompt_tokens(messages, full_tools)
             exact = (self._exact_text_prompt_tokens(messages, options)
                      if full_tools and estimated > budget else None)

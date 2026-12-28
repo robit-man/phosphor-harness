@@ -902,6 +902,35 @@ class OrnithTests(unittest.TestCase):
         self.assertGreaterEqual(timings[1]["elapsed_s"], 0)
         self.assertNotIn("private", json.dumps(timings))
 
+    def test_small_native_slot_reuses_tool_prefix_across_drafts(self):
+        from sophon_harness.conversation_recovery import CONTROL_TOOL
+
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return completion(content="Available evidence.")
+
+        tools = [CONTROL_TOOL, *[
+            {"type": "function", "function": {"name": name, "description": "x" * length,
+                "parameters": {"type": "object", "properties": {}}}}
+            for name, length in (("shell", 120), ("tool_search", 100), ("extended", 6000))
+        ]]
+        with OrnithBackplane("http://127.0.0.1", "ornith", transport=httpx.MockTransport(handler)) as model:
+            model.context_window = 4096
+            model.tool_schema_budget = 2048
+            for stage, limit, history in (
+                ("native_acoustic_prefix_warmup", 1, []),
+                ("speculative_native_turn", 768, [{"role": "assistant", "content": "Previous answer."}]),
+            ):
+                messages = [{"role": "system", "content": "Answer naturally."}, *history,
+                            {"role": "user", "content": "What is available?"}]
+                model._chat(messages, max_tokens=limit, tools=tools, timing_stage=stage)
+        self.assertEqual(requests[0]["tools"], requests[1]["tools"])
+        self.assertEqual(requests[0]["messages"][0], requests[1]["messages"][0])
+        self.assertEqual({t["function"]["name"] for t in requests[1]["tools"]},
+                         {"conversation_disposition", "shell", "tool_search"})
+
     def test_constrained_native_menu_caps_schema_prefill_with_discovery(self):
         requests = []
 

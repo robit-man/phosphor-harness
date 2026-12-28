@@ -608,6 +608,10 @@ def main():
         return
     if args.max_context is not None:
         model = replace(model, training_context=min(args.max_context, model.training_context))
+        if args.unified_memory and args.prefer_gpu and host_free < 12_288 * MIB:
+            # With the Talker already loaded, leave room for acoustic graph
+            # capture and the two active native slots before idle expansion.
+            model = replace(model, training_context=min(8192, model.training_context))
     try:
         if args.unified_memory:
             gpu_free = None

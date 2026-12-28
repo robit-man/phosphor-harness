@@ -102,12 +102,57 @@ def release_idle_cuda_cache(empty_cache):
     return release
 
 
+def compact_native_talker(core):
+    """Keep original lookup rows on disk and store graph matrices in their compute dtype."""
+    import torch
+    from safetensors.torch import load_file
+
+    table = load_file(os.path.join(os.environ["SOPHON_MODEL_DIR"], "talker220", "embed.safetensors"))["emb"]
+    device = core.m.emb.device
+    if table.shape != core.m.emb.shape or table.dtype != core.m.emb.dtype:
+        raise ValueError("Incompatible Sophon text table")
+
+    class MappedTable:
+        def __getitem__(self, ids):
+            return table[ids.to("cpu")].to(device)
+
+    del core.m.emb
+    core.m.emb = MappedTable()
+    # Engine.load uses FP32 cross-attention projections. The decoder's
+    # self-attention and its linear operators already run in BF16.
+    for stack in (core.m.dec, core.m.enc, core.m.ctx_enc):
+        for layer in stack.layers:
+            layer.self_attn.to(dtype=core.eng.dt)
+    for module in core.m.modules():
+        if isinstance(module, torch.nn.Linear):
+            module.to(dtype=core.eng.dt)
+
+    def use_mixed_precision(module):
+        if isinstance(module, (torch.nn.Linear, torch.nn.MultiheadAttention)):
+            module.to(dtype=torch.bfloat16)
+            compute = torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False)(module.forward)
+
+            def forward(*args, **kwargs):
+                output = compute(*args, **kwargs)
+                if isinstance(output, tuple):
+                    return output[0].float(), output[1]
+                return output.float()
+
+            module.forward = forward
+
+    # Return FP32 activations to the existing E2 convolutions and vocoder.
+    core.m2.apply(use_mixed_precision)
+    core.dec.estimator.apply(use_mixed_precision)
+    print("Phosphor native BF16 matrices and mapped text table", flush=True)
+
+
 def enable_single_session_graphs(engine, graphs):
     """Capture only active shapes on Jetson, avoiding the batched warmup."""
     original = engine.Core.__init__
 
     def initialize(core):
         original(core)
+        compact_native_talker(core)
         core.adg = graphs.GraphFn(lambda x: core.m2(x)[1], buckets=(1,), max_graphs=6)
         core.hg = graphs.HiftGraph(core.hift, max_b=1)
         print("Phosphor single-slot graphs enabled", flush=True)

@@ -88,8 +88,15 @@ available memory. A smaller resident window can be preferred over a larger
 offloaded window. There is no promise of a million-token window for Ornith.
 
 On native Phosphor with Jetson and automatic context, a cold start uses at
-most 16,384 tokens across both slots. A saved pressure limit can lower this
-ceiling. The idle headroom check can raise it after the service starts.
+most 16,384 tokens across both slots. With less than 12 GiB available after
+Talker startup, the initial ceiling is 8,192 tokens. A saved pressure limit
+can lower it. The idle headroom check can raise it after the service starts.
+The native Talker maps the original text embedding table and transfers only
+the requested rows. Its CUDA graph keeps BF16 matrices in their compute dtype.
+The E2 renderer returns FP32 activations to the convolution and vocoder path.
+At 4,096 tokens per slot the reply and independent recognition run in parallel.
+The initial tool menu stays stable across draft revisions so the server can
+reuse the native prompt. A resumed speaker still cancels the pending draft.
 The native 9B turn detector runs three acoustic checks before opening the
 microphone. Each cold check has a 90-second request timeout to allow for
 loading mapped weights. Live assessments keep the eight-second timeout.
