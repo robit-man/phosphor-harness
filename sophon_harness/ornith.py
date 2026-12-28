@@ -783,6 +783,7 @@ class OrnithBackplane:
                         return response
                     stream = ProgressChatStream(progress or (lambda *_args: None))
                     lines = response.aiter_lines()
+                    first_content_ns = None
                     while True:
                         try:
                             line = await self._wait_connection(lines.__anext__(), cancelled)
@@ -793,9 +794,12 @@ class OrnithBackplane:
                         if line.startswith("data: "):
                             frame = json.loads(line[6:])
                             stream.feed(frame)
+                            if first_content_ns is None and stream.parts and any(stream.parts):
+                                first_content_ns = time.monotonic_ns()
                             if content_callback is not None:
                                 content_callback("".join(stream.parts))
-                    return httpx.Response(response.status_code, json=stream.response(), request=request)
+                    return httpx.Response(response.status_code, json=stream.response(), request=request,
+                                          extensions={"first_content_ns": first_content_ns})
                 finally:
                     await response.aclose()
 
@@ -938,6 +942,8 @@ class OrnithBackplane:
                             fields["status"] = "cancelled" if isinstance(failure, OrnithTurnInterrupted) else "error"
                             fields["error_type"] = type(failure).__name__
                         if response is not None and response.is_success:
+                            if first_content_ns := response.extensions.get("first_content_ns"):
+                                fields["first_content_ns"] = first_content_ns
                             with suppress(ValueError, TypeError, AttributeError):
                                 body = response.json()
                                 usage = body.get("usage", {})

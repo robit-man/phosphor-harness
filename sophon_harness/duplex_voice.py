@@ -71,6 +71,7 @@ class _Turn:
     number: int
     prefix: bytes = b""
     generation: int | None = None
+    preparing: bool = False
     committed_at: float | None = None
     pcm: bytes = b""
     heard: str = ""
@@ -317,17 +318,17 @@ class DuplexVoice:
                      generation=0, committed=False, **fields)
         self.runtime.warm_acoustic_prefix(messages, [*self.tools.definitions, TURN_AUDIO_TOOL], timing=timing)
 
-    def _draft(self, through=None, *, pcm=None):
+    def _draft(self, through=None, *, pcm=None, preparing=False):
         self.number += 1
         messages = self._conversation_messages()
         messages.append({"role": "user", "content": "", "voice_turn": self.number})
-        turn = self.turn = _Turn(self.number, self.prefix, password=self.tools.password_request,
+        turn = self.turn = _Turn(self.number, self.prefix, preparing=preparing, password=self.tools.password_request,
                                  resource_future=self.resource_future)
         if pcm is None:
-            turn.generation = self.session.speech_stopped(messages, through_seq=through)
+            turn.generation = self.session.speech_stopped(messages, through_seq=through, preparing=preparing)
         else:
             turn.generation = self.session.speech_stopped_pcm(messages, pcm)
-        self.log(event="draft_started", generation=turn.generation)
+        self.log(event="preview_started" if preparing else "draft_started", generation=turn.generation, through_seq=through)
 
     def _commit_current(self):
         turn = self.turn
@@ -619,7 +620,11 @@ class DuplexVoice:
                     self._speech_started(event.kind == "speech_resumed")
                     if event.kind == "speech_started" and not was_paused:
                         self.session.discard_before(max(0, seq + 1 - self.preroll_frames))
-            elif event.kind == "draft" and self.turn is None and self.deferred_start is None:
+            elif (event.kind == "preview" and self.turn is None and self.deferred_start is None
+                  and self.tools.password_request is None and self.runtime.backplane.direct_acoustic_streaming):
+                self._draft(event.through_seq, preparing=True)
+            elif (event.kind == "draft" and self.deferred_start is None
+                  and (self.turn is None or self.turn.preparing)):
                 self._draft(event.through_seq)
             elif event.kind == "commit":
                 if self.deferred_start is not None:
