@@ -4,6 +4,7 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
+from hashlib import sha256
 import os
 from queue import Empty, SimpleQueue
 import select
@@ -638,8 +639,12 @@ class DuplexVoice:
         if isinstance(event, NativeSpeechFrame):
             if not turn.first_generated_pcm and np.any(np.abs(np.frombuffer(event.pcm, dtype="<i2").astype(np.int32)) > 30):
                 turn.first_generated_pcm = True
+                receipt = {}
+                if os.environ.get("PHOSPHOR_NATIVE_DUPLEX_TIMING") == "1":
+                    receipt["pcm_sha256"] = sha256(event.pcm).hexdigest()
+                    receipt["monotonic_ns"] = time.monotonic_ns()
                 self.log(event="first_generated_pcm", generation=turn.generation,
-                         after_turn_commit_s=round(time.monotonic() - turn.committed_at, 3))
+                         after_turn_commit_s=round(time.monotonic() - turn.committed_at, 3), **receipt)
             turn.received += len(event.pcm)
             self.pending_audio.extend(event.pcm)
             if self.adaptive_playback:
