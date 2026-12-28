@@ -10,15 +10,22 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 REPO = "cudabenchmarktest/Phosphor"
-REVISION = "0eace063c823b810564d187bd1845f4493904aaa"
+REVISION = "45e9217a3ab4edb2a374dc669289712a533bd291"
 SPEECH_BASE_REPO = "cudabenchmarktest/Phosphor-Prism"
-SPEECH_BASE_REVISION = "050f11842a5414b3dcc768e9ba831276092b4782"
+SPEECH_BASE_REVISION = "29c80fd61a7de2a3eb5a4b81c2295829eaad2335"
 SPEECH_BASE_PREFIX = "speech/base/"
 CHECKSUMS = Path(__file__).with_name("phosphor-weights.sha256")
 MANAGED = ".hub-components.json"
 RESTART_PENDING = ".restart-pending"
 PRISM_RESTART_PENDING = ".prism-restart-pending"
 VOICE_COMPONENTS = "voice-components"
+GRAFT = "duplex-graft.json"
+PRISM_PREFIX = VOICE_COMPONENTS + "/Phosphor-Prism/"
+GRAFT_PATHS = {
+    REPO: ("backplane/mmproj-bf16.gguf",),
+    SPEECH_BASE_REPO: ("connector/bridge.safetensors", "connector/bridge_config.json",
+                       "adapters/duplex-attention.safetensors", "profile.json"),
+}
 
 
 def bundle_files():
@@ -116,6 +123,11 @@ def published_checkpoints(repo, revision, siblings):
             prefix = name.removesuffix("checkpoint.json")
             names.update(other for other in files if other.startswith(prefix) and speech_file(other))
     result = {}
+    graft = manifest.get("duplex_graft")
+    if graft is not None:
+        if graft["path"] != GRAFT or graft["sha256"] != files[GRAFT]["sha256"]:
+            raise ValueError(f"Phosphor duplex descriptor mismatch: {repo}")
+        names.update((GRAFT, *GRAFT_PATHS[repo]))
     for name in sorted(names):
         item = component(repo, revision, name, siblings)
         digest = files[name]["sha256"]
@@ -148,7 +160,11 @@ def catalog(expected):
         cached = {name: component(repo, revision, name, siblings)
                   for name in expected if speech_file(name) and name in siblings}
         cached.update(published_checkpoints(repo, revision, siblings))
-        result.update({f"{namespace}/{name}": item for name, item in cached.items()})
+        for name, item in cached.items():
+            if not base and (name == GRAFT or name in GRAFT_PATHS[repo]):
+                result[name] = item
+            else:
+                result[f"{namespace}/{name}"] = item
     return result
 
 
@@ -249,12 +265,13 @@ def refresh(directory, expected):
                     raise ValueError(f"Phosphor checksum mismatch: {name}")
                 path.parent.mkdir(parents=True, exist_ok=True)
                 os.link(source.resolve(strict=True), path)
-            prism_prefix = VOICE_COMPONENTS + "/Phosphor-Prism/speech/"
+            prism_prefix = PRISM_PREFIX + "speech/"
+            prism_graft = {PRISM_PREFIX + path for path in (GRAFT, *GRAFT_PATHS[SPEECH_BASE_REPO])}
             prism_changed = any(name.startswith(prism_prefix) and
                                 not name.startswith(prism_prefix + "checkpoints/") for name in changed)
             replace_components(directory, staging, changed,
-                               remember_restart=any(name in expected for name in changed),
-                               remember_prism_restart=prism_changed)
+                               remember_restart=any(name in expected or name == GRAFT for name in changed),
+                               remember_prism_restart=prism_changed or bool(prism_graft.intersection(changed)))
     write_state(directory / MANAGED, {
         name: {**item, "fingerprint": fingerprint(directory / name)} for name, item in published.items()
     })
@@ -270,6 +287,7 @@ def ensure(directory, expected):
     state = read_state(directory)
     if not state:
         install(directory, expected)
+        refresh(directory, expected)
     elif not all(
         isinstance(item := state.get(name), dict)
         and item.get("algorithm") in {"git", "sha256"}
@@ -316,6 +334,35 @@ def install(directory, expected):
     (directory / ".verified").write_text(REVISION + "\n")
 
 
+def managed_graft(directory, repo):
+    """Load only a complete, verified graft bound to the same Hub revision."""
+    state = read_state(directory)
+    prefix = PRISM_PREFIX if repo == SPEECH_BASE_REPO else ""
+    key = prefix + GRAFT
+    if key not in state:
+        return None
+    info = state[key]
+    revision = info["revision"]
+    root = directory / prefix
+    for name in (GRAFT, *GRAFT_PATHS[repo]):
+        item = state[prefix + name]
+        if (item["repo"] != repo or item["revision"] != revision or item["filename"] != name
+                or saved_digest(root / name, item, item) != item["digest"]
+                or (item["algorithm"] == "sha256" and item["digest"] != item["manifest_sha256"])
+                or (item["algorithm"] != "sha256" and file_digest(root / name) != item["manifest_sha256"])):
+            raise ValueError(f"Invalid managed duplex component: {name}")
+    graft = json.loads((root / GRAFT).read_text())
+    if (graft["schema"] != "phosphor.duplex-graft.v1" or graft["model"] != repo.rsplit("/", 1)[1]
+            or graft["files"] != {name: state[prefix + name]["manifest_sha256"] for name in GRAFT_PATHS[repo]}):
+        raise ValueError("Duplex descriptor does not bind its managed files")
+    if repo == REPO:
+        trunk = state["backplane/model-q4_k_m.gguf"]
+        if (trunk["revision"] != revision or trunk["digest"] != graft["trunk_sha256"]
+                or saved_digest(root / trunk["filename"], trunk, trunk) != trunk["digest"]):
+            raise ValueError("Phosphor graft requires its matching 9B trunk")
+    return graft
+
+
 def verify_prism_speech(directory, expected):
     """Resolve the verified active Prism voice replica for a managed local backend."""
     state = read_state(directory)
@@ -347,8 +394,13 @@ def main():
     mode.add_argument("--verify-only", action="store_true")
     mode.add_argument("--refresh", action="store_true")
     mode.add_argument("--verify-prism-speech", action="store_true")
+    mode.add_argument("--native-graft", choices=("phosphor", "prism"))
     args = parser.parse_args()
     expected = bundle_files()
+    if args.native_graft:
+        graft = managed_graft(args.directory, REPO if args.native_graft == "phosphor" else SPEECH_BASE_REPO)
+        print("native" if graft else "legacy")
+        return
     if args.verify_prism_speech:
         print(verify_prism_speech(args.directory, expected))
         return

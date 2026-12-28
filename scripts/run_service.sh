@@ -18,6 +18,17 @@ unlink "$state/voice-activity.json" 2>/dev/null || :
 unlink "$state/dreaming.active" 2>/dev/null || :
 selected=$("$voice_python" -m sophon_harness.control selected "$root")
 export PHOSPHOR_DUPLEX_UPSTREAM="$sources/sophon_realtime/finetune"
+if [[ "$weights" == "$root/weights" && -f "$weights/.hub-components.json" ]]; then
+    graft=$("$tools_python" "$code/scripts/fetch_phosphor.py" "$weights" --native-graft "$selected")
+    if [[ "$graft" == native ]]; then
+        export PHOSPHOR_TEST_MODEL_FLOOR="$selected" PHOSPHOR_NATIVE_DUPLEX_TIMING=1
+        if [[ "$selected" == phosphor ]]; then
+            export PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE=native PHOSPHOR_SPECULATIVE_REPLY_ADMISSION=stream-private-direct
+            export PHOSPHOR_TEST_THINKER_SLOTS=2
+        fi
+        printf 'Phosphor native duplex graft active for %s\n' "$selected"
+    fi
+fi
 if [[ "$selected" == prism ]]; then
     export PHOSPHOR_DUPLEX_COMPONENT="$weights/voice-components/Phosphor-Prism/speech/duplex-turn"
     "$voice_python" -m sophon_harness.control start-managed-prism "$root"
@@ -42,7 +53,12 @@ fi
 if [[ ${2:-} != --scoped ]]; then
     if [[ "$use_broker" == yes ]]; then
         docker gpu discover
+        scope_args=()
+        if [[ ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor && -n ${PHOSPHOR_VRAM_MIB:-} ]]; then
+            scope_args=(--vram-mib "$PHOSPHOR_VRAM_MIB")
+        fi
         exec docker gpu run --owner "phosphor-$(id -un)" --justification "Phosphor voice service" \
+            "${scope_args[@]}" \
             --gpu "$gpu" --ready-command 'curl -fsS http://127.0.0.1:18215/health >/dev/null && curl -fsS http://127.0.0.1:18213/health >/dev/null' \
             -- bash "$0" "$1" --scoped
     fi
@@ -197,6 +213,10 @@ if (( ${#jetson_args[@]} )); then backplane_deadline=150; backplane_limit=540; f
 for plan in "${plans[@]}"; do
     kill -0 "$talker_pid" 2>/dev/null || { printf 'Phosphor Talker exited while allocating the backplane\n' >&2; exit 1; }
     read -r context placement required <<< "$plan"
+    if [[ ${PHOSPHOR_TEST_THINKER_SLOTS:-1} == 2 ]] && (( context >= 8192 )); then
+        # Keep the two native requests within the memory plan for the server.
+        context=$((context / 2))
+    fi
     [[ "$placement" == cpu-mmap || "$accelerated_timeout" == no ]] || continue
     device_args=(--device CUDA0 --mmproj-device CUDA0)
     placement_args=(--gpu-layers 99 --fit off --flash-attn on)
@@ -251,6 +271,7 @@ for plan in "${plans[@]}"; do
         if (( ${#profile_args[@]} )); then active_performance=$effective_performance; fi
         printf 'Phosphor backplane launch profile: %s, optional flags: %s\n' \
             "$active_performance" "${profile_args[*]:-none}"
+        thinker_slots=1
         if (( ${#jetson_args[@]} )); then
             if ! sample=$("$voice_python" "$memory_tool" --measure "$required" --context "$context"); then
                 pressure_miss=yes
@@ -258,11 +279,18 @@ for plan in "${plans[@]}"; do
             fi
             read -ra before <<< "$sample"
         fi
-        start "${launcher[@]}" --model "$model" --mmproj "$projector" \
+        if [[ ${PHOSPHOR_TEST_THINKER_SLOTS:-1} == 2 ]]; then
+            thinker_slots=2
+        fi
+        adapter_args=()
+        if [[ ${2:-} == --scoped && ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor && -f "$weights/backplane/attention.gguf" ]]; then
+            adapter_args=(--lora "$weights/backplane/attention.gguf")
+        fi
+        start "${launcher[@]}" --model "$model" --mmproj "$projector" "${adapter_args[@]}" \
             --alias phosphor --host 127.0.0.1 --port 18215 --no-webui --jinja \
             --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
-            "${device_args[@]}" "${placement_args[@]}" --ctx-size "$context" \
-            --parallel 1 "${cache_args[@]}" "${unified_flags[@]}" "${profile_args[@]}" "${sleep_args[@]}"
+            "${device_args[@]}" "${placement_args[@]}" --ctx-size "$((context * thinker_slots))" \
+            --parallel "$thinker_slots" "${cache_args[@]}" "${unified_flags[@]}" "${profile_args[@]}" "${sleep_args[@]}"
         probe_status=0
         ready http://127.0.0.1:18215/health "${pids[-1]}" 200 "$backplane_deadline" "$backplane_limit" || probe_status=$?
         if ((probe_status == 0 && ${#jetson_args[@]} > 0)) &&

@@ -92,6 +92,48 @@ class DuplexVoiceTests(unittest.TestCase):
         self.addCleanup(loop.close)
         return loop, backplane, speech, tools, events
 
+    def test_native_backchannel_preserves_the_paused_generation(self):
+        loop, _, _, _, events = self.make_loop({
+            0: [SpeechBoundary("speech_started", 0)],
+            1: [SpeechBoundary("draft", 1, 1), SpeechBoundary("commit", 1, 1)],
+            2: [SpeechBoundary("interruption_pending", 2)],
+            3: [SpeechBoundary("backchannel", 3, 2)],
+        }, with_tool=False)
+        loop.feed(0, frame(1))
+        loop.feed(1, frame(2))
+        self.play_until(loop, lambda: loop.turn is not None and loop.turn.first_pcm)
+        prior = loop.turn
+        loop.boundary.interruption_pending = True
+        loop.feed(2, frame(3))
+        loop.play()
+        self.assertIs(loop.turn, prior)
+        loop.boundary.interruption_pending = False
+        loop.feed(3, frame(4))
+        self.assertIs(loop.turn, prior)
+        self.assertFalse(loop.speaking)
+        self.assertFalse(any(e["event"] == "barge_in" for e in events))
+        self.assertTrue(any(e["event"] == "backchannel" for e in events))
+
+    def test_resource_inventory_is_prefetched_and_reused_during_resumed_speech(self):
+        loop, _, _, tools, events = self.make_loop({
+            0: [SpeechBoundary("speech_started", 0)],
+            1: [SpeechBoundary("speech_resumed", 1)],
+        }, with_tool=False)
+        calls = []
+        snapshot = ({"audio_output": 1}, {}, None, {})
+        def inventory():
+            calls.append(True)
+            return snapshot
+        tools.current_resources = inventory
+        loop.feed(0, frame(1))
+        pending = loop.resource_future
+        self.assertEqual(pending.result(timeout=2), snapshot)
+        loop.feed(1, frame(1))
+        self.assertIs(loop.resource_future, pending)
+        self.assertEqual(calls, [True])
+        self.assertEqual([row["event"] for row in events if row["event"].startswith("resource_inventory")],
+                         ["resource_inventory_started", "resource_inventory_finished"])
+
     def play_until(self, loop, predicate):
         deadline = time.monotonic() + 1.0
         while not predicate() and time.monotonic() < deadline:
@@ -139,7 +181,7 @@ class DuplexVoiceTests(unittest.TestCase):
         release.set()
         self.play_until(loop, lambda: loop.player is not None)
 
-    def test_late_continuation_assessment_preserves_already_admitted_request(self):
+    def test_late_continuation_assessment_revises_unheard_request(self):
         loop, backplane, _, _, events = self.make_loop({
             0: [SpeechBoundary("speech_started", 0)],
             1: [SpeechBoundary("draft", 1, 1), SpeechBoundary("commit", 1, 1)],
@@ -165,9 +207,9 @@ class DuplexVoiceTests(unittest.TestCase):
             loop.feed(seq, frame(seq + 1))
         prior.media.request_complete = True
         self.play_until(loop, lambda: any(e["event"] == "interruption_disposition" for e in events))
-        self.assertIs(loop.turn, prior)
-        self.assertFalse(any(e["event"] == "barge_in" for e in events))
-        self.assertEqual(next(e["decision"] for e in events if e["event"] == "interruption_disposition"), "waiting")
+        self.assertIsNot(loop.turn, prior)
+        self.assertTrue(next(e["merged"] for e in events if e["event"] == "barge_in"))
+        self.assertEqual(next(e["decision"] for e in events if e["event"] == "interruption_disposition"), "continue")
         release.set()
         self.play_until(loop, lambda: loop.player is not None)
 

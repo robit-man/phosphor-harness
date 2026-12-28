@@ -1,9 +1,12 @@
 """Keep long tool tasks moving by checkpointing completed native call groups."""
 
 from hashlib import sha256
+import base64
+from io import BytesIO
 import json
 import os
 from pathlib import Path
+import wave
 
 CHECKPOINT = "_phosphor_context_checkpoint"
 CHECKPOINT_GRAPH = "_phosphor_context_graph"
@@ -234,6 +237,30 @@ def estimated_prompt_tokens(messages, tools):
         if isinstance(value, list):
             return sum(size(item) for item in value)
         if isinstance(value, dict):
+            if value.get("type") == "input_audio":
+                attachment = value.get("input_audio")
+                encoded = attachment.get("data", "") if isinstance(attachment, dict) else ""
+                if isinstance(encoded, str) and encoded:
+                    try:
+                        # The wire uses base64 PCM WAV. Native Qwen audio
+                        # tokens follow acoustic frames rather than transport
+                        # bytes, with thirteen positions per full 100 mel frames.
+                        with wave.open(BytesIO(base64.b64decode(encoded[:128])), "rb") as audio:
+                            frames = -(-audio.getnframes() * 100 // audio.getframerate())
+                        return 16 + (frames // 100) * 13 + ((frames % 100 + 7) // 8)
+                    except (ValueError, EOFError, wave.Error, ZeroDivisionError):
+                        pass
+            if value.get("type") == "image_url":
+                attachment = value.get("image_url")
+                url = attachment.get("url", "") if isinstance(attachment, dict) else ""
+                if isinstance(url, str) and url.startswith("data:image/") and ";base64," in url:
+                    try:
+                        from PIL import Image
+                        with Image.open(BytesIO(base64.b64decode(url.split(",", 1)[1]))) as picture:
+                            width, height = picture.size
+                        return 16 + ((width + 27) // 28) * ((height + 27) // 28)
+                    except (OSError, ValueError, ImportError):
+                        pass
             return sum(size(key) + size(item) + 2 for key, item in value.items()
                        if key not in (CHECKPOINT, CHECKPOINT_GRAPH, SCREEN_OBSERVATION))
         return 2

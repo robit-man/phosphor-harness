@@ -16,10 +16,58 @@ import subprocess
 import sys
 import tempfile
 
+if not __package__:
+    # Direct script invocation must resolve its installed harness package even
+    # when the managed native runtime supplies a separate PYTHONPATH.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 if __package__:
     from .performance_profile import PROFILES
 else:
     from performance_profile import PROFILES
+
+
+def apply_managed_graft(profile_path, profile, native_args):
+    """Overlay only verified model components on the local service configuration."""
+    root = profile_path.parent.parent
+    if not (root / "state/managed-prism-backend.json").is_file():
+        return
+    if __package__:
+        from .fetch_phosphor import PRISM_PREFIX, SPEECH_BASE_REPO, file_digest, managed_graft
+    else:
+        from fetch_phosphor import PRISM_PREFIX, SPEECH_BASE_REPO, file_digest, managed_graft
+
+    weights = root / "weights"
+    graft = managed_graft(weights, SPEECH_BASE_REPO)
+    if not graft:
+        return
+    bundle = weights / PRISM_PREFIX
+    portable = json.loads((bundle / "profile.json").read_text())
+    target = profile["qwen4"]
+    settings = portable["qwen4"]
+    model = profile_path.parent / profile["model"]
+    if (file_digest(model / "model.safetensors.index.json") != graft["trunk_sha256"]
+            or any(target[name] != settings[name] for name in ("tokenizer_sha256", "encoder_sha256"))
+            or portable["donor_safetensors"] != profile["donor_safetensors"]):
+        raise ValueError("The managed Prism trunk or donor differs from the graft")
+    adapter = "adapters/duplex-attention.safetensors"
+    if settings["adapter"] != {"path": adapter, "sha256": graft["files"][adapter]}:
+        raise ValueError("The Prism profile does not bind the verified adapter")
+    profile["connector"] = str(bundle / "connector")
+    target.update(adapter={"path": str(bundle / adapter), "sha256": graft["files"][adapter]},
+                  native_direct_stream=True, incremental_speech=True, stable_native_prefix=True)
+    # The workstation can elect the measured placement with its own broker budget.
+    if os.environ.get("PHOSPHOR_PRISM_RESIDENT") == "1":
+        limit = int(native_args[native_args.index("--cuda-memory-limit-mib") + 1])
+        if limit < 66000:
+            raise ValueError("The resident Prism profile requires 66000 MiB of decoder memory")
+        target.update(host_expert_layers=0, host_expert_cache_mib=0, host_expert_cpu_threads=0,
+                      host_expert_cpu_prefill=False, single_token_host_experts=False,
+                      int8_expert_layers=list(range(29, 40)), fused_int8_decode=True, fused_int8_prefill=True,
+                      fused_bf16_decode=True, fused_bf16_prefill=True, reference_recurrent_kernels=True)
+    os.environ.update(PHOSPHOR_TEST_MODEL_FLOOR="prism", PHOSPHOR_NATIVE_DUPLEX_TIMING="1")
+    print("Prism native duplex graft", graft["files"][adapter], flush=True)
+    return True
 
 
 def candidate_profile(profile, performance):
@@ -262,7 +310,8 @@ def compact_live_prompt(instructions):
     )
 
 
-def compact_round_prompt(messages, visible_tools, audio_index, *, personality_root=None, affect_available=False):
+def compact_round_prompt(messages, visible_tools, audio_index, *, personality_root=None, affect_available=False,
+                         stable_native_prefix=False):
     """Let the native model choose when its actual receipts satisfy the request."""
     from sophon_harness.tools import current_turn
     from sophon_harness.tool_workflows import receipt_progress
@@ -289,6 +338,10 @@ def compact_round_prompt(messages, visible_tools, audio_index, *, personality_ro
     if progress['unchanged_repeats']:
         guidance += (f" In this request, {progress['unchanged_repeats']} repeated calls returned the same observation. "
                      "Assess whether those observations established anything new before choosing the next action.")
+    if stable_native_prefix and messages[-1]["role"] == "tool":
+        from training_suite.sophon_runtime import with_tool_round_context
+
+        return with_tool_round_context(messages, guidance)
     return [{**system, "content": f"{system['content']}\n\n{guidance}"}, *history]
 
 
@@ -309,7 +362,8 @@ def install_compact_voice_context(profile=None):
             if package.parent.name == "releases" else
             Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "phosphor-harness")
     sophon_harness_session.phosphor_round_prompt = partial(compact_round_prompt, personality_root=root,
-                                                           affect_available=bool((profile or {}).get("speech_affect")))
+                                                           affect_available=bool((profile or {}).get("speech_affect")),
+                                                           stable_native_prefix=bool((profile or {}).get("qwen4", {}).get("stable_native_prefix")))
     sophon_harness_session.PhosphorConversation = with_acoustic_history(sophon_harness_session.PhosphorConversation)
 
 
@@ -328,6 +382,7 @@ def main():
         add_arguments(parser)
         native = parser.parse_args(sys.argv[2:])
         profile = json.loads(Path(native.profile).read_text(encoding="utf-8"))
+        grafted = apply_managed_graft(Path(native.profile).resolve(), profile, sys.argv[2:])
         if profile.get("phosphor_harness"):
             install_compact_voice_context(profile)
             if __package__:
@@ -335,7 +390,14 @@ def main():
             else:
                 from prism_acoustic_reference import install_acoustic_reference
             install_acoustic_reference(profile)
-        run_cli(native)
+        if grafted:
+            with tempfile.NamedTemporaryFile(mode="w", dir=Path(native.profile).parent, suffix=".json") as handle:
+                json.dump(profile, handle)
+                handle.flush()
+                native.profile = Path(handle.name)
+                run_cli(native)
+        else:
+            run_cli(native)
         return 0
 
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
