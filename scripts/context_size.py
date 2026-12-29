@@ -316,6 +316,11 @@ def backplane_idle(state):
 
 
 def watch_context_growth(meminfo, supervisor, state, growth_file, context, model, placement):
+    # Host free memory includes evictable mmap pages on a split placement.
+    # Growing from there can push more model blocks onto the CPU and cause a
+    # disruptive restart while the same mapped weights are still needed.
+    if placement.startswith("hybrid-") or placement == "cpu-mmap":
+        return
     target = next_context_tier(context, model.training_context)
     stable_since = None
     while os.getppid() == supervisor:

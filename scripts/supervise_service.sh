@@ -49,7 +49,9 @@ while true; do
         read -r context_cap < "$context_growth"
         remember_cap
         printf 'Phosphor will expand to up to %s tokens after sustained idle headroom.\n' "$context_cap" >&2
-        recovering=1
+        # A growth request is a clean restart with measured spare memory.
+        # A later pressure exit still takes the conservative retry below.
+        recovering=0
         growing=1
         delay=30
         continue

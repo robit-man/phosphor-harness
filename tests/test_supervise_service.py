@@ -53,7 +53,7 @@ def test_idle_growth_restores_larger_automatic_context_after_pressure(tmp_path):
     shutil.copyfile(scripts / "supervise_service.sh", tmp_path / "supervise_service.sh")
     shutil.copyfile(scripts / "context_size.py", tmp_path / "context_size.py")
     (tmp_path / "run_service.sh").write_text(
-        'echo "${PHOSPHOR_RECOVERY_MAX_CONTEXT:-auto}" >> "$ATTEMPTS"\n'
+        'echo "${PHOSPHOR_RECOVERY_MAX_CONTEXT:-auto} $PHOSPHOR_MEMORY_RECOVERY" >> "$ATTEMPTS"\n'
         'if (( $(wc -l < "$ATTEMPTS") == 1 )); then echo 8192 > "$PHOSPHOR_CONTEXT_ATTEMPT_FILE"; exit 75; fi\n'
         'if (( $(wc -l < "$ATTEMPTS") == 2 )); then echo 8192 > "$PHOSPHOR_CONTEXT_GROWTH_FILE"; exit 76; fi\n'
         'exit 0\n'
@@ -66,7 +66,7 @@ def test_idle_growth_restores_larger_automatic_context_after_pressure(tmp_path):
                             env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "ATTEMPTS": str(attempts)},
                             capture_output=True, text=True, timeout=5)
     assert result.returncode == 0
-    assert attempts.read_text().splitlines() == ["auto", "4096", "8192"]
+    assert attempts.read_text().splitlines() == ["auto 0", "4096 1", "8192 0"]
 
 
 def test_measured_context_pressure_cap_survives_independent_service_restart(tmp_path):

@@ -123,7 +123,9 @@ offloaded window. There is no promise of a million-token window for Ornith.
 On native Phosphor with Jetson and automatic context, a cold start uses at
 most 16,384 tokens across both slots. With less than 12 GiB available after
 Talker startup, the initial ceiling is 8,192 tokens. A saved pressure limit
-can lower it. The idle headroom check can raise it after the service starts.
+can lower it. The idle headroom check can raise it when the backplane is
+resident on the GPU. Split placements keep the current window while listening.
+An idle expansion starts with normal acceleration and rechecks the memory budget.
 The ceiling survives a restart. Each fresh start measures free memory and
 chooses placement again. A pressure retry uses the conservative profile for
 that attempt. On Jetson the Talker can stream while some backplane layers
