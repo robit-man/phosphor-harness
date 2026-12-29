@@ -325,6 +325,21 @@ class DuplexVoiceTests(unittest.TestCase):
         interruption = next(event for event in events if event["event"] == "barge_in")
         self.assertFalse(interruption["merged"])
 
+    def test_continuous_microphone_input_does_not_terminate_the_capture_loop(self):
+        loop, backplane, _, tools, _ = self.make_loop({
+            0: [SpeechBoundary("speech_started", 0)],
+            1501: [SpeechBoundary("draft", 1501, 1501)],
+            1502: [SpeechBoundary("commit", 1502, 1501)],
+        }, with_tool=True)
+        for seq in range(1502):
+            loop.feed(seq, frame(seq % 256))
+        self.assertTrue(backplane.staged.wait(1))
+        self.assertEqual(backplane.inputs[-1], b"".join(frame(seq % 256) for seq in range(2, 1502)))
+        self.assertEqual(tools.dispatches, [])
+        loop.feed(1502, frame(0))
+        self.play_until(loop, lambda: loop.player is not None)
+        self.assertEqual(tools.dispatches, ["clock"])
+
     def test_early_barge_in_merges_audio_before_any_tool_dispatch(self):
         loop, backplane, _, _, events = self.make_loop({
             0: [SpeechBoundary("speech_started", 0)],

@@ -179,7 +179,8 @@ class DuplexVoice:
         self.prefix = b""
         self.speaking = False
         self.number = 0
-        self.input_frames = deque(maxlen=1500)
+        self.session = AcousticTurnSession(self._generate, lambda pcm, _cancel: pcm, max_output_events=8)
+        self.input_frames = deque(maxlen=self.session.max_input_frames)
         self.preroll_frames = 30 if os.environ.get("PHOSPHOR_NATIVE_DUPLEX_TIMING") == "1" else PREROLL_FRAMES
         self.deferred_start = None
         self.interruption = None
@@ -187,7 +188,6 @@ class DuplexVoice:
         self.followup_pcm = None
         self.resource_future = None
         self.resource_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="phosphor-resource-inventory")
-        self.session = AcousticTurnSession(self._generate, lambda pcm, _cancel: pcm, max_output_events=8)
 
     def close(self):
         self._clear_interruption()
@@ -583,7 +583,7 @@ class DuplexVoice:
         if not self.interrupt_replies and self.turn is not None and self.turn.committed_at is not None:
             pcm = bytes(len(pcm))
         self.input_frames.append((seq, pcm))
-        self.session.append_audio(seq, pcm)
+        self.session.append_audio(seq, pcm, rolling=True)
         update_playback = getattr(self.boundary, "set_playback_active", None)
         if callable(update_playback):
             update_playback(self.turn is not None and self.turn.first_pcm and self.turn.password is None)

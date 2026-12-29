@@ -96,6 +96,7 @@ def speech_boundaries(policy, log, probabilities, silence, *, start_ms):
 
     gate = make_turn_gate(policy, log)
     if os.environ.get("PHOSPHOR_NATIVE_DUPLEX_TIMING") == "1":
-        return SophonVoiceBoundaries.native_timing(gate)
+        activity = probabilities if os.environ.get("PHOSPHOR_TEST_MODEL_FLOOR") == "phosphor" else None
+        return SophonVoiceBoundaries.native_timing(gate, speech_activity=activity)
     return SophonVoiceBoundaries(probabilities, start_ms=start_ms, draft_silence_ms=min(64, silence - 32),
                                  commit_silence_ms=silence, min_draft_speech_ms=320, learned_turn_gate=gate)
