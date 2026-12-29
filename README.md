@@ -26,7 +26,7 @@ Local Phosphor answers the transcribed request. When asked about a sound, it can
 
 ### Spoken tasks and system message
 
-The local native 9B service uses a small voice menu. The model can answer directly, use Bash or speak a short acknowledgment and issue a `delegate` call with the task and one available capability family. The family list comes from the current device inventory. Selecting a family opens its typed tools for the current turn. It grants no additional permissions and performs no device action. The model can ask for further interfaces through `tool_search`.
+The local native 9B service uses a small voice menu. The model can answer directly, call available read interfaces, use Bash or issue a `delegate` call with the task and one available capability family. The family list comes from the current device inventory. Selecting a family opens its typed tools for the current turn. It grants no additional permissions and performs no device action. The model can ask for further interfaces through `tool_search`. Speech preparation starts at a complete sentence or a model-written acknowledgment. The tool arguments and public words stay separate.
 
 The original acoustic turn gate still decides when to publish speech and allow calls. A revised or cancelled draft cannot start work. After commit, the executor validates the actual model call and its arguments, returns a receipt and keeps that receipt tied to the call. The next decode sees the original speech, the current task and the relevant results. It can continue working, give a short progress update or speak the verified answer. The initial family choice uses the same voice decode as the acknowledgment. There is no separate routing checkpoint.
 

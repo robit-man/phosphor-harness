@@ -50,6 +50,11 @@ from .tool_workflows import tool_evidence, workflow_context
 from .tools import FILE_TOOL_ROUNDS, VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
+# Keep the initial native prompt stable across drafts. The model can use a
+# small read directly or select a family for more specialized work.
+LIVE_READ_TOOLS = {"get_current_time", "get_system_snapshot", "get_user_location",
+                   "web_search", "safe_math_eval", "tool_search"}
+
 FAILURE_INSTRUCTIONS = (
     "Use the tool receipt to diagnose failure. For correct_arguments, fix the evidenced problem. "
     "For change_capability, consider the offered tools. For repeat_read_once, the same read may be retried once. "
@@ -1601,7 +1606,7 @@ class OrnithBackplane:
             native_tools = []
             for tool in tools:
                 function = tool["function"]
-                if function["name"] not in {"shell", "delegate"}:
+                if function["name"] not in {"shell", "delegate"} | LIVE_READ_TOOLS:
                     continue
                 parameters = function["parameters"]
                 opening = {"type": "string", "minLength": 1, "maxLength": 160,
@@ -1808,11 +1813,16 @@ class OrnithBackplane:
                     if not match:
                         return
                     words = json.loads('"' + match.group(1) + '"')
-                sentence = speakable_prefix(words) if self.incremental_acoustic_speech else speakable_sentence(words)
+                if self.live_delegation:
+                    # Sending a few words at a time can start several independent
+                    # Talker segments before a complete thought is available.
+                    sentence = words.strip() if tool_opening else speakable_sentence(words)
+                else:
+                    sentence = speakable_prefix(words) if self.incremental_acoustic_speech else speakable_sentence(words)
                 if sentence is not None:
                     permitted = False
                     if self.direct_acoustic_streaming:
-                        permitted = not tool_opening and evidence_accepts(sentence)
+                        permitted = not self.live_delegation and not tool_opening and evidence_accepts(sentence)
                         if not permitted and (on_speech_approved is None or approved):
                             return
                         sentence = _spoken_turn(NativeAssistantTurn(sentence, ())).text
@@ -1930,7 +1940,7 @@ class OrnithBackplane:
     def _opening_prefix(call):
         """Privately prepare only a complete model-written opening, never command text."""
         function = call["function"]
-        if function["name"] not in {"delegate", "shell"}:
+        if function["name"] not in {"delegate", "shell"} | LIVE_READ_TOOLS:
             return ""
         raw = function["arguments"].lstrip()
         if not raw.startswith("{"):
@@ -2622,9 +2632,10 @@ class OrnithBackplane:
                                 initial_core=("shell", "tool_search"))
         if not recent:
             selected = active_tools(tools, messages, audio_index)
-        prompt = self._speculative_prompt(messages, audio_index, "native", media.admission_pcm or None)
-        if media.user_text:
-            prompt[-1]["content"].append({"type": "text", "text": "Tentative transcription: " + media.user_text})
+        heard = media.user_text or media.reference_transcript
+        prompt = self._speculative_prompt(messages, audio_index, "native", None if heard else media.admission_pcm or None)
+        if heard:
+            prompt[-1]["content"] = "Caller: " + heard
         for row in work:
             item = dict(row)
             if item.get("tool_calls"):

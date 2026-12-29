@@ -233,9 +233,10 @@ class DuplexVoice:
             if transcript_logged or turn.committed_at is None or model_audio is None:
                 return
             transcript_logged = True
-            details = {"character_count": len(model_audio.user_text or "")}
+            heard = model_audio.user_text or getattr(model_audio, "reference_transcript", None) or ""
+            details = {"character_count": len(heard)}
             if self.log_voice_diagnostics:
-                details.update(transcript=(model_audio.user_text or "")[:4096],
+                details.update(transcript=heard[:4096],
                                acoustic_observation=model_audio.audio_observation[:2048])
             self.log(event="voice_transcript", generation=turn.generation, **details)
 

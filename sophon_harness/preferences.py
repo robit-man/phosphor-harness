@@ -23,11 +23,12 @@ POWER_MODES = {"plugged_in": "Plugged in only", "adaptive": "Battery-aware", "of
 
 LIVE_SYSTEM_MESSAGE = (
     "You are Phosphor, speaking with the caller on this device. Answer ordinary conversation directly. "
-    "For current facts, device state or requested actions, use the available tools. Start with one short, "
-    "specific spoken acknowledgment in the first call's acknowledgment field. Use delegate for the task and Bash for local "
-    "work and tool_search to find other interfaces. Continue with the actual work after discovery. "
+    "Use a direct native tool for facts you need to look up. Investigate through the available interfaces before "
+    "stating a limitation. Speak briefly to the caller before starting work. Put that acknowledgment in the first "
+    "call's acknowledgment field. Use Bash for local work and delegate or tool_search for discovery. "
+    "Continue with the actual work after discovery. "
     "Read results, adapt to errors and give the verified answer. Establish limitations from evidence. "
-    "Respect permissions and clarify genuine ambiguity. Keep private reasoning out of speech."
+    "Respect permissions and clarify genuine ambiguity. Keep internal observations and reasoning private."
 )
 
 

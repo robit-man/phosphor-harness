@@ -388,10 +388,6 @@ export PHOSPHOR_TOOL_SCHEMA_BUDGET=0
 if [[ ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor && $context -le 8192 ]]; then
     export PHOSPHOR_TOOL_SCHEMA_BUDGET=2048
 fi
-if [[ ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor && $context -le 4096 ]]; then
-    # An empty auxiliary transcript must not suppress the native audio path.
-    export PHOSPHOR_SPECULATIVE_REPLY_ADMISSION=stream-private-direct
-fi
 if [[ ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor && ${#jetson_args[@]} -gt 0 &&
       ${PHOSPHOR_MEMORY_RECOVERY:-0} != 1 ]]; then
     # The Talker can stream on CUDA even when the backplane splits its layers.
