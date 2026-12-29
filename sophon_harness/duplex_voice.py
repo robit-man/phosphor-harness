@@ -948,7 +948,9 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
         while True:
             try:
                 physical = prefer_high_fidelity_output(*select_devices(source, sink, prefer_default=prefer_default))
-                with echo_cancel(*physical, with_aec, channel=channel) as (microphone, speaker):
+                with echo_cancel(*physical, with_aec, channel=channel, full_mix=not validation_audio) as (microphone, speaker):
+                    if with_aec:
+                        log(event="echo_reference_ready", reference="speaker_mix" if speaker == physical[1] else "phosphor")
                     vad.reset()
                     silence = profile.get("turn_silence_ms", 512)
                     detector = speech_boundaries(turn_policy, log, vad.stream_probabilities, silence, start_ms=128)

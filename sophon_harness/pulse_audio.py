@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager, suppress
 import json
 import os
 import re
+import shutil
 import subprocess
 from threading import RLock
 import time
@@ -252,7 +253,43 @@ def _temporary_module(*arguments):
 
 
 @contextmanager
-def echo_cancel(source, sink, enabled, *, channel=0):
+def _monitor_echo_cancel(source, sink, name):
+    """Keep a private PipeWire echo canceller alive for this capture session."""
+    microphone = f"{name}_input"
+    args = (
+        "{ monitor.mode = true audio.rate = 16000 audio.channels = 1 audio.position = [ MONO ] "
+        f"capture.props = {{ node.name = {name}_capture target.object = {json.dumps(source)} }} "
+        f"source.props = {{ node.name = {microphone} node.description = Phosphor }} "
+        f"playback.props = {{ node.name = {name}_reference target.object = {json.dumps(sink)} "
+        "stream.capture.sink = true } }"
+    )
+    process = subprocess.Popen(["pw-cli"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, text=True)
+    try:
+        process.stdin.write(f"load-module libpipewire-module-echo-cancel {args}\n")
+        process.stdin.flush()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and process.poll() is None:
+            if any(item["name"] == microphone for item in _inventory("sources")):
+                break
+            time.sleep(.05)
+        else:
+            raise AudioRouteChanged("PipeWire monitor echo cancellation did not start")
+        yield microphone, sink
+    finally:
+        with suppress(BrokenPipeError):
+            process.stdin.close()
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+@contextmanager
+def echo_cancel(source, sink, enabled, *, channel=0, full_mix=False):
     with _ROUTE_LOCK:
         reap_stale_echo_routes()
         name = _new_route_name() if enabled else None
@@ -276,6 +313,16 @@ def echo_cancel(source, sink, enabled, *, channel=0):
                     "channels=1", f"master_channel_map={positions[channel]}", "channel_map=mono", "remix=no",
                 ))
                 source = selected_source
+            if full_mix and shutil.which("pw-cli"):
+                server = json.loads(_pactl("-f", "json", "info")).get("server_name", "")
+                if "PipeWire" in server:
+                    try:
+                        route = modules.enter_context(_monitor_echo_cancel(source, sink, name))
+                    except (AudioRouteChanged, OSError):
+                        pass
+                    else:
+                        yield route
+                        return
             modules.enter_context(_temporary_module(
                 "module-echo-cancel", f"source_master={source}", f"sink_master={sink}",
                 f"source_name={microphone}", f"sink_name={speaker}", "aec_method=webrtc",

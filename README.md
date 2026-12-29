@@ -103,6 +103,11 @@ The live input ring retains the most recent 30 seconds of continuous input.
 Long microphone activity can roll past this limit while a staged draft keeps
 its original audio snapshot. A commit only consumes the remaining frames
 from that snapshot.
+On PipeWire, live capture uses the selected speaker's monitor as the echo
+reference when `pw-cli` is available. This includes audio from other applications
+and preserves the selected microphone channel. The temporary echo processor
+ends with the capture session. PulseAudio installations use the dedicated
+Phosphor playback route.
 The native 9B turn detector runs three acoustic checks before opening the
 microphone. Each cold check has a 90-second request timeout to allow for
 loading mapped weights. Live assessments keep the eight-second timeout.

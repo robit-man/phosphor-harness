@@ -86,6 +86,29 @@ class PulseAudioTests(unittest.TestCase):
                     self.fail("failed module load yielded a route")
             self.assertEqual(pactl.call_args_list[-1], call("unload-module", "30"))
 
+    def test_pipewire_reference_uses_the_full_speaker_mix_and_keeps_channel_selection(self):
+        from unittest.mock import MagicMock
+
+        physical = {"name": "physical", "channel_map": "front-left,front-right"}
+        output = {"name": "phosphor_duplex_123_input"}
+        process = MagicMock()
+        process.poll.return_value = None
+        with patch("sophon_harness.pulse_audio._inventory", side_effect=[[physical], [output]]), \
+                patch("sophon_harness.pulse_audio._new_route_name", return_value="phosphor_duplex_123"), \
+                patch("sophon_harness.pulse_audio.reap_stale_echo_routes"), \
+                patch("sophon_harness.pulse_audio.shutil.which", return_value="/usr/bin/pw-cli"), \
+                patch("sophon_harness.pulse_audio.subprocess.Popen", return_value=process), \
+                patch("sophon_harness.pulse_audio._pactl", side_effect=["30", '{"server_name":"PipeWire"}', ""]) as pactl:
+            with echo_cancel("physical", "speaker", True, channel=1, full_mix=True) as route:
+                self.assertEqual(route, ("phosphor_duplex_123_input", "speaker"))
+                self.assertIn("master_channel_map=front-right", pactl.call_args_list[0].args)
+                command = process.stdin.write.call_args.args[0]
+                self.assertIn("monitor.mode = true", command)
+                self.assertIn('target.object = "phosphor_duplex_123_selected_input"', command)
+                self.assertIn('target.object = "speaker"', command)
+            process.terminate.assert_called_once()
+            self.assertEqual(pactl.call_args_list[-1], call("unload-module", "30"))
+
     def test_mono_microphone_is_used_directly_and_invalid_channel_is_reported(self):
         sources = [{"name": "physical", "channel_map": "mono"}]
         with patch("sophon_harness.pulse_audio._inventory", return_value=sources), \
