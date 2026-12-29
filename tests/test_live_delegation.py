@@ -153,6 +153,68 @@ def test_opening_only_prepares_complete_spoken_text():
     assert prefix('{"acknowledgment":123}') == ""
 
 
+@pytest.mark.parametrize("heard", ["", "Tell me about the river."])
+def test_hardware_echo_needs_acoustic_evidence_after_empty_recognition(monkeypatch, heard):
+    from sophon_harness.ornith import NoIntelligibleSpeech
+
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE", "native")
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION", "stream-private-evidence")
+    monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
+    reference = SimpleNamespace(recognize=lambda *_: "", close=lambda: None)
+    requests = []
+
+    def model(request):
+        requests.append(json.loads(request.content))
+        return response("It flows toward the coast.")
+
+    with OrnithBackplane("http://127.0.0.1", "phosphor", reference=reference,
+                         transport=httpx.MockTransport(model)) as backplane:
+        backplane.live_system_message = "Speak directly."
+        media = AudioTurn(bytes(3200), hardware_reference=True)
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+
+        def recognize(pcm, *, retry_empty):
+            assert pcm == media.pcm and retry_empty
+            if not heard:
+                raise NoIntelligibleSpeech()
+            return {"speech_transcript": heard}
+
+        monkeypatch.setattr(backplane, "_recognize", recognize)
+        turn = backplane.complete_direct_acoustic_turn(history, media, [], 1, 160, Event())
+    if heard:
+        assert len(requests) == 1
+        assert media.user_text == heard and turn.text == "It flows toward the coast."
+    else:
+        assert not requests and turn.disposition == "ignored" and not turn.calls
+
+
+def test_unusable_native_proposal_retries_with_the_same_tools_and_recognition(monkeypatch):
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE", "native")
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION", "stream-private-evidence")
+    monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
+    heard = "What is the local time?"
+    reference = SimpleNamespace(recognize=lambda *_: heard, close=lambda: None)
+    requests = []
+
+    def model(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return response("", "unavailable_tool")
+        return response("", "get_current_time", {"acknowledgment": "I'll check the local clock."})
+
+    with OrnithBackplane("http://127.0.0.1", "phosphor", reference=reference,
+                         transport=httpx.MockTransport(model)) as backplane:
+        backplane.live_system_message = "Speak directly."
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+        media = AudioTurn(bytes(3200))
+        turn = backplane.complete_direct_acoustic_turn(history, media, [schema("get_current_time")], 1, 160, Event())
+    assert len(requests) == 2
+    assert requests[0]["tools"] == requests[1]["tools"]
+    assert requests[1]["messages"][-1]["content"] == heard
+    assert turn.text == "I'll check the local clock."
+    assert turn.calls[0].name == "get_current_time" and turn.calls[0].arguments == {}
+
+
 def test_recovery_keeps_compact_talker_without_graph_capture(monkeypatch):
     from sophon_harness import talker
 

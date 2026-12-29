@@ -191,6 +191,7 @@ class AudioTurn:
     learned_lookup: object = None
     learned_evidence: list | None = None
     runtime_state: dict | None = None
+    hardware_reference: bool = False
 
 
 def image_part(path) -> dict:
@@ -1724,6 +1725,14 @@ class OrnithBackplane:
         if cancelled.is_set():
             return None
         candidate, native = media.speculative_response, media.speculative_native_turn
+        if self.live_delegation and media.reference_transcript and (
+                candidate is None or candidate["decision"] == "reply" and (
+                    not candidate["speech"].strip() or copied_caller_reply(candidate["speech"], media.reference_transcript)
+                    or prefixed_caller_reply(candidate["speech"], media.reference_transcript))):
+            # Recover the rejected proposal with the already recognized utterance.
+            # Keep the original tools and commit fence, and let the same model
+            # choose the action without re-running the acoustic classifier chain.
+            return self._retry_live_opening(history, media, tools, audio_index, max_new_tokens, cancelled)
         if candidate is None:
             return None
         if (os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {"stream-admission", "stream-incremental", "stream-private"}
@@ -1748,6 +1757,40 @@ class OrnithBackplane:
             on_speech_approved()
         return NativeAssistantTurn(text, ())
 
+    def _retry_live_opening(self, history, media, tools, audio_index, max_new_tokens, cancelled):
+        menu = self._speculative_tools(tools, history, audio_index)
+        prompt = self._speculative_prompt(history, audio_index, "native")
+        prompt[-1]["content"] = media.reference_transcript
+        prompt = _system_instruction(prompt, (
+            "The first proposal could not be delivered. Answer the caller directly or use the available "
+            "tools to resolve their request. Use a brief acknowledgment with the call. "
+            "Choose the conversation disposition when the caller is addressing someone else."
+        ))
+        try:
+            message = self._chat(prompt, tools=menu, tool_choice="auto", max_tokens=max_new_tokens,
+                                 chat_template_kwargs={"enable_thinking": False}, timing_stage="native_opening_retry")
+            if cancelled.is_set():
+                return None
+            turn = validate_visible_turn(self._decode(message, menu))
+            if any(call.name == CONTROL_NAME for call in turn.calls):
+                if len(turn.calls) != 1:
+                    return None
+                control = next(item for item in menu if item["function"]["name"] == CONTROL_NAME)
+                Draft202012Validator(control["function"]["parameters"]).validate(turn.calls[0].arguments)
+                action = turn.calls[0].arguments
+                if action["action"] == "ignore":
+                    return NativeAssistantTurn("", (), disposition="ignored")
+                turn = NativeAssistantTurn(action.get("text", ""), ())
+            turn = _spoken_turn(self._unwrap_opening(turn, media.reference_transcript))
+            if not turn.calls and not turn.text.strip():
+                return None
+            media.user_text = media.reference_transcript
+            media.admission_pcm = media.admission_pcm or media.pcm
+            media.speculative_response = media.speculative_native_turn = None
+            return turn
+        except (ValueError, RuntimeError, ValidationError, httpx.HTTPError):
+            return None
+
     def prepare_speculative_conversation_media(self, history, audio_index, media, cancelled, *, on_speech_prefix=None,
                                                tools=(), max_new_tokens=768, on_speech_approved=None):
         """Start the trained direct response while independent recognition runs on the CPU."""
@@ -1770,7 +1813,8 @@ class OrnithBackplane:
         media.reference_recognition = recognition
 
         def record_reference(result):
-            if not cancelled.is_set() and not result.cancelled() and result.exception() is None:
+            if (not cancelled.is_set() and not result.cancelled() and result.exception() is None
+                    and media.reference_transcript is None):
                 media.reference_transcript = result.result()
 
         recognition.add_done_callback(record_reference)
@@ -1850,6 +1894,19 @@ class OrnithBackplane:
                                        character_count=len(recognized or ""), thinking_enabled=False)
                 if cancelled.is_set():
                     return
+                media.reference_transcript = recognized
+                if media.hardware_reference and not recognized:
+                    # A hardware loopback can leave a brief residual at onset.
+                    # Let the native acoustic model check the original waveform
+                    # before releasing speech or tools on an empty transcript.
+                    try:
+                        recognized = self._recognize(pcm, retry_empty=True)["speech_transcript"]
+                    except NoIntelligibleSpeech:
+                        media.speculative_response = {"decision": "elsewhere", "speech": ""}
+                        return
+                    if cancelled.is_set():
+                        return
+                    media.reference_transcript = recognized
                 # An independent observation can disambiguate lexical content
                 # while the model retains the original acoustic input and tools.
                 if recognized:

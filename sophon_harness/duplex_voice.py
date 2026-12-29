@@ -170,6 +170,7 @@ class DuplexVoice:
         self.stream_native_speech = (self.adaptive_playback and native_floor
                                      and os.environ.get("PHOSPHOR_STREAMING_PLAYBACK") == "1")
         self.direct_playback = False
+        self.hardware_reference = False
         reasoning_ms = profile.get("reasoning_prebuffer_ms", 1_200)
         if type(reasoning_ms) is not int or not 0 <= reasoning_ms <= 2_000:
             raise ValueError("reasoning_prebuffer_ms must be an integer between 0 and 2000")
@@ -273,6 +274,8 @@ class DuplexVoice:
                 return
             user = {"role": "user", "content": ""}
             model_audio = turn.media = self.embed(turn.pcm, cancelled)
+            if self.hardware_reference:
+                model_audio.hardware_reference = True
             try:
                 native_options = {"activity_observer": lambda **fields: self.log(generation=turn.generation, **fields)}
                 if turn.resource_future is not None:
@@ -1034,6 +1037,7 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                                        reasoning_player=progress_player,
                                        preferences_root=preferences_root)
                     loop.direct_playback = bool(direct)
+                    loop.hardware_reference = hardware_echo is not None
 
                     def verify_route(pid):
                         sources = _inventory("sources")
