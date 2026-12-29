@@ -2,7 +2,7 @@
 
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from hashlib import sha256
 import os
@@ -24,6 +24,8 @@ from training_suite.sophon_acoustic_session import (
 from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame, NativeSpeechSegmentDone, NativeToolResult
 
 from .episode_recording import EpisodeRecorder
+from .alsa_duplex import duplex_card, reserve_card, restore_profile, profile_record
+from .control import write_file
 from .alsa_playback import direct_device, start_direct_player
 from .ornith import InvalidAcousticEvidence, NoIntelligibleSpeech, OrnithBackplane
 from .personality import prompt_suffix
@@ -887,10 +889,13 @@ def _live_validation_audio(enabled, log):
         yield receiver
 
 
-def _capture_stream(source, channels, channel, loop, verify_route, ready, replay):
+def _capture_stream(source, channels, channel, loop, verify_route, ready, replay, *, hardware_echo=None):
     command = ["parec", "--raw", "--device", source, "--format=s16le", "--rate=16000",
                f"--channels={channels}", "--latency-msec=35", "--client-name=Phosphor microphone",
                "--stream-name=Phosphor duplex input"]
+    if hardware_echo is not None:
+        command = ["arecord", "-D", source, "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "6",
+                   "--buffer-time=200000", "--period-time=20000"]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as capture:
         try:
             size = INPUT_FRAME_BYTES * channels
@@ -901,10 +906,17 @@ def _capture_stream(source, channels, channel, loop, verify_route, ready, replay
             fd = capture.stdout.fileno()
             last_capture = time.monotonic()
             check_at = last_capture + 0.25
+            peak = 0
             while True:
                 now = time.monotonic()
                 if now >= check_at:
-                    verify_route(capture.pid)
+                    if hardware_echo is None:
+                        verify_route(capture.pid)
+                    else:
+                        level = profile_record(loop.preferences_root).with_suffix(".level")
+                        with suppress(OSError):
+                            write_file(level, str(peak / 32768))
+                        peak = 0
                     check_at = now + 0.35
                 if select.select([fd], [], [], 0.015)[0]:
                     payload = os.read(fd, size - len(pending))
@@ -913,8 +925,12 @@ def _capture_stream(source, channels, channel, loop, verify_route, ready, replay
                     last_capture = time.monotonic()
                     pending.extend(payload)
                     if len(pending) == size:
-                        pcm = bytes(pending) if channels == 1 else np.frombuffer(
-                            pending, dtype="<i2").reshape(-1, channels)[:, channel].tobytes()
+                        if hardware_echo is not None:
+                            pcm = hardware_echo.process(np.frombuffer(pending, dtype="<i2").reshape(-1, channels))
+                            peak = max(peak, np.abs(np.frombuffer(pcm, dtype="<i2").astype(np.int32)).max())
+                        else:
+                            pcm = bytes(pending) if channels == 1 else np.frombuffer(
+                                pending, dtype="<i2").reshape(-1, channels)[:, channel].tobytes()
                         pending.clear()
                         if replay is not None:
                             # Recorded-input qualification uses the actual capture
@@ -964,7 +980,6 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
 
     turn_policy = load_turn_policy(log, backplane=runtime.backplane)
     history = deque(maxlen=6)
-    capture_channels, capture_channel = (1, 0) if with_aec else (channels, channel)
     waiting = False
     validation_audio = profile.get("live_validation_audio") is True
     validation_recording = validation_audio and profile.get("live_validation_record_memory") is True
@@ -974,13 +989,26 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
     with _stop_on_signal(), recording as recorder, _live_validation_audio(validation_audio, log) as replay:
         while True:
             try:
+                if preferences_root is not None:
+                    restore_profile(preferences_root)
                 physical = prefer_high_fidelity_output(*select_devices(source, sink, prefer_default=prefer_default))
                 direct = None
                 if profile.get("direct_usb_playback") and physical[1].startswith("alsa_output.usb-"):
                     direct = direct_device(physical[1])
-                with echo_cancel(*physical, with_aec, channel=channel, full_mix=not validation_audio,
-                                 direct_output=bool(direct)) as (microphone, speaker):
-                    if with_aec:
+                card = None
+                if direct and with_aec and preferences_root is not None:
+                    card = duplex_card(*physical, channels, channel)
+                capture_channels, capture_channel = (1, 0) if with_aec and not card else (channels, channel)
+                with ExitStack() as routes:
+                    hardware_echo = None
+                    if card:
+                        hardware_echo = routes.enter_context(reserve_card(preferences_root, card, *physical, direct))
+                        microphone, speaker = direct, None
+                        log(event="voice_input_selected", backend="alsa", echo_reference="hardware", channels=channels)
+                    else:
+                        microphone, speaker = routes.enter_context(echo_cancel(
+                            *physical, with_aec, channel=channel, full_mix=not validation_audio, direct_output=bool(direct)))
+                    if with_aec and not card:
                         reference = "phosphor" if direct or speaker != physical[1] else "speaker_mix"
                         log(event="echo_reference_ready", reference=reference)
                     if direct:
@@ -1029,7 +1057,7 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                             log(event="voice_synthesis_warmup", received_pcm_bytes=pcm_bytes,
                                 elapsed_s=round(time.monotonic() - started, 3))
                         _capture_stream(microphone, capture_channels, capture_channel, loop,
-                                        verify_route, listening, replay)
+                                        verify_route, listening, replay, hardware_echo=hardware_echo)
                     finally:
                         loop.close()
             except AudioRouteChanged as error:

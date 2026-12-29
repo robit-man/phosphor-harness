@@ -122,7 +122,7 @@ class DesktopDialogs:
             def probe():
                 route = active_audio() if self.running else None
                 try:
-                    level = input_level(microphone_id)
+                    level = input_level(microphone_id, self.root)
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as failure:
                     return route, 0, str(failure)
                 return route, level, None
@@ -158,7 +158,7 @@ class DesktopDialogs:
             def play(_button):
                 picked, level = speaker.get_active_id(), volume.get_value_as_int()
                 use_direct = direct.get_sensitive() and direct.get_active()
-                self.background(lambda: test_speaker(picked, level, direct=use_direct),
+                self.background(lambda: test_speaker(picked, level, direct=use_direct, root=self.root),
                                 lambda _result, error: detail.set_text(error or "Speaker test finished.")
                                 if not handle.closed else None)
             test.connect("clicked", play)
@@ -169,7 +169,7 @@ class DesktopDialogs:
             }))
             handle.poll(1, refresh)
 
-        self.background(audio_devices, show)
+        self.background(lambda: audio_devices(self.root), show)
 
     def test_voice(self):
         handle = SettingsDialog("Test voice", save=False)

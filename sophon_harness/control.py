@@ -295,7 +295,14 @@ def main():
         elif args.command == "start-managed-prism":
             manage_prism_backend(args.root, "start")
         elif args.command == "stop-managed-prism":
-            manage_prism_backend(args.root, "stop")
+            try:
+                manage_prism_backend(args.root, "stop")
+            finally:
+                if __package__:
+                    from .alsa_duplex import restore_profile
+                else:
+                    from alsa_duplex import restore_profile
+                restore_profile(args.root)
         elif args.command == "ensure-tray":
             if __package__:
                 from .tray_reload import ensure_tray

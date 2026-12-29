@@ -267,3 +267,59 @@ def test_reference_congestion_cannot_block_direct_speech():
     hardware = BytesIO()
     _copy(BufferedReader(BytesIO(data)), hardware, BusyReference(), 1.0)
     assert hardware.getvalue() == data
+
+
+def test_paired_usb_card_is_reserved_and_restored_on_capture_failure(tmp_path, monkeypatch):
+    from sophon_harness import alsa_duplex, alsa_echo, desktop_audio
+
+    source = "alsa_input.usb-ReSpeaker.analog-surround-51"
+    sink = "alsa_output.usb-ReSpeaker.iec958-stereo"
+    device = "plughw:CARD=Array,DEV=0"
+    card = {"name": "alsa_card.usb-ReSpeaker", "active_profile": "duplex", "profiles": {"off": {}, "duplex": {}}}
+    props = {"device.name": card["name"], "alsa.id": "Array", "alsa.device": "0"}
+    devices = {"cards": [card], "sources": [{"name": source, "properties": props}],
+               "sinks": [{"name": sink, "properties": props.copy()}]}
+    monkeypatch.setattr(alsa_duplex, "_inventory", devices.get)
+    monkeypatch.setattr(alsa_duplex.shutil, "which", lambda _: "/usr/bin/arecord")
+    echo = unittest.mock.Mock()
+    monkeypatch.setattr(alsa_echo, "HardwareEcho", lambda: echo)
+
+    def switch(command, name, value):
+        assert command == "set-card-profile" and name == card["name"]
+        card["active_profile"] = value
+
+    monkeypatch.setattr(alsa_duplex, "_pactl", switch)
+    assert alsa_duplex.duplex_card(source, sink, 6, 0) == card
+    assert alsa_duplex.duplex_card(source, sink, 2, 0) is None
+    assert alsa_duplex.duplex_card(source, sink, 6, 1) is None
+    devices["sinks"][0]["properties"]["alsa.id"] = "Other"
+    assert alsa_duplex.duplex_card(source, sink, 6, 0) is None
+    with unittest.TestCase().assertRaises(AudioRouteChanged):
+        with alsa_duplex.reserve_card(tmp_path, card, source, sink, device):
+            assert card["active_profile"] == "off"
+            monkeypatch.setattr(desktop_audio, "_inventory", lambda _: [])
+            inputs, outputs = desktop_audio.audio_devices(tmp_path)
+            assert source in dict(inputs) and sink in dict(outputs)
+            raise AudioRouteChanged("capture ended")
+    assert card["active_profile"] == "duplex"
+    assert not alsa_duplex.profile_record(tmp_path).exists()
+    echo.close.assert_called_once()
+
+
+def test_hardware_echo_keeps_the_selected_mic_during_silence():
+    import numpy as np
+    import pytest
+    from sophon_harness.alsa_echo import HardwareEcho
+
+    try:
+        echo = HardwareEcho()
+    except OSError:
+        pytest.skip("libspeexdsp is unavailable")
+    try:
+        frame = np.zeros((320, 6), dtype=np.int16)
+        frame[:, 0] = np.arange(320)
+        assert echo.process(frame) == frame[:, 0].tobytes()
+        frame[:, 5] = 4000
+        assert echo.process(frame) == bytes(640)
+    finally:
+        echo.close()

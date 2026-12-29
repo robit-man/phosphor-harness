@@ -10,22 +10,34 @@ from io import BytesIO
 
 if __package__:
     from .pulse_audio import _inventory, _pactl
+    from .alsa_duplex import profile_record
+    from .control import read_json
 else:
     from pulse_audio import _inventory, _pactl
+    from alsa_duplex import profile_record
+    from control import read_json
 
 
 VOICE_UNIT = "phosphor.service"
 
 
-def audio_devices():
+def audio_devices(root=None):
+    direct = read_json(profile_record(root), {}) if root else {}
+
     def devices(kind):
-        return [(item["name"], item.get("description", item["name"])) for item in _inventory(kind)
-                if not item["name"].endswith(".monitor") and not item["name"].startswith("phosphor_duplex_")]
+        names = [(item["name"], item.get("description", item["name"])) for item in _inventory(kind)
+                 if not item["name"].endswith(".monitor") and not item["name"].startswith("phosphor_duplex_")]
+        reserved = direct.get("source" if kind == "sources" else "sink")
+        if reserved and reserved not in dict(names):
+            names.append((reserved, f"Direct ALSA · {reserved}"))
+        return names
 
     return devices("sources"), devices("sinks")
 
 
-def input_level(device):
+def input_level(device, root=None):
+    if root and device and read_json(profile_record(root), {}).get("source") == device:
+        return float(profile_record(root).with_suffix(".level").read_text())
     device = device or _pactl("get-default-source").strip()
     if not device or device.endswith(".monitor"):
         raise ValueError("Choose a microphone input.")
@@ -45,7 +57,7 @@ def input_level(device):
     return min(1, max(abs(sample) for sample in samples) / 32768)
 
 
-def test_speaker(device, volume, *, direct=False):
+def test_speaker(device, volume, *, direct=False, root=None):
     if volume == 0:
         raise ValueError("Raise playback volume above zero before testing the speaker.")
     audio = BytesIO()
@@ -61,7 +73,9 @@ def test_speaker(device, volume, *, direct=False):
             from .alsa_playback import direct_device, start_direct_player
         else:
             from alsa_playback import direct_device, start_direct_player
-        player = start_direct_player(direct_device(device), None, volume / 100)
+        reserved = read_json(profile_record(root), {}) if root else {}
+        target = reserved["device"] if reserved.get("sink") == device else direct_device(device)
+        player = start_direct_player(target, None, volume / 100)
         try:
             player.communicate(input=pcm.tobytes(), timeout=4)
             if player.returncode:

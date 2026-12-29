@@ -212,6 +212,11 @@ elif [[ -d /usr/local/share/ollama-unify ]]; then
 fi
 
 packages=()
+if [[ "$prepare" == no ]] && [[ -f "$root/preferences.json" ]] &&
+    /usr/bin/python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("direct_usb_playback") is not True)' "$root/preferences.json"; then
+    need arecord || packages+=(alsa-utils)
+    /usr/bin/python3 -c 'import ctypes; ctypes.CDLL("libspeexdsp.so.1")' 2>/dev/null || packages+=(libspeexdsp1)
+fi
 for requirement in git:git curl:curl cmake:cmake g++:build-essential pkg-config:pkg-config \
     ffmpeg:ffmpeg pactl:pulseaudio-utils v4l2-ctl:v4l-utils tmux:tmux flock:util-linux; do
     need "${requirement%%:*}" || packages+=("${requirement#*:}")

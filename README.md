@@ -157,6 +157,20 @@ exclusive playback. The setting persists across service and package updates.
 The journal records the active backend in `voice_output_selected`.
 The direct player drains a completed speech segment before waiting for the
 next tool result. Its private echo route carries only the harness audio.
+
+When the selected microphone and speaker are on the same six-channel
+ReSpeaker array, direct USB playback with echo cancellation also selects
+ALSA capture automatically. Phosphor reserves that card while listening.
+Desktop applications can use the array again when the listener stops. The
+service saves the original card profile in `state/alsa-duplex.json` before
+releasing the desktop stream and restores it on exit or recovery. The tray
+reads its microphone level from the active capture stream.
+
+This route requires `arecord`, `aplay` and `libspeexdsp.so.1`. It uses
+the array's processed microphone when the speaker is quiet. During playback
+it filters the four raw microphones against the synchronized sixth channel
+to reduce acoustic feedback. Check `voice_input_selected` and
+`voice_output_selected` in the service journal for the active backends.
 The native 9B turn detector runs three acoustic checks before opening the
 microphone. Each cold check has a 90-second request timeout to allow for
 loading mapped weights. Live assessments keep the eight-second timeout.
