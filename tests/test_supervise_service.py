@@ -83,7 +83,7 @@ def test_measured_context_pressure_cap_survives_independent_service_restart(tmp_
     settings = tmp_path / "settings"
     settings.write_text(f"weights={weights}\nstate={state}\ncontext=auto\n")
     (tmp_path / "run_service.sh").write_text(
-        'echo "${PHOSPHOR_RECOVERY_MAX_CONTEXT:-auto}" >> "$ATTEMPTS"\n'
+        'echo "${PHOSPHOR_RECOVERY_MAX_CONTEXT:-auto} $PHOSPHOR_MEMORY_RECOVERY" >> "$ATTEMPTS"\n'
         'if (( $(wc -l < "$ATTEMPTS") == 1 )); then echo 65536 > "$PHOSPHOR_CONTEXT_ATTEMPT_FILE"; exit 75; fi\n'
         'exit 0\n'
     )
@@ -103,4 +103,6 @@ def test_measured_context_pressure_cap_survives_independent_service_restart(tmp_
     (tmp_path / "preferences.json").unlink()
     model.write_text("different fixture model")
     assert subprocess.run(command, env=environment, capture_output=True, timeout=5).returncode == 0
-    assert attempts.read_text().splitlines() == ["auto", "32768", "32768", "32768", "auto", "auto"]
+    assert attempts.read_text().splitlines() == [
+        "auto 0", "32768 1", "32768 0", "32768 0", "auto 0", "auto 0",
+    ]

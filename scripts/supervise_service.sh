@@ -18,8 +18,9 @@ if [[ -f ${1:-} ]]; then
         if [[ -n "$cap_signature" && -f "$cap_file" ]]; then
             read -r saved_signature saved_cap < "$cap_file" || :
             if [[ ${saved_signature:-} == "$cap_signature" && ${saved_cap:-} =~ ^[0-9]+$ ]] && ((saved_cap >= 4096)); then
+                # Persist the measured context ceiling. A fresh worker measures
+                # available memory again before choosing its CUDA placement.
                 context_cap=$saved_cap
-                recovering=1
             fi
         fi
     fi

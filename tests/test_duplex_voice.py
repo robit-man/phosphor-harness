@@ -373,18 +373,23 @@ class DuplexVoiceTests(unittest.TestCase):
         from sophon_harness.duplex_voice import _Turn
         from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone
 
-        with patch.dict("os.environ", {"PHOSPHOR_UNIFIED_MEMORY": "1"}):
-            loop, _, _, _, _ = self.make_loop({}, with_tool=False, prebuffer_ms=900)
-        turn = _Turn(1, generation=1, committed_at=0)
-        loop._event(turn, NativeAssistantTurn("An audible answer.", ()))
-        frame = NativeSpeechFrame(b"\x11\x11" * 12000)
-        with patch("sophon_harness.duplex_voice.time.monotonic", side_effect=[0.2, 0.2, 0.9, 1.6, 2.3]):
-            for _ in range(4):
-                loop._event(turn, frame)
-        self.assertFalse(loop._playback_ready(turn))
-        loop._event(turn, NativeSpeechSegmentDone())
-        self.assertTrue(loop._playback_ready(turn))
-        self.assertEqual(loop.pending_audio, frame.pcm * 4)
+        for streaming in ("0", "1"):
+            with self.subTest(streaming=streaming), patch.dict("os.environ", {
+                "PHOSPHOR_UNIFIED_MEMORY": "1",
+                "PHOSPHOR_TEST_MODEL_FLOOR": "phosphor",
+                "PHOSPHOR_STREAMING_PLAYBACK": streaming,
+            }):
+                loop, _, _, _, _ = self.make_loop({}, with_tool=False, prebuffer_ms=200)
+                turn = _Turn(1, generation=1, committed_at=0)
+                loop._event(turn, NativeAssistantTurn("An audible answer.", ()))
+                frame = NativeSpeechFrame(b"\x11\x11" * 12000)
+                with patch("sophon_harness.duplex_voice.time.monotonic", side_effect=[0.2, 0.2, 0.9, 1.6, 2.3]):
+                    for _ in range(4):
+                        loop._event(turn, frame)
+                self.assertFalse(loop._playback_ready(turn))
+                loop._event(turn, NativeSpeechSegmentDone())
+                self.assertTrue(loop._playback_ready(turn))
+                self.assertEqual(loop.pending_audio, frame.pcm * 4)
 
     def test_native_stream_releases_approved_frames_on_refill(self):
         from sophon_harness.duplex_voice import _Turn

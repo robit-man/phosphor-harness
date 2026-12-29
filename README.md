@@ -124,6 +124,11 @@ On native Phosphor with Jetson and automatic context, a cold start uses at
 most 16,384 tokens across both slots. With less than 12 GiB available after
 Talker startup, the initial ceiling is 8,192 tokens. A saved pressure limit
 can lower it. The idle headroom check can raise it after the service starts.
+The ceiling survives a restart. Each fresh start measures free memory and
+chooses placement again. A pressure retry uses the conservative profile for
+that attempt. On Jetson the Talker can stream while some backplane layers
+run on the CPU. If PCM arrives slower than playback, the player waits for
+the segment to finish or the bounded buffer to fill before starting.
 The native Talker maps the original text embedding table and transfers only
 the requested rows. Its CUDA graph keeps BF16 matrices in their compute dtype.
 The E2 renderer returns FP32 activations to the convolution and vocoder path.

@@ -756,9 +756,10 @@ class DuplexVoice:
         if len(self.pending_audio) < self.prebuffer_bytes:
             return False
         if self.stream_native_speech:
-            # Buffer the first two Talker blocks and refill as soon as another
-            # block is ready. Waiting for the complete segment here can leave
-            # a long silence even though the decoder is already producing PCM.
+            # A slow producer would drain the lead and leave a gap between
+            # blocks. Recheck the rate on each arrival until the segment ends.
+            if 0 < turn.synthesis_rate < 1.0 and len(self.pending_audio) < MAX_PLAYBACK_LEAD_BYTES:
+                return False
             lead_ms = 320 if turn.first_pcm else 480
             return len(self.pending_audio) >= lead_ms * PLAYBACK_BYTES_PER_SECOND // 1000
         if not self.adaptive_playback or len(self.pending_audio) >= MAX_PLAYBACK_LEAD_BYTES:
