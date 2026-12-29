@@ -17,6 +17,20 @@ def profile_record(root):
     return Path(root) / "state" / "alsa-duplex.json"
 
 
+def installed_route(root, source, sink):
+    """An in-place upgrade can inspect the active array while its desktop profile is off."""
+    saved = read_json(profile_record(root), {})
+    if not saved or not (Path(root) / "state" / "voice.ready").is_file():
+        return None
+    if source and source != saved["source"]:
+        return None
+    if sink and sink != saved["sink"] and sink.rsplit(".", 1)[0] != saved["sink"]:
+        return None
+    if not any(item["name"] == saved["card"] and item["active_profile"] == "off" for item in _inventory("cards")):
+        return None
+    return saved["source"], saved["sink"], 6
+
+
 def restore_profile(root):
     """Recover after normal exit, service termination or an interrupted startup."""
     record = profile_record(root)

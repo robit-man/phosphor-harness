@@ -291,16 +291,20 @@ if [[ "$prepare" == no ]]; then
     systemctl --user list-units --no-legend >/dev/null || fail "log in to a Linux session with a systemd user manager"
     detected_route=$(PYTHONPATH="$here" "$python" -c '
 import sys
+from sophon_harness.alsa_duplex import installed_route
 from sophon_harness.pulse_audio import AudioRouteChanged, select_devices
 try:
-    print(*select_devices(sys.argv[1] or None, sys.argv[2] or None, prefer_default=True), sep="\n")
+    source, sink, root, upgrade = sys.argv[1:]
+    reserved = installed_route(root, source, sink) if upgrade == "yes" else None
+    print(*(reserved or select_devices(source or None, sink or None, prefer_default=True)), sep="\n")
 except AudioRouteChanged as error:
     sys.exit(str(error))
-' "$microphone" "$speaker") ||
+' "$microphone" "$speaker" "$root" "$upgrade") ||
         fail "choose a microphone and speaker in system audio settings, or specify them with --manual"
     mapfile -t route <<< "$detected_route"
     detected_microphone=${route[0]}
     detected_speaker=${route[1]:-}
+    channels=${channels:-${route[2]:-}}
     [[ -n "$detected_microphone" && "$detected_microphone" != *.monitor && -n "$detected_speaker" ]] ||
         fail "choose a microphone and speaker in system audio settings, or specify them with --manual"
     if [[ -z "$channels" ]]; then

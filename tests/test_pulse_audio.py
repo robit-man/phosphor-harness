@@ -297,12 +297,16 @@ def test_paired_usb_card_is_reserved_and_restored_on_capture_failure(tmp_path, m
     with unittest.TestCase().assertRaises(AudioRouteChanged):
         with alsa_duplex.reserve_card(tmp_path, card, source, sink, device):
             assert card["active_profile"] == "off"
+            (tmp_path / "state" / "voice.ready").touch()
+            assert alsa_duplex.installed_route(tmp_path, source, sink + ".2") == (source, sink, 6)
+            assert alsa_duplex.installed_route(tmp_path, source, "alsa_output.usb-other") is None
             monkeypatch.setattr(desktop_audio, "_inventory", lambda _: [])
             inputs, outputs = desktop_audio.audio_devices(tmp_path)
             assert source in dict(inputs) and sink in dict(outputs)
             raise AudioRouteChanged("capture ended")
     assert card["active_profile"] == "duplex"
     assert not alsa_duplex.profile_record(tmp_path).exists()
+    assert alsa_duplex.installed_route(tmp_path, source, sink) is None
     echo.close.assert_called_once()
 
 
