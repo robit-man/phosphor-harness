@@ -135,8 +135,8 @@ The E2 renderer returns FP32 activations to the convolution and vocoder path.
 At 4,096 tokens per slot the reply and independent recognition run in parallel.
 The initial tool menu stays stable across draft revisions so the server can
 reuse the native prompt. A resumed speaker still cancels the pending draft.
-Local Phosphor uses the pinned Silero model to detect speech on the 20 ms
-capture clock. The 9B acoustic model still decides when a turn may commit.
+Local Phosphor and native Prism use the pinned Silero model to detect speech
+on the 20 ms capture clock. Each acoustic model decides when a turn may commit.
 The live input ring retains the most recent 30 seconds of continuous input.
 Long microphone activity can roll past this limit while a staged draft keeps
 its original audio snapshot. A commit only consumes the remaining frames
@@ -153,6 +153,8 @@ player feeds the original PCM to ALSA and sends a copy to a private echo
 reference when echo cancellation is on. Keep the device available for
 exclusive playback. The setting persists across service and package updates.
 The journal records the active backend in `voice_output_selected`.
+The direct player drains a completed speech segment before waiting for the
+next tool result. Its private echo route carries only the harness audio.
 The native 9B turn detector runs three acoustic checks before opening the
 microphone. Each cold check has a 90-second request timeout to allow for
 loading mapped weights. Live assessments keep the eight-second timeout.

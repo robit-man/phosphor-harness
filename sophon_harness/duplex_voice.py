@@ -167,6 +167,7 @@ class DuplexVoice:
         self.adaptive_playback = os.environ.get("PHOSPHOR_UNIFIED_MEMORY") == "1" and prebuffer_ms > 0
         self.stream_native_speech = (self.adaptive_playback and native_floor
                                      and os.environ.get("PHOSPHOR_STREAMING_PLAYBACK") == "1")
+        self.direct_playback = False
         reasoning_ms = profile.get("reasoning_prebuffer_ms", 1_200)
         if type(reasoning_ms) is not int or not 0 <= reasoning_ms <= 2_000:
             raise ValueError("reasoning_prebuffer_ms must be an integer between 0 and 2000")
@@ -761,6 +762,12 @@ class DuplexVoice:
             # blocks. Recheck the rate on each arrival until the segment ends.
             if 0 < turn.synthesis_rate < 1.0 and len(self.pending_audio) < MAX_PLAYBACK_LEAD_BYTES:
                 return False
+            if self.direct_playback:
+                # Private speech can arrive as a burst at commit. Measure
+                # the subsequent decoder cadence before opening the device.
+                if turn.first_frame_at is None or time.monotonic() - turn.first_frame_at < 0.25:
+                    return False
+                return len(self.pending_audio) >= PLAYBACK_BYTES_PER_SECOND
             lead_ms = 320 if turn.first_pcm else 480
             return len(self.pending_audio) >= lead_ms * PLAYBACK_BYTES_PER_SECOND // 1000
         if not self.adaptive_playback or len(self.pending_audio) >= MAX_PLAYBACK_LEAD_BYTES:
@@ -778,6 +785,13 @@ class DuplexVoice:
         turn = self.turn
         if turn is None or turn.committed_at is None or getattr(self.boundary, "interruption_pending", False):
             return
+        if self.direct_playback and self.player is not None and self.player.stdin.closed:
+            if self.player.poll() is None:
+                return
+            if self.player.returncode:
+                turn.failed = True
+                turn.failure_type = "PlaybackPipeClosed"
+            self.player = None
         while not turn.ended and (not self.pending_audio or not self._playback_ready(turn)):
             output = self.session.receive(timeout=0)
             if output is None:
@@ -826,7 +840,8 @@ class DuplexVoice:
             del self.pending_audio[:written]
         elif self.player is None and not turn.ignored:
             self._play_progress(turn)
-        if turn.ended and self.player is not None and not self.pending_audio and not self.player.stdin.closed:
+        drain = turn.ended or (self.direct_playback and turn.segment_complete)
+        if drain and self.player is not None and not self.pending_audio and not self.player.stdin.closed:
             self.player.stdin.close()
         if turn.ended and (self.player is None or self.player.poll() is not None):
             self._stop_progress()
@@ -989,6 +1004,7 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                                        progress_enabled=progress_enabled,
                                        reasoning_player=progress_player,
                                        preferences_root=preferences_root)
+                    loop.direct_playback = bool(direct)
 
                     def verify_route(pid):
                         sources = _inventory("sources")

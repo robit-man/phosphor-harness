@@ -294,6 +294,29 @@ class DuplexVoiceTests(unittest.TestCase):
         self.assertEqual(turn.speech[-1].end, 40)
         self.assertEqual(events[-1]["event"], "voice_progress_segment_done")
 
+    def test_direct_player_drains_each_completed_segment_during_tool_wait(self):
+        from sophon_harness.duplex_voice import _Turn
+        from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone
+
+        loop, _, _, _, _ = self.make_loop({}, with_tool=False)
+        loop.direct_playback = True
+        turn = loop.turn = _Turn(1, generation=2, committed_at=time.monotonic())
+        call = NativeToolCall("check", "inspect", {})
+        loop._event(turn, NativeAssistantTurn("Checking.", (call,)))
+        loop._event(turn, NativeSpeechFrame(b"\x11\x11" * 1000))
+        loop._event(turn, NativeSpeechSegmentDone())
+        loop.play()
+        self.assertTrue(loop.player.stdin.closed)
+        self.play_until(loop, lambda: loop.player is None)
+        self.assertIs(loop.turn, turn)
+        self.assertFalse(turn.ended)
+        loop._event(turn, NativeAssistantTurn("Finished.", ()))
+        loop._event(turn, NativeSpeechFrame(b"\x22\x22" * 1000))
+        loop._event(turn, NativeSpeechSegmentDone())
+        loop.play()
+        self.assertEqual(turn.submitted, 4000)
+        self.assertTrue(loop.player.stdin.closed)
+
     def test_resuming_a_draft_keeps_audio_and_prevents_speculative_tool_execution(self):
         loop, backplane, speech, tools, events = self.make_loop({
             0: [SpeechBoundary("speech_started", 0)],

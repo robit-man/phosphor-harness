@@ -67,6 +67,22 @@ def test_prism_reasoning_options_match_the_installed_client(tmp_path):
     assert callback() == "low"
 
 
+def test_prism_silero_filters_background_energy_before_requesting_the_native_floor(monkeypatch):
+    from sophon_harness.learned_duplex import load_turn_policy, speech_boundaries
+
+    monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "prism")
+    monkeypatch.setenv("PHOSPHOR_NATIVE_DUPLEX_TIMING", "1")
+    policy = load_turn_policy(lambda **_: None)
+    scores = iter([0.01] * 30 + [0.99] * 6)
+    detector = speech_boundaries(policy, lambda **_: None, lambda _: [next(scores)], 512, start_ms=256)
+    background = b"\x40\x06" * 320
+    assert not any(detector.feed(seq, background) for seq in range(30))
+    assert not detector.has_pending_speech
+    events = [event.kind for seq in range(30, 36) for event in detector.feed(seq, background)]
+    assert events == ["speech_started"]
+    assert detector.remote_turn_policy is policy
+
+
 def test_prism_observatory_trace_options_support_legacy_clients():
     from sophon_harness.prism import trace_options
 

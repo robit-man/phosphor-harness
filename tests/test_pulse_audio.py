@@ -106,6 +106,7 @@ class PulseAudioTests(unittest.TestCase):
                 self.assertIn("monitor.mode = true", command)
                 self.assertIn('target.object = "phosphor_duplex_123_selected_input"', command)
                 self.assertIn('target.object = "speaker"', command)
+                self.assertIn('sink.props = { node.name = phosphor_duplex_123_reference', command)
             process.terminate.assert_called_once()
             self.assertEqual(pactl.call_args_list[-1], call("unload-module", "30"))
 

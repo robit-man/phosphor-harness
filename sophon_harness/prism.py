@@ -21,6 +21,8 @@ from .pulse_audio import AudioRouteChanged, echo_cancel, playback_latency_ms, pr
 from .voice_activity import publish_activity
 from .runtime_observatory import publish_runtime_event
 
+CAPTURE_STALL_SECONDS = 10
+
 
 async def check_connection(config, token):
     from websockets.asyncio.client import connect
@@ -70,7 +72,7 @@ async def listen_route(args, config, token, prefs, route):
         # WebRTC processing is still available as an explicit preference.
         use_aec = prefs.get("echo_cancel", False)
         try:
-            microphone, speaker = routes.enter_context(echo_cancel(source, sink, use_aec))
+            microphone, speaker = routes.enter_context(echo_cancel(source, sink, use_aec, full_mix=True))
         except AudioRouteChanged:
             use_aec = False
             microphone, speaker = source, sink
@@ -135,6 +137,9 @@ async def listen_route(args, config, token, prefs, route):
                                 if not follow_in_place:
                                     raise AudioRouteChanged("The selected audio device changed.")
                                 changed = active
+                        # A stalled consumer can stop requesting frames even
+                        # while parec itself is healthy. Bound that wait too.
+                        capture_deadline.reschedule(loop.time() + CAPTURE_STALL_SECONDS)
                         yield bytes(len(frame)) if reply_active and not prefs.get("interrupt", True) else frame
                 finally:
                     await stop_process(recorder)
@@ -182,7 +187,7 @@ async def listen_route(args, config, token, prefs, route):
         if not options:
             log_event(args.root, "prism_reasoning_unavailable", reason="The installed Prism client uses the backend reasoning setting.")
         try:
-            async with aclosing(capture()) as frames:
+            async with aclosing(capture()) as frames, asyncio.timeout(None) as capture_deadline:
                 await run_live(config["url"], frames, boundaries, player,
                                lambda text: print(text, flush=True), report_event,
                                token=token, prebuffer_ms=prefs.get("buffer_ms", config["prebuffer_ms"]),
@@ -212,6 +217,7 @@ async def listen(args, config, token):
                 await asyncio.sleep(0.5)
             except (OSError, asyncio.TimeoutError, WebSocketException) as error:
                 # The backend restarts or loads its model; keep the client alive and reconnect when it is back.
+                log_event(args.root, "microphone_reconnecting", reason="Reconnecting to Prism.")
                 log_event(args.root, "prism_unavailable", reason=f"{type(error).__name__}: {error}"[:200])
                 await asyncio.sleep(3)
     except asyncio.CancelledError:

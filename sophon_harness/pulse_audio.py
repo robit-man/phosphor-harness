@@ -265,7 +265,7 @@ def _monitor_echo_cancel(source, sink, name):
         "{ monitor.mode = true audio.rate = 16000 audio.channels = 1 audio.position = [ MONO ] "
         f"capture.props = {{ node.name = {name}_capture target.object = {json.dumps(source)} }} "
         f"source.props = {{ node.name = {microphone} node.description = Phosphor }} "
-        f"playback.props = {{ node.name = {name}_reference target.object = {json.dumps(sink)} "
+        f"sink.props = {{ node.name = {name}_reference target.object = {json.dumps(sink)} "
         "stream.capture.sink = true } }"
     )
     process = subprocess.Popen(["pw-cli"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -325,7 +325,7 @@ def echo_cancel(source, sink, enabled, *, channel=0, full_mix=False, direct_outp
                     "channels=1", f"master_channel_map={positions[channel]}", "channel_map=mono", "remix=no",
                 ))
                 source = selected_source
-            if full_mix and shutil.which("pw-cli"):
+            if full_mix and not direct_output and shutil.which("pw-cli"):
                 server = json.loads(_pactl("-f", "json", "info")).get("server_name", "")
                 if "PipeWire" in server:
                     try:
