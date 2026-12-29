@@ -255,7 +255,10 @@ Categories=Utility;
         else:
             if selected_model(root) != "prism":
                 manage_prism_backend(root, "stop")
-            elif previous_version and previous_version != version and managed.get("runtime_managed") is True:
+            elif (previous_version and previous_version != version and managed.get("runtime_managed") is True
+                  and "--update-install" not in args):
+                # The updater restarts the listening unit after installation.
+                # Its stop and start hooks already own the backend lifecycle.
                 systemctl("try-restart", unit, timeout=120)
     if previous_version and previous_version != version:
         if __package__:

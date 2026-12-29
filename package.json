@@ -1,6 +1,6 @@
 {
   "name": "phosphor-harness",
-  "version": "0.4.148",
+  "version": "0.4.149",
   "description": "Local multimodal voice, vision and tool harness for Phosphor",
   "license": "Apache-2.0",
   "repository": {
@@ -8,6 +8,9 @@
     "url": "git+https://github.com/robit-man/phosphor-harness.git"
   },
   "homepage": "https://github.com/robit-man/phosphor-harness",
+  "scripts": {
+    "release": "python3 tools/release.py"
+  },
   "bin": {
     "phosphor": "./bin/phosphor.cjs"
   },

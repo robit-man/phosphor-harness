@@ -373,6 +373,10 @@ def test_managed_prism_runtime_is_refreshed_on_package_update(tmp_path, monkeypa
     commands.clear()
     control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.62", [])
     assert all(command[0] != "try-restart" for command in commands)
+    commands.clear()
+    control.install_desktop(tmp_path, code, tmp_path / "config", "0.4.63", ["--update-install"])
+    assert ("try-restart", "phosphor-prism-portal.service") in commands
+    assert ("try-restart", "phosphor-prism-backend.service") not in commands
 
 
 def test_registered_prism_weights_follow_listening_lifecycle(tmp_path, monkeypatch):

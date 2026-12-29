@@ -433,6 +433,22 @@ class DuplexVoiceTests(unittest.TestCase):
         loop._event(turn, NativeSpeechFrame(b"\x11\x11" * 7680))
         self.assertTrue(loop._playback_ready(turn))
 
+    def test_native_stream_uses_the_same_lead_with_both_hardware_drivers(self):
+        from sophon_harness.duplex_voice import _Turn
+        from training_suite.sophon_runtime import NativeSpeechFrame
+
+        with patch.dict("os.environ", {"PHOSPHOR_UNIFIED_MEMORY": "1", "PHOSPHOR_TEST_MODEL_FLOOR": "phosphor",
+                                       "PHOSPHOR_STREAMING_PLAYBACK": "1"}):
+            for direct in (False, True):
+                loop, _, _, _, _ = self.make_loop({}, with_tool=False, prebuffer_ms=200)
+                loop.direct_playback = direct
+                turn = _Turn(1, generation=1, committed_at=0)
+                with patch("sophon_harness.duplex_voice.time.monotonic", side_effect=[0.1, 0.1, 0.22]):
+                    loop._event(turn, NativeSpeechFrame(b"\x11\x11" * 3840))
+                    self.assertFalse(loop._playback_ready(turn))
+                    loop._event(turn, NativeSpeechFrame(b"\x11\x11" * 7680))
+                    self.assertTrue(loop._playback_ready(turn))
+
     def test_fast_synthesis_streams_and_rebuffer_waits_for_segment_end(self):
         from sophon_harness.duplex_voice import _Turn
         from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone

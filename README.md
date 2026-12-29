@@ -77,6 +77,28 @@ Automatic setup targets Ubuntu/Debian with a PulseAudio-compatible user session 
 
 Use `phosphor --doctor` to see the full L4T release, CUDA driver API level, integrated GPU compute capability and proposed runtime. Orin with CUDA 13.2 or newer uses PyTorch 2.13.0 and TorchAudio 2.11.1 from the CUDA 13.2 index in a separate environment. The installer still uses NVIDIA's JetPack 6 wheels on supported Orin installations with Python 3.10. Other ARM64 configurations use the matching CUDA 12.6 or CUDA 13.0 wheels or a compatible system installation. Setup runs FP16 and BF16 CUDA operations, the Talker's audio resampler and a CUDA mel spectrogram before marking the environment ready. A custom distribution can provide an existing environment with `--manual --voice-python`. The model requires an integrated NVIDIA GPU with compute capability 8.0 or newer, sufficient unified memory, and Python 3.10–3.12. [NVIDIA JetPack release archive](https://developer.nvidia.com/embedded/jetpack-archive) · [NVIDIA's Orin PyTorch configuration](https://github.com/NVIDIA/Isaac-GR00T/tree/main/scripts/deployment)
 
+### Release and automatic delivery
+
+The repository release command tests the committed tree with the pinned
+runtime dependencies available on `PYTHONPATH`. It packs that tree, pushes
+the commit and version tag to GitHub, compares every packaged file with the
+public source and publishes the candidate to npm under `duplex`. It checks
+the public archive and registry integrity before reporting success.
+
+```sh
+npm run release
+```
+
+After qualification, the same pipeline checks the tagged commit and public
+package again and promotes those exact bytes to `latest`.
+
+```sh
+npm run release -- --promote
+```
+
+Installed update timers fetch `latest`, verify the npm integrity field and
+preserve the local model, preferences and paused state.
+
 ### Backplane performance profiles (experimental)
 
 The local Ornith backplane already uses the verified model/projector pair, CUDA,
@@ -157,6 +179,13 @@ exclusive playback. The setting persists across service and package updates.
 The journal records the active backend in `voice_output_selected`.
 The direct player drains a completed speech segment before waiting for the
 next tool result. Its private echo route carries only the harness audio.
+The local 9B client uses the same streaming policy on both playback routes.
+Once the acoustic turn commits, a complete conversational sentence can play
+while the native decoder writes the rest of its answer. The client checks the
+sentence against the independent transcript and holds tool acknowledgments
+until the full call is validated. Both drivers honor the configured lead.
+A first packet without a measured production rate may need another packet.
+The player can buffer a longer segment if the renderer falls behind.
 
 When the selected microphone and speaker are on the same six-channel
 ReSpeaker array, direct USB playback with echo cancellation also selects

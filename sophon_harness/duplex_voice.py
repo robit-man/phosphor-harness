@@ -768,14 +768,11 @@ class DuplexVoice:
             # blocks. Recheck the rate on each arrival until the segment ends.
             if 0 < turn.synthesis_rate < 1.0 and len(self.pending_audio) < MAX_PLAYBACK_LEAD_BYTES:
                 return False
-            if self.direct_playback:
-                # Private speech can arrive as a burst at commit. Measure
-                # the subsequent decoder cadence before opening the device.
-                if turn.first_frame_at is None or time.monotonic() - turn.first_frame_at < 0.25:
-                    return False
-                return len(self.pending_audio) >= PLAYBACK_BYTES_PER_SECOND
-            lead_ms = 320 if turn.first_pcm else 480
-            return len(self.pending_audio) >= lead_ms * PLAYBACK_BYTES_PER_SECOND // 1000
+            # Both drivers can start at the configured lead. A first packet
+            # alone gives no rate estimate, so allow one more packet unless
+            # there is already enough PCM to cover a normal Talker interval.
+            return (turn.first_pcm or turn.synthesis_rate >= 1.0
+                    or len(self.pending_audio) >= 480 * PLAYBACK_BYTES_PER_SECOND // 1000)
         if not self.adaptive_playback or len(self.pending_audio) >= MAX_PLAYBACK_LEAD_BYTES:
             return True
         # A fixed startup buffer drains repeatedly when synthesis is slower

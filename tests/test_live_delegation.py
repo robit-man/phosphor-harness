@@ -153,6 +153,38 @@ def test_opening_only_prepares_complete_spoken_text():
     assert prefix('{"acknowledgment":123}') == ""
 
 
+@pytest.mark.parametrize("tool", [True, False])
+def test_live_first_sentence_can_stream_while_tool_openings_wait_for_validation(monkeypatch, tool):
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE", "native")
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION", "stream-private-evidence")
+    monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
+    reference = SimpleNamespace(recognize=lambda *_: "What is the weather like?", close=lambda: None)
+    approved, prepared = [], []
+    first = "The clouds have been gathering all morning."
+    answer = first + " It may rain later."
+
+    def generate(prompt, *, content_callback, **options):
+        if tool:
+            content_callback("I'll check the local forecast.", tool_opening=True)
+            assert not approved
+            return response("", "web_search", {"acknowledgment": "I'll check the local forecast."}).json()["choices"][0]["message"]
+        content_callback(first + " ")
+        assert approved == [True]
+        return {"content": answer, "tool_calls": []}
+
+    with OrnithBackplane("http://127.0.0.1", "phosphor", reference=reference) as model:
+        model.live_system_message = "Speak directly."
+        monkeypatch.setattr(model, "_chat", generate)
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+        turn = model.complete_direct_acoustic_turn(history, AudioTurn(bytes(3200)), [schema("web_search")],
+                                                   1, 160, Event(), on_speech_prefix=prepared.append,
+                                                   on_speech_approved=lambda: approved.append(True))
+    if tool:
+        assert turn.calls[0].name == "web_search" and not approved
+    else:
+        assert turn.text == answer and prepared == [first]
+
+
 @pytest.mark.parametrize("heard", ["", "Tell me about the river."])
 def test_hardware_echo_needs_acoustic_evidence_after_empty_recognition(monkeypatch, heard):
     from sophon_harness.ornith import NoIntelligibleSpeech

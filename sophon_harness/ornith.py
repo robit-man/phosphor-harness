@@ -1866,7 +1866,10 @@ class OrnithBackplane:
                 if sentence is not None:
                     permitted = False
                     if self.direct_acoustic_streaming:
-                        permitted = not self.live_delegation and not tool_opening and evidence_accepts(sentence)
+                        # A complete conversational sentence can be released
+                        # on the acoustic commit while the decoder continues.
+                        # Tool openings still require the completed native call.
+                        permitted = not tool_opening and evidence_accepts(sentence)
                         if not permitted and (on_speech_approved is None or approved):
                             return
                         sentence = _spoken_turn(NativeAssistantTurn(sentence, ())).text
