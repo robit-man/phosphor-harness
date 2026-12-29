@@ -797,7 +797,11 @@ class OrnithBackplane:
                             if first_content_ns is None and stream.parts and any(stream.parts):
                                 first_content_ns = time.monotonic_ns()
                             if content_callback is not None:
-                                content_callback("".join(stream.parts))
+                                text = "".join(stream.parts)
+                                if not text and self.live_delegation and stream.calls:
+                                    content_callback(self._opening_prefix(stream.calls[min(stream.calls)]), tool_opening=True)
+                                else:
+                                    content_callback(text)
                     return httpx.Response(response.status_code, json=stream.response(), request=request,
                                           extensions={"first_content_ns": first_content_ns})
                 finally:
@@ -1594,7 +1598,19 @@ class OrnithBackplane:
         if self.live_delegation:
             # One spoken turn chooses the family and can start the handoff.
             # Only the resulting task needs the family's full schemas.
-            native_tools = [tool for tool in tools if tool["function"]["name"] in {"shell", "delegate"}]
+            native_tools = []
+            for tool in tools:
+                function = tool["function"]
+                if function["name"] not in {"shell", "delegate"}:
+                    continue
+                parameters = function["parameters"]
+                opening = {"type": "string", "minLength": 1, "maxLength": 160,
+                           "description": "Brief spoken intention before this call. No result yet."}
+                properties = {"acknowledgment": opening, **parameters.get("properties", {})}
+                native_tools.append({**tool, "function": {**function, "parameters": {
+                    **parameters, "properties": properties,
+                    "required": ["acknowledgment", *parameters.get("required", ())],
+                }}})
         else:
             native_tools = active_tools(tools, history, audio_index)
         if not control_present(native_tools):
@@ -1778,7 +1794,7 @@ class OrnithBackplane:
                         and not prefixed_caller_reply(text, reference)
                         and not (self.incremental_acoustic_speech and partial_caller_reply(text, reference)))
 
-        def prepare_prefix(content):
+        def prepare_prefix(content, *, tool_opening=False):
             nonlocal prefix_sent, published_text, approved
             if (prefix_sent and not self.incremental_acoustic_speech) or cancelled.is_set():
                 return
@@ -1796,7 +1812,7 @@ class OrnithBackplane:
                 if sentence is not None:
                     permitted = False
                     if self.direct_acoustic_streaming:
-                        permitted = evidence_accepts(sentence)
+                        permitted = not tool_opening and evidence_accepts(sentence)
                         if not permitted and (on_speech_approved is None or approved):
                             return
                         sentence = _spoken_turn(NativeAssistantTurn(sentence, ())).text
@@ -1846,6 +1862,9 @@ class OrnithBackplane:
             schema_issues = []
             if native:
                 native_turn = validate_visible_turn(self._decode(message, native_tools))
+                if self.live_delegation and native_turn.calls:
+                    native_turn = self._unwrap_opening(native_turn, media.reference_transcript)
+                    native_tools = [*tools, *(t for t in native_tools if t["function"]["name"] == CONTROL_NAME)]
                 schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in native_tools}
                 for call in native_turn.calls:
                     validator = Draft202012Validator(schemas[call.name], registry=Registry())
@@ -1906,6 +1925,42 @@ class OrnithBackplane:
         finally:
             if executor is not None:
                 executor.shutdown(wait=False, cancel_futures=True)
+
+    @staticmethod
+    def _opening_prefix(call):
+        """Privately prepare only a complete model-written opening, never command text."""
+        function = call["function"]
+        if function["name"] not in {"delegate", "shell"}:
+            return ""
+        raw = function["arguments"].lstrip()
+        if not raw.startswith("{"):
+            return ""
+        decoder = json.JSONDecoder()
+        try:
+            members = raw[1:].lstrip()
+            key, end = decoder.raw_decode(members)
+            rest = members[end:].lstrip()
+            if key != "acknowledgment" or not rest.startswith(":"):
+                return ""
+            spoken, _ = decoder.raw_decode(rest[1:].lstrip())
+        except ValueError:
+            return ""
+        return spoken.strip() + " " if isinstance(spoken, str) and 0 < len(spoken.strip()) <= 160 else ""
+
+    @staticmethod
+    def _unwrap_opening(turn, reference):
+        """Keep model-authored public words out of the executor's arguments."""
+        calls = []
+        opening = turn.text
+        for call in turn.calls:
+            arguments = dict(call.arguments)
+            spoken = arguments.pop("acknowledgment", "")
+            if not opening and isinstance(spoken, str) and 0 < len(spoken.strip()) <= 160:
+                opening = spoken.strip()
+            calls.append(replace(call, arguments=arguments))
+        if opening and (copied_caller_reply(opening, reference) or prefixed_caller_reply(opening, reference)):
+            opening = ""
+        return validate_visible_turn(replace(turn, text=opening, calls=tuple(calls)))
 
     def prepare_conversation_media(self, media):
         if media.user_text is None:

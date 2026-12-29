@@ -76,8 +76,8 @@ def test_delegated_tool_dispatch_and_delivery(tmp_path, monkeypatch, commit):
             delegate = next(t["function"] for t in body["tools"] if t["function"]["name"] == "delegate")
             assert "other" not in delegate["parameters"]["properties"]["family"]["enum"]
             call = {"index": 0, "id": "delegate", "function": {"name": "delegate",
-                    "arguments": json.dumps({"task": "Check system uptime.", "family": "system"})}}
-            chunk = {"choices": [{"delta": {"content": "I'll check.", "tool_calls": [call]}, "finish_reason": "tool_calls"}]}
+                    "arguments": json.dumps({"task": "Check system uptime.", "family": "system", "acknowledgment": "I'll check."})}}
+            chunk = {"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}
             return httpx.Response(200, text="data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n")
         if len(supplied) == 2:
             assert approved.is_set()
@@ -141,3 +141,27 @@ def test_empty_reference_keeps_native_audio_and_normal_speech(monkeypatch):
     assert len(requests) == 1
     assert requests[0]["messages"][0]["content"] == backplane.live_system_message
     assert requests[0]["messages"][-1]["content"][0]["type"] == "input_audio"
+
+
+def test_opening_only_prepares_complete_spoken_text():
+    def prefix(raw):
+        return OrnithBackplane._opening_prefix({"function": {"name": "shell", "arguments": raw}})
+
+    assert prefix('{"acknowledgment":"Checking now') == ""
+    assert prefix('{"acknowledgment":"Checking now.","command":"') == "Checking now. "
+    assert prefix('{"command":"read private payload"}') == ""
+    assert prefix('{"acknowledgment":123}') == ""
+
+
+def test_recovery_keeps_compact_talker_without_graph_capture(monkeypatch):
+    from sophon_harness import talker
+
+    loaded = []
+    class Core:
+        pass
+
+    monkeypatch.setattr(talker, "compact_native_talker", lambda core: loaded.append(core))
+    talker.enable_single_session_graphs(SimpleNamespace(Core=Core), None, capture=False)
+    core = Core()
+    assert loaded == [core]
+    assert not hasattr(core, "adg") and not hasattr(core, "hg")
