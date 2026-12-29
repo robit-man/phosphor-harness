@@ -18,7 +18,7 @@ else:
 
 RANGES = {"volume": (0, 100), "silence_ms": (100, 2000), "buffer_ms": (0, 2000),
           "idle_seconds": (15, 3600)}
-TOGGLES = {"interrupt", "echo_cancel", "memory", "perception_memory", "neural_memory"}
+TOGGLES = {"interrupt", "echo_cancel", "memory", "perception_memory", "neural_memory", "direct_usb_playback"}
 POWER_MODES = {"plugged_in": "Plugged in only", "adaptive": "Battery-aware", "off": "Pause dreaming"}
 
 LIVE_SYSTEM_MESSAGE = (
@@ -101,7 +101,8 @@ def voice_profile(root, profile, *, native=False):
         profile = {**profile, "system_prompt": default, "default_system_message": default}
     merge = {"volume": "playback_volume", "silence_ms": "turn_silence_ms",
              "buffer_ms": "playback_prebuffer_ms", "interrupt": "interrupt_replies",
-             "echo_cancel": "echo_cancel", "memory": "episodic_memory", "system_prompt": "system_prompt"}
+             "echo_cancel": "echo_cancel", "memory": "episodic_memory", "system_prompt": "system_prompt",
+             "direct_usb_playback": "direct_usb_playback"}
     return profile | {name: settings[key] for key, name in merge.items() if key in settings}
 
 

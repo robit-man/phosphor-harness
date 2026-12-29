@@ -146,6 +146,13 @@ reference when `pw-cli` is available. This includes audio from other application
 and preserves the selected microphone channel. The temporary echo processor
 ends with the capture session. PulseAudio installations use the dedicated
 Phosphor playback route.
+For a USB speaker with repeated output underruns, select it explicitly in
+**Audio settings** and enable **Direct ALSA playback for USB speakers**.
+This uses the card and device IDs reported for the selected output. The
+player feeds the original PCM to ALSA and sends a copy to a private echo
+reference when echo cancellation is on. Keep the device available for
+exclusive playback. The setting persists across service and package updates.
+The journal records the active backend in `voice_output_selected`.
 The native 9B turn detector runs three acoustic checks before opening the
 microphone. Each cold check has a 90-second request timeout to allow for
 loading mapped weights. Live assessments keep the eight-second timeout.

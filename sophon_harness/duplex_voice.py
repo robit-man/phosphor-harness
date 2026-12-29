@@ -24,6 +24,7 @@ from training_suite.sophon_acoustic_session import (
 from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame, NativeSpeechSegmentDone, NativeToolResult
 
 from .episode_recording import EpisodeRecorder
+from .alsa_playback import direct_device, start_direct_player
 from .ornith import InvalidAcousticEvidence, NoIntelligibleSpeech, OrnithBackplane
 from .personality import prompt_suffix
 from .preferences import read_preferences
@@ -958,9 +959,24 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
         while True:
             try:
                 physical = prefer_high_fidelity_output(*select_devices(source, sink, prefer_default=prefer_default))
-                with echo_cancel(*physical, with_aec, channel=channel, full_mix=not validation_audio) as (microphone, speaker):
+                direct = None
+                if profile.get("direct_usb_playback") and physical[1].startswith("alsa_output.usb-"):
+                    direct = direct_device(physical[1])
+                with echo_cancel(*physical, with_aec, channel=channel, full_mix=not validation_audio,
+                                 direct_output=bool(direct)) as (microphone, speaker):
                     if with_aec:
-                        log(event="echo_reference_ready", reference="speaker_mix" if speaker == physical[1] else "phosphor")
+                        reference = "phosphor" if direct or speaker != physical[1] else "speaker_mix"
+                        log(event="echo_reference_ready", reference=reference)
+                    if direct:
+                        log(event="voice_output_selected", backend="alsa", sink=physical[1], device=direct)
+                        def direct_player(gain=1.0):
+                            volume = profile.get("playback_volume", 100)
+                            return start_direct_player(direct, speaker if with_aec else None, gain * volume / 100)
+                        reply_player = direct_player
+                        progress_player = lambda: direct_player(10 ** (REASONING_GAIN_DB / 20))
+                    else:
+                        reply_player = lambda: player(speaker)
+                        progress_player = lambda: (reasoning_player or player)(speaker)
                     vad.reset()
                     silence = profile.get("turn_silence_ms", 512)
                     detector = speech_boundaries(turn_policy, log, vad.stream_probabilities, silence, start_ms=128)
@@ -968,10 +984,10 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
                         progress_enabled = tools.thinking_status()
                     except (httpx.HTTPError, ValueError):
                         progress_enabled = False
-                    loop = DuplexVoice(profile, runtime, embed, tools, detector, lambda: player(speaker),
+                    loop = DuplexVoice(profile, runtime, embed, tools, detector, reply_player,
                                        password_reply, log, history=history, recorder=recorder,
                                        progress_enabled=progress_enabled,
-                                       reasoning_player=lambda: (reasoning_player or player)(speaker),
+                                       reasoning_player=progress_player,
                                        preferences_root=preferences_root)
 
                     def verify_route(pid):

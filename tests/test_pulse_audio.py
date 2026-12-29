@@ -211,3 +211,44 @@ def test_versioned_route_owner_accounts_for_pid_reuse():
         assert _route_alive('phosphor_duplex_20_201_500', 20, 201)
         assert not _route_alive('phosphor_duplex_20_100_500', 20, 100)
         assert _route_alive('phosphor_duplex_20', 20, None)
+
+
+def test_direct_usb_output_uses_the_selected_card_and_mirrors_exact_pcm():
+    from io import BufferedReader, BytesIO
+    from sophon_harness.alsa_playback import _copy, direct_device
+
+    sinks = [{"name": "alsa_output.usb-first", "properties": {"alsa.id": "First", "alsa.device": "0"}},
+             {"name": "alsa_output.usb-second", "properties": {"alsa.id": "Second", "alsa.device": "1"}}]
+    with patch("sophon_harness.pulse_audio._inventory", return_value=sinks), \
+            patch("sophon_harness.alsa_playback.shutil.which", return_value="/usr/bin/aplay"):
+        assert direct_device("alsa_output.usb-second") == "plughw:CARD=Second,DEV=1"
+        with unittest.TestCase().assertRaises(AudioRouteChanged):
+            direct_device("alsa_output.usb-missing")
+    data = b"\x00\x40\x00\xc0" * 1500
+    for gain, expected in ((1.0, data), (0.5, b"\x00\x20\x00\xe0" * 1500)):
+        hardware, reference = BytesIO(), BytesIO()
+        _copy(BufferedReader(BytesIO(data)), hardware, reference, gain)
+        assert hardware.getvalue() == reference.getvalue() == expected
+
+
+def test_direct_output_reserves_and_releases_a_private_echo_sink():
+    from contextlib import contextmanager
+
+    modules = []
+    @contextmanager
+    def module(*args):
+        modules.append(args)
+        try:
+            yield
+        finally:
+            modules.remove(args)
+
+    with patch("sophon_harness.pulse_audio._inventory", return_value=[{"name": "physical", "channel_map": "mono"}]), \
+            patch("sophon_harness.pulse_audio.reap_stale_echo_routes"), \
+            patch("sophon_harness.pulse_audio._temporary_module", side_effect=module), \
+            patch("sophon_harness.pulse_audio._new_route_name", return_value="phosphor_duplex_123"):
+        with echo_cancel("physical", "usb", True, direct_output=True) as route:
+            assert route == ("phosphor_duplex_123_input", "phosphor_duplex_123_output")
+            assert "sink_name=phosphor_duplex_123_reference" in modules[0]
+            assert "sink_master=phosphor_duplex_123_reference" in modules[1]
+        assert not modules

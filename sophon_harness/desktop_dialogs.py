@@ -102,6 +102,12 @@ class DesktopDialogs:
                 handle.add(name.capitalize(), widget)
                 chosen.append(widget)
             microphone, speaker = chosen
+            direct = toggle(prefs.get("direct_usb_playback", False))
+            handle.add("Direct ALSA playback for USB speakers", direct)
+            def update_direct(widget):
+                direct.set_sensitive((widget.get_active_id() or "").startswith("alsa_output.usb-"))
+            speaker.connect("changed", update_direct)
+            update_direct(speaker)
             volume = number(prefs.get("volume", 100), (0, 100), 5)
             handle.add("Phosphor playback volume (%)", volume)
             meter = Gtk.LevelBar.new_for_interval(0, 1)
@@ -151,12 +157,14 @@ class DesktopDialogs:
             microphone_id = ""
             def play(_button):
                 picked, level = speaker.get_active_id(), volume.get_value_as_int()
-                self.background(lambda: test_speaker(picked, level),
+                use_direct = direct.get_sensitive() and direct.get_active()
+                self.background(lambda: test_speaker(picked, level, direct=use_direct),
                                 lambda _result, error: detail.set_text(error or "Speaker test finished.")
                                 if not handle.closed else None)
             test.connect("clicked", play)
             handle.show(lambda: self.apply(save_preferences, self.root, {
                 "microphone": microphone.get_active_id(), "speaker": speaker.get_active_id(),
+                "direct_usb_playback": direct.get_sensitive() and direct.get_active(),
                 "volume": volume.get_value_as_int(),
             }))
             handle.poll(1, refresh)

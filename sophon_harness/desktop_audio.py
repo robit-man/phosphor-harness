@@ -45,7 +45,7 @@ def input_level(device):
     return min(1, max(abs(sample) for sample in samples) / 32768)
 
 
-def test_speaker(device, volume):
+def test_speaker(device, volume, *, direct=False):
     if volume == 0:
         raise ValueError("Raise playback volume above zero before testing the speaker.")
     audio = BytesIO()
@@ -56,6 +56,21 @@ def test_speaker(device, volume):
         if sys.byteorder != "little":
             pcm.byteswap()
         wav.writeframes(pcm.tobytes())
+    if direct:
+        if __package__:
+            from .alsa_playback import direct_device, start_direct_player
+        else:
+            from alsa_playback import direct_device, start_direct_player
+        player = start_direct_player(direct_device(device), None, volume / 100)
+        try:
+            player.communicate(input=pcm.tobytes(), timeout=4)
+            if player.returncode:
+                raise ValueError("Direct USB playback failed. Check the selected speaker.")
+        finally:
+            if player.poll() is None:
+                player.kill()
+                player.wait(timeout=3)
+        return
     command = ["paplay", f"--volume={round(volume * 65536 / 100)}"]
     if device:
         command.extend(("--device", device))

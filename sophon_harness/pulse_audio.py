@@ -18,7 +18,7 @@ else:
 
 _ROUTE_LOCK = RLock()
 _ACTIVE_ROUTES = set()
-_ROUTE_OWNER = re.compile(r'(?:^|\s)source_name=(phosphor_duplex_(\d+)(?:_(\d+)_(\d+))?)_(?:selected_input|input)(?:\s|$)')
+_ROUTE_OWNER = re.compile(r'(?:^|\s)(?:source_name|sink_name)=(phosphor_duplex_(\d+)(?:_(\d+)_(\d+))?)_(?:selected_input|input|reference)(?:\s|$)')
 
 
 class AudioRouteChanged(RuntimeError):
@@ -41,15 +41,20 @@ def _owned_audio_modules():
     owned = []
     for line in _pactl('list', 'short', 'modules').splitlines():
         fields = line.split('\t', 2)
-        if len(fields) != 3 or not fields[0].isdigit() or fields[1] not in {'module-remap-source', 'module-echo-cancel'}:
+        if len(fields) != 3 or not fields[0].isdigit() or fields[1] not in {
+                'module-remap-source', 'module-echo-cancel', 'module-null-sink'}:
             continue
         match = _ROUTE_OWNER.search(fields[2])
         if match is None:
             continue
         route, pid, birth, _ = match.groups()
+        if fields[1] == 'module-null-sink' and not re.search(
+                rf'(?:^|\s)sink_name={re.escape(route)}_reference(?:\s|$)', fields[2]):
+            continue
         # The echo-cancel module must own both ends of its own named route.
-        if fields[1] == 'module-echo-cancel' and not re.search(
-                rf'(?:^|\s)sink_name={re.escape(route)}_output(?:\s|$)', fields[2]):
+        if fields[1] == 'module-echo-cancel' and not all(re.search(
+                rf'(?:^|\s){key}={re.escape(route)}_{suffix}(?:\s|$)', fields[2])
+                for key, suffix in (("source_name", "input"), ("sink_name", "output"))):
             continue
         owned.append((fields[0], fields[1], route, int(pid), int(birth) if birth else None))
     return owned
@@ -289,7 +294,7 @@ def _monitor_echo_cancel(source, sink, name):
 
 
 @contextmanager
-def echo_cancel(source, sink, enabled, *, channel=0, full_mix=False):
+def echo_cancel(source, sink, enabled, *, channel=0, full_mix=False, direct_output=False):
     with _ROUTE_LOCK:
         reap_stale_echo_routes()
         name = _new_route_name() if enabled else None
@@ -306,6 +311,13 @@ def echo_cancel(source, sink, enabled, *, channel=0, full_mix=False):
             raise AudioRouteChanged(f"microphone {source} has no channel {channel}; channel map: {positions}")
 
         with ExitStack() as modules:
+            if direct_output:
+                # The USB device is opened by ALSA. Keep the echo reference
+                # on a private sink so only one stream reaches the hardware.
+                sink = f"{name}_reference"
+                modules.enter_context(_temporary_module(
+                    "module-null-sink", f"sink_name={sink}", "rate=48000", "channels=1", "channel_map=mono",
+                ))
             if len(positions) > 1:
                 selected_source = f"{name}_selected_input"
                 modules.enter_context(_temporary_module(
