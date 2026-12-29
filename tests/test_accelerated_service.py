@@ -22,7 +22,15 @@ class ServiceProfileTests(unittest.TestCase):
     def test_jetson_hybrid_placement_keeps_the_projector_and_bounds_shutdown(self):
         self.check_service(True, hybrid=True)
 
-    def check_service(self, unified, hybrid=False):
+    def test_manual_limits_survive_retry_on_both_placements(self):
+        for unified in (False, True):
+            with self.subTest(unified=unified):
+                self.check_service(unified, manual=True)
+
+    def test_post_load_vram_shortfall_enters_pressure_recovery(self):
+        self.check_service(False, manual=True, shortfall=True)
+
+    def check_service(self, unified, hybrid=False, manual=False, shortfall=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             bindir = root / "bin"
@@ -48,6 +56,7 @@ class ServiceProfileTests(unittest.TestCase):
                     exec(args[1])
                 elif args[:2] == ["-m", "sophon_harness.preferences"]:
                     print("-\n-\nGPU-test\nno")
+                    print(os.environ["TEST_LIMITS"])
                 elif args[:2] == ["-m", "sophon_harness.control"]:
                     print("phosphor")
                 elif args[:2] == ["-m", "sophon_harness.cli"]:
@@ -72,6 +81,7 @@ class ServiceProfileTests(unittest.TestCase):
                 else:
                     time.sleep(60)
             """)
+            executable("nvidia-smi", '#!/bin/sh\necho "${TEST_VRAM:-8192}"\n')
             llama = executable("fake-llama", r"""
                 #!/usr/bin/env python3
                 import json
@@ -128,13 +138,21 @@ class ServiceProfileTests(unittest.TestCase):
                               + ("\njetson_args=(--unified-memory)\n" if unified else "\njetson_args=()\n")
                               + "camera=()\n")
             env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"], TEST_ROOT=str(root))
+            env["TEST_LIMITS"] = ("manual 4096 3 0 64" if unified else "manual 2048 3 512 64") if manual else (
+                "auto 3584 6 0 128" if unified else "auto 1024 8 1024 256")
             if hybrid:
                 env["TEST_HYBRID"] = "1"
+            if shortfall:
+                env["TEST_VRAM"] = "1500"
             # Workers and HTTP calls are mocked, including port preflight. No
             # real GPU, audio device, tools, or localhost service is touched.
             result = subprocess.run(["bash", str(SCRIPT), str(config)], env=env,
                                     capture_output=True, text=True, timeout=20)
             launches = [json.loads(line) for line in (root / "launches.jsonl").read_text().splitlines()]
+            if shortfall:
+                self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                self.assertIn("need 2048 MiB", result.stderr)
+                return
             if hybrid:
                 self.assertEqual(len(launches), 1, result.stdout + result.stderr)
                 args = launches[0]
@@ -147,19 +165,22 @@ class ServiceProfileTests(unittest.TestCase):
                 return
             self.assertEqual(len(launches), 2, result.stdout + result.stderr)
             self.assertIn("--spec-type", launches[0])
-            self.assertEqual(launches[0][launches[0].index("--ubatch-size") + 1], "128" if unified else "256")
             if unified:
                 self.assertNotIn("--lazy-mode", launches[0])
             self.assertNotIn("--spec-type", launches[1])
             self.assertNotIn("--lazy-mode", launches[1])
             for invocation in launches:
+                expected = {"--threads": "3" if manual else "6" if unified else "8",
+                            "--threads-batch": "3" if manual else "6" if unified else "8",
+                            "--cache-ram": "0" if unified else "512" if manual else "1024",
+                            "--ubatch-size": "64" if manual else "128" if unified else "256"}
+                for flag, value in expected.items():
+                    self.assertEqual(invocation.count(flag), 1)
+                    self.assertEqual(invocation[invocation.index(flag) + 1], value)
                 if unified:
-                    for flag, value in (("--cache-ram", "0"), ("--ctx-checkpoints", "4"),
-                                        ("--batch-size", "512"), ("--ubatch-size", "128")):
+                    for flag, value in (("--ctx-checkpoints", "4"), ("--batch-size", "512")):
                         self.assertEqual(invocation.count(flag), 1)
                         self.assertEqual(invocation[invocation.index(flag) + 1], value)
-                else:
-                    self.assertNotIn("--cache-ram", invocation)
                 self.assertIn("--mmproj", invocation)
                 self.assertIn("--jinja", invocation)
                 self.assertEqual(invocation[invocation.index("--ctx-size") + 1], "32768")

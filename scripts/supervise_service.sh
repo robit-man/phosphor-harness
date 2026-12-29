@@ -13,6 +13,7 @@ if [[ -f ${1:-} ]]; then
     if [[ ${context:-} == auto && -n ${weights:-} && -d ${state:-} ]]; then
         cap_file=$state/context-pressure-cap
         cap_signature=$(python3 "$(dirname "$worker")/context_size.py" --pressure-signature \
+            --preferences "${1%/*}/preferences.json" \
             --model "$weights/backplane/model-q4_k_m.gguf" --projector "$weights/backplane/mmproj-bf16.gguf" 2>/dev/null || :)
         if [[ -n "$cap_signature" && -f "$cap_file" ]]; then
             read -r saved_signature saved_cap < "$cap_file" || :

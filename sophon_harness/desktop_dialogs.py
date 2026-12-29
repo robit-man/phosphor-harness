@@ -11,6 +11,7 @@ from desktop_audio import active_audio, audio_devices, gpu_devices, input_level,
 from desktop_memory import request_memory
 from personality import STYLE, TRAITS, learned_profile, manual_profile, save_personality, effective_personality, spectrum_traits, spectrum_name
 from preferences import POWER_MODES, read_preferences, save_preferences
+from resource_limits import resource_limits, shared_memory
 from speak_thinking import read_setting, write_setting
 
 
@@ -306,13 +307,45 @@ class DesktopDialogs:
                 available = available or (devices[0] if devices else None)
                 if available:
                     _, name, memory, _ = available
-                    mode = "compact" if memory <= 16384 else "standard"
-                    profile.set_text(f"{name} · {memory / 1024:g} GiB\nMemory profile · Auto ({mode})")
+                    profile.set_text(f"{name} · {memory / 1024:g} GiB")
                 else:
-                    profile.set_text("Memory profile · Auto (device-selected)")
+                    profile.set_text("GPU selected by the service")
             describe()
             gpus.connect("changed", describe)
-            handle.show(lambda: self.apply(save_preferences, self.root, {"gpu": gpus.get_active_id() or ""}))
+            unified = shared_memory(self.root)
+            limits = resource_limits(prefs.get("resources", {"mode": "auto"}), unified)
+            mode = dropdown([("auto", "Automatic"), ("manual", "Manual")], limits.mode)
+            handle.add("Resource limits", mode)
+            reserve = number(limits.reserve_mib, (3584 if unified else 1024, 65536), 256)
+            threads = number(limits.cpu_threads, (1, 256), 1)
+            sizes = (64, 128) if unified else (64, 128, 256, 512)
+            batch = dropdown([(str(n), str(n)) for n in sizes], str(limits.microbatch))
+            cache = number(limits.cache_mib, (0, 8192), 256)
+            handle.add("Shared memory reserve (MiB)" if unified else "Free VRAM target (MiB)", reserve)
+            handle.add("Backplane CPU threads", threads)
+            handle.add("GPU microbatch (tokens)", batch)
+            if not unified:
+                handle.add("Host prompt cache (MiB)", cache)
+            detail = handle.add("")
+
+            def update_mode(_widget=None):
+                manual = mode.get_active_id() == "manual"
+                for widget in (reserve, threads, batch, cache):
+                    widget.set_sensitive(manual)
+                detail.set_text("Smaller batches reduce peak GPU workspace. A larger reserve can slow replies."
+                                if manual else "Phosphor chooses limits for this device at startup.")
+
+            mode.connect("changed", update_mode)
+            update_mode()
+
+            def save():
+                resources = {"mode": mode.get_active_id()}
+                if resources["mode"] == "manual":
+                    resources.update(reserve_mib=reserve.get_value_as_int(), cpu_threads=threads.get_value_as_int(),
+                                     microbatch=int(batch.get_active_id()), cache_mib=cache.get_value_as_int())
+                self.apply(save_preferences, self.root, {"gpu": gpus.get_active_id() or "", "resources": resources})
+
+            handle.show(save)
 
         self.background(gpu_devices, show)
 

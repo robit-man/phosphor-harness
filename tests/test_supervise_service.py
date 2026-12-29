@@ -95,6 +95,12 @@ def test_measured_context_pressure_cap_survives_independent_service_restart(tmp_
     command = ["bash", str(tmp_path / "supervise_service.sh"), str(settings)]
     assert subprocess.run(command, env=environment, capture_output=True, timeout=5).returncode == 0
     assert subprocess.run(command, env=environment, capture_output=True, timeout=5).returncode == 0
+    (tmp_path / "preferences.json").write_text('{"volume": 80, "resources": {"mode": "auto"}}')
+    assert subprocess.run(command, env=environment, capture_output=True, timeout=5).returncode == 0
+    # A changed reserve invalidates a measured ceiling even with the same files.
+    (tmp_path / "preferences.json").write_text('{"resources": {"mode": "manual", "reserve_mib": 4096}}')
+    assert subprocess.run(command, env=environment, capture_output=True, timeout=5).returncode == 0
+    (tmp_path / "preferences.json").unlink()
     model.write_text("different fixture model")
     assert subprocess.run(command, env=environment, capture_output=True, timeout=5).returncode == 0
-    assert attempts.read_text().splitlines() == ["auto", "32768", "32768", "auto"]
+    assert attempts.read_text().splitlines() == ["auto", "32768", "32768", "32768", "auto", "auto"]

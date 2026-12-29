@@ -18,7 +18,7 @@ def supports(help_text, *flags):
                for flag in flags)
 
 
-def launch_args(profile, placement, help_text, *, unified_memory=False, gpu_memory_mib=0):
+def launch_args(profile, placement, help_text, *, unified_memory=False, gpu_memory_mib=0, managed_microbatch=False):
     """Return only advertised flags; fallback placements retain their existing args.
 
     The packaged Ornith model is a dense 9B backplane. Shorter draft lengths are
@@ -35,7 +35,9 @@ def launch_args(profile, placement, help_text, *, unified_memory=False, gpu_memo
         # The unified-memory launcher applies its own mandatory batch limits.
         # Unknown discrete capacity uses the smaller laptop settings.
         batch, ubatch = (2048, 512) if gpu_memory_mib >= 36864 else (1024, 256)
-        args += ["--batch-size", str(batch), "--ubatch-size", str(ubatch)]
+        args += ["--batch-size", str(batch)]
+        if not managed_microbatch:
+            args += ["--ubatch-size", str(ubatch)]
     if supports(help_text, "--metrics"):
         args += ["--metrics"]
     if profile == "accelerated" and supports(help_text, *NGRAM_FLAGS) and re.search(r"(?<![\w-])ngram-mod(?![\w-])", help_text):
@@ -54,10 +56,12 @@ def main():
     parser.add_argument("--profile", choices=PROFILES, required=True)
     parser.add_argument("--placement", required=True)
     parser.add_argument("--unified-memory", action="store_true")
+    parser.add_argument("--managed-microbatch", action="store_true")
     parser.add_argument("--gpu-memory-mib", type=int, default=0)
     args = parser.parse_args()
     for arg in launch_args(args.profile, args.placement, sys.stdin.read(),
-                           unified_memory=args.unified_memory, gpu_memory_mib=args.gpu_memory_mib):
+                           unified_memory=args.unified_memory, gpu_memory_mib=args.gpu_memory_mib,
+                           managed_microbatch=args.managed_microbatch):
         print(arg)
 
 

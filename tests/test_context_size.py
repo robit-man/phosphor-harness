@@ -35,6 +35,22 @@ def test_desktop_context_checks_the_training_window():
     assert desktop_plans(26_000 * MIB, 16_000 * MIB, model)[0] == (16_384, "gpu")
 
 
+def test_manual_reserve_bounds_placement_turns_and_growth(monkeypatch, tmp_path):
+    model = ModelMemory(5000 * MIB, 800 * MIB, 32768, 16_384)
+    assert desktop_plans(12_000 * MIB, 8000 * MIB, model)[0] == (16_384, "gpu")
+    assert jetson_plans(11_000 * MIB, model)[0] == (16_384, "gpu")
+    monkeypatch.setenv("PHOSPHOR_RESERVE_MIB", "5000")
+    assert desktop_plans(12_000 * MIB, 8000 * MIB, model)[0] == (16_384, "fit")
+    assert jetson_plans(11_000 * MIB, model)[0] == (16_384, "cpu-mmap")
+    assert context_growth_headroom(8192, 16384, model, "gpu") == 5000 * MIB + 8192 * model.kv_per_token
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemAvailable: 4194304 kB\n")
+    monkeypatch.setattr("scripts.context_size.time.sleep", lambda _: None)
+    with unittest.TestCase().assertRaises(SystemExit) as failure:
+        check_turn_memory("first_turn", meminfo)
+    assert failure.exception.code == MEMORY_UNAVAILABLE
+
+
 def test_neural_idle_sleep_reserves_a_second_model_only_when_needed():
     model = ModelMemory(6900 * MIB, 1600 * MIB, 69_632, 262_144)
     assert neural_sleep_seconds(16_781 * MIB, model, 65_536, "gpu") == 60

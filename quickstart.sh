@@ -14,6 +14,7 @@ usage() {
     cat <<'USAGE'
 Usage: phosphor [--doctor | --prepare-only] [--manual OPTIONS]
        phosphor {status|logs|stop|skills|tray|observatory|update|model [phosphor|prism]}
+       phosphor resources [auto|manual [--reserve-mib N] [--cpu-threads N] [--cache-mib N] [--microbatch N]]
        phosphor benchmark [--iterations N] [--max-tokens N]
        phosphor prism-backend [--python PATH] --profile FILE --cuda-memory-limit-mib N [--performance-profile PROFILE] [native server options]
 
@@ -34,6 +35,10 @@ fail() { printf 'Phosphor: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1; }
 
 case "${1:-}" in
+    resources)
+        shift
+        [[ -r "$root/current/sophon_harness/resource_limits.py" ]] || fail "install Phosphor to manage resources"
+        exec /usr/bin/python3 "$root/current/sophon_harness/resource_limits.py" --root "$root" "$@" ;;
     prism-backend)
         shift
         [[ -r "$root/service.env" ]] || fail "install Phosphor before starting a managed Prism backend"

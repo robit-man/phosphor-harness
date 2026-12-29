@@ -24,6 +24,29 @@ The local operator API at `http://127.0.0.1:18214/api/harness/voices` uses the b
 
 Local Phosphor answers the transcribed request. When asked about a sound, it can use the sound evidence from that voice turn through a read-only tool.
 
+### Local Phosphor resource limits
+
+Open **Models → Model details → Resource limits** in the tray. Choose **Automatic** or **Manual**. The same settings are available from the CLI. With a current harness installed, `phosphor resources` shows the resolved settings for this machine. If your global CLI is older, use `npx --yes phosphor-harness@0.4.138 resources` instead.
+
+```bash
+phosphor resources
+phosphor resources manual --cpu-threads 3 --reserve-mib 4096 --microbatch 64
+phosphor resources auto
+```
+
+Manual changes can specify just one setting. The first change starts from automatic values. Later changes keep the other manual settings. On a discrete GPU, `phosphor resources manual --cache-mib 512` limits the host prompt cache to 512 MiB. Set it to zero to disable it. The settings live in the installation's `preferences.json` and persist across updates. Applying a change restarts an active voice service and leaves a paused service paused.
+
+| Setting | Automatic on discrete NVIDIA | Automatic on Jetson | Manual range |
+| --- | --- | --- | --- |
+| Free memory target | 1,024 MiB VRAM | 3,584 MiB shared RAM | Platform minimum to 65,536 MiB |
+| Backplane CPU threads | Half the available CPUs, at most 8 | Same | 1–256, limited by CPU affinity |
+| GPU microbatch | 256 tokens | 128 tokens | 64 or 128, plus 256 or 512 on discrete GPUs |
+| Host prompt cache | 1,024 MiB | Disabled | 0–8,192 MiB on discrete GPUs |
+
+Automatic mode recalculates the thread count at startup. The memory planner measures available capacity after the Talker loads, then chooses a context and placement within the remaining budget. It checks the free memory again after loading the backplane. Jetson also checks before turns and before growing the context. Higher measured requirements can raise the reserve. If the model cannot fit, the service releases its workers and retries. Lower the reserve or restore Automatic if it keeps waiting. Use `phosphor logs` to see the applied limits and chosen placement.
+
+These settings apply to the local Phosphor backplane. The CPU count controls generation and prompt processing. Smaller GPU microbatches reduce the size of each prefill step. A larger memory target may move some work to the CPU or reduce the context. Both changes can increase reply latency. The memory target guides placement and admission. Other processes can still allocate memory, and the GPU can reach full utilization during inference. Prism backends have their own memory configuration.
+
 ### Memory, dreaming and personality
 
 In **Memory and dreaming…**, enable **Remember conversations** to keep local transcripts, replies, and tool receipts. Phosphor uses the pinned Qwen Omni Adapters episodic store to recall source evidence and related facts. During idle periods, the resident local model consolidates pending episodes into summaries and typed links. Active recall folds repeated assertions together and keeps the original evidence.
@@ -67,10 +90,10 @@ package). Retain any existing manual install overrides:
 | Hardware | Local Ornith batch / microbatch | Lookup / min / max draft |
 | --- | --- | --- |
 | RTX 3080 laptop / discrete GPU below 36 GiB reported | 1024 / 256 | 24 / 8 / 24 |
-| A100 40/80 GB / discrete GPU with at least 36 GiB reported | 2048 / 512 | 24 / 8 / 24 |
+| A100 40/80 GB / discrete GPU with at least 36 GiB reported | 2048 / 256 | 24 / 8 / 24 |
 | AGX Orin / Jetson unified memory | 512 / 128 | 24 / 4 / 12 |
 
-Unknown discrete capacity uses the laptop settings. The nominal 16 GB laptop
+The microbatch column shows automatic resource limits. Unknown discrete capacity uses the laptop settings. The nominal 16 GB laptop
 admission check allows at least 15 GiB of reported VRAM (driver reservations
 can reduce what nvidia-smi reports). The dense Ornith backplane needs its own
 qualification; Qwen4 MoE's longer speculative drafts are not assumed optimal.

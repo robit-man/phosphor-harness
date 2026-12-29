@@ -8,7 +8,9 @@ export PYTHONPATH="$code:$sources/neural_commits/src:$sources/neural_commits_bri
 export PYTHONUNBUFFERED=1
 export PYTHONNOUSERSITE=1
 mapfile -t user_preferences < <("$voice_python" -m sophon_harness.preferences "$root" "$profile")
-(( ${#user_preferences[@]} == 4 )) || exit 1
+(( ${#user_preferences[@]} == 5 )) || exit 1
+read -r resource_mode reserve_mib cpu_threads cache_mib microbatch <<< "${user_preferences[4]}"
+export PHOSPHOR_RESERVE_MIB="$reserve_mib" PHOSPHOR_MICROBATCH="$microbatch"
 [[ ${user_preferences[0]} == - ]] || microphone=${user_preferences[0]}
 [[ ${user_preferences[1]} == - ]] || speaker=${user_preferences[1]}
 if [[ ${user_preferences[2]} != - && -n ${user_preferences[2]} ]]; then gpu=${user_preferences[2]}; fi
@@ -42,6 +44,9 @@ if [[ "$selected" == prism ]]; then
         --ready "$state/voice.ready" --source "$microphone" --sink "$speaker"
 fi
 export PHOSPHOR_DUPLEX_COMPONENT="$weights/voice-components/Phosphor/speech/duplex-turn"
+printf 'Phosphor resources: %s, reserve %s MiB, CPU threads %s, host cache %s MiB, GPU microbatch %s\n' \
+    "$resource_mode" "$reserve_mib" "$cpu_threads" "$cache_mib" "$microbatch"
+resource_args=(--threads "$cpu_threads" --threads-batch "$cpu_threads")
 memory_tool="$(dirname "$0")/context_size.py"
 performance_tool="$(dirname "$0")/performance_profile.py"
 # Older installations lack the new setting. Retain their qualified launch
@@ -168,6 +173,9 @@ if (( ${#jetson_args[@]} )); then
 elif [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} == 1 && "$use_broker" != yes ]]; then
     "$voice_python" "$memory_tool" --host-preflight
 fi
+if (( ${#jetson_args[@]} == 0 )); then
+    resource_args+=(--cache-ram "$cache_mib" --ubatch-size "$microbatch")
+fi
 start "$voice_python" "$memory_tool" --watch-supervisor "$$" "${guard_args[@]}"
 PYTHONPATH="$sources/fine_tuning_suite:$PYTHONPATH" start "$talker_python" -m sophon_harness.talker \
     --source "$sources/sophon_realtime" --speech-weights "$weights/speech" --voice-state "$state" "${jetson_args[@]}"
@@ -246,8 +254,8 @@ for plan in "${plans[@]}"; do
     launcher=("$llama")
     case "$placement" in
         host-kv) placement_args+=(--no-kv-offload) ;;
-        fit-kv) placement_args=(--gpu-layers auto --fit on --fit-target 1536 --flash-attn on) ;;
-        fit) placement_args=(--gpu-layers auto --fit on --fit-target 1536 --no-kv-offload --flash-attn on) ;;
+        fit-kv) placement_args=(--gpu-layers auto --fit on --fit-target "$((reserve_mib > 1536 ? reserve_mib : 1536))" --flash-attn on) ;;
+        fit) placement_args=(--gpu-layers auto --fit on --fit-target "$((reserve_mib > 1536 ? reserve_mib : 1536))" --no-kv-offload --flash-attn on) ;;
         gpu-mapped)
             placement_args+=(--load-mode mmap --no-repack --no-warmup)
             ;;
@@ -297,7 +305,7 @@ for plan in "${plans[@]}"; do
     profile_args=()
     if [[ "$effective_performance" != balanced ]]; then
         if profile_lines=$(printf '%s\n' "$server_help" | "$voice_python" "$performance_tool" \
-                --profile "$effective_performance" --placement "${placement%-mapped}" "${profile_hardware[@]}"); then
+                --profile "$effective_performance" --placement "${placement%-mapped}" --managed-microbatch "${profile_hardware[@]}"); then
             if [[ -n "$profile_lines" ]]; then mapfile -t profile_args <<< "$profile_lines"; fi
         else
             printf 'Phosphor performance profile selection failed; keeping the balanced flags.\n' >&2
@@ -328,7 +336,8 @@ for plan in "${plans[@]}"; do
             --alias phosphor --host 127.0.0.1 --port 18215 --no-webui --jinja \
             --cors-origins http://127.0.0.1:18215 --no-cors-credentials --reasoning-format deepseek \
             "${device_args[@]}" "${placement_args[@]}" --ctx-size "$((context * thinker_slots))" \
-            --parallel "$thinker_slots" "${cache_args[@]}" "${unified_flags[@]}" "${profile_args[@]}" "${sleep_args[@]}"
+            --parallel "$thinker_slots" "${cache_args[@]}" "${resource_args[@]}" "${unified_flags[@]}" \
+            "${profile_args[@]}" "${sleep_args[@]}"
         probe_status=0
         ready http://127.0.0.1:18215/health "${pids[-1]}" 200 "$backplane_deadline" "$backplane_limit" || probe_status=$?
         if ((probe_status == 0 && ${#jetson_args[@]} > 0)) &&
@@ -338,8 +347,10 @@ for plan in "${plans[@]}"; do
         fi
         if ((probe_status == 0 && ${#jetson_args[@]} == 0)); then
             headroom=$(timeout --kill-after=1 4 nvidia-smi --id="$gpu" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null || :)
-            if [[ "$headroom" =~ ^[[:space:]]*([0-9]+)[[:space:]]*$ ]] && (( BASH_REMATCH[1] < 1024 )); then
-                printf 'Phosphor backplane left only %s MiB free after loading; trying a safer placement.\n' "${BASH_REMATCH[1]}" >&2
+            if [[ ! "$headroom" =~ ^[[:space:]]*([0-9]+)[[:space:]]*$ ]] || (( BASH_REMATCH[1] < reserve_mib )); then
+                printf 'Phosphor backplane left %s MiB free after loading; need %s MiB. Trying another placement.\n' \
+                    "${headroom:-unknown}" "$reserve_mib" >&2
+                pressure_miss=yes
                 probe_status=3
             fi
         fi

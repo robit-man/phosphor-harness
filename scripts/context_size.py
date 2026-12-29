@@ -28,6 +28,11 @@ GROW_IDLE_SECONDS = 120
 MEMORY_UNAVAILABLE = 75
 
 
+def memory_reserve(minimum):
+    """Apply the user's free-memory target without weakening the platform guard."""
+    return max(minimum, int(os.environ.get("PHOSPHOR_RESERVE_MIB", "0")) * MIB)
+
+
 @dataclass(frozen=True)
 class ModelMemory:
     weights: int
@@ -127,7 +132,8 @@ def available_host_bytes(meminfo, membership=Path("/proc/self/cgroup"), cgroups=
 
 
 def pressure_signature(model, projector, meminfo=Path("/proc/meminfo"),
-                       membership=Path("/proc/self/cgroup"), cgroups=Path("/sys/fs/cgroup")):
+                       membership=Path("/proc/self/cgroup"), cgroups=Path("/sys/fs/cgroup"),
+                       preferences=None):
     """Bind a measured pressure ceiling to the environment where it occurred."""
     total = next(line for line in meminfo.read_text().splitlines() if line.startswith("MemTotal:"))
     limits = []
@@ -146,7 +152,12 @@ def pressure_signature(model, projector, meminfo=Path("/proc/meminfo"),
         pass
     files = [(path.stat().st_size, path.stat().st_mtime_ns) for path in (model, projector)]
     effective_limit = min((int(limit) for limit in limits if limit.isdecimal()), default=None)
-    return hashlib.sha256(json.dumps([total, effective_limit, files]).encode()).hexdigest()
+    signature = [total, effective_limit, files]
+    if preferences is not None and preferences.is_file():
+        limits = json.loads(preferences.read_text()).get("resources", {})
+        if limits.get("mode") == "manual":
+            signature.append(limits)
+    return hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
 
 
 def compile_jobs(available, maximum):
@@ -181,7 +192,7 @@ def turn_reserve(state, *, sleeping=False):
 
 def check_turn_memory(stage, meminfo=Path("/proc/meminfo"), *, state=None, sleeping=False):
     """Check the remaining allocation before a new turn, allowing brief dips."""
-    required = HOST_MEMORY_RESERVE + turn_reserve(state, sleeping=sleeping)
+    required = memory_reserve(HOST_MEMORY_RESERVE + turn_reserve(state, sleeping=sleeping))
     for attempt in range(PRESSURE_SAMPLES):
         try:
             sample = memory_sample(meminfo)
@@ -275,7 +286,7 @@ def context_growth_headroom(current, next_context, model, placement, peak_draw=0
     # in the current measurement. Charge only the incremental context here.
     multiplier = 2 if placement == "cpu-mmap" else 1
     growth = (next_context - current) * model.kv_per_token * multiplier
-    return HOST_MEMORY_RESERVE + growth + max(UNIFIED_TURN_RESERVE, peak_draw)
+    return memory_reserve(HOST_MEMORY_RESERVE + max(UNIFIED_TURN_RESERVE, peak_draw)) + growth
 
 
 def backplane_idle(state):
@@ -411,7 +422,7 @@ def desktop_plans(host_free, gpu_free, model, requested=None, *, prefer_gpu=Fals
     # Account for runtime compute buffers and the projector's short-lived
     # allocations in addition to model file and KV sizes. The separate Talker
     # may also need new scratch after its initial warm-up.
-    gpu_reserve = max(1_024 * MIB, model.projector // 2, model.weights // 8)
+    gpu_reserve = memory_reserve(max(1_024 * MIB, model.projector // 2, model.weights // 8))
     gpu_budget = max(0, gpu_free - gpu_reserve)
     host_budget = max(0, host_free - max(2_048 * MIB, host_free // 5))
     plans = []
@@ -465,7 +476,7 @@ def unified_backplane_bytes(model, tokens, placement):
 
 def jetson_plans(host_free, model, requested=None, *, prefer_mapped=False):
     """Shortlist placements. Actual headroom is checked again after loading."""
-    budget = max(0, host_free - UNIFIED_MINIMUM)
+    budget = max(0, host_free - memory_reserve(UNIFIED_MINIMUM))
     contexts = [tokens for tokens in ((requested,) if requested else CONTEXT_TIERS)
                 if tokens <= model.training_context]
     plans = [(tokens, "gpu") for tokens in contexts if unified_backplane_bytes(model, tokens, "gpu") <= budget]
@@ -513,6 +524,7 @@ def main():
     parser.add_argument("--unified-flags", action="store_true")
     parser.add_argument("--neural-sleep-placement")
     parser.add_argument("--pressure-signature", action="store_true")
+    parser.add_argument("--preferences", type=Path)
     parser.add_argument("--context", type=int)
     parser.add_argument("--prefer-gpu", action="store_true")
     parser.add_argument("--max-context", type=int, choices=CONTEXT_TIERS)
@@ -533,12 +545,13 @@ def main():
         # The single active slot keeps its own KV. Disable the separate
         # 8 GiB host prompt cache and bound recurrent snapshots on every
         # launch, including balanced and accelerated fallback.
-        print("--cache-ram 0 --ctx-checkpoints", UNIFIED_CHECKPOINTS, "--batch-size 512 --ubatch-size 128")
+        print("--cache-ram 0 --ctx-checkpoints", UNIFIED_CHECKPOINTS, "--batch-size 512 --ubatch-size",
+              os.environ.get("PHOSPHOR_MICROBATCH", "128"))
         return
     if args.pressure_signature:
         if args.model is None or args.projector is None:
             parser.error("--pressure-signature requires the model and projector")
-        print(pressure_signature(args.model,args.projector))
+        print(pressure_signature(args.model, args.projector, preferences=args.preferences))
         return
     if args.lower_context is not None:
         print(lower_context_tier(args.lower_context))
@@ -572,7 +585,7 @@ def main():
         # Newly swapped-out pages can make the load look smaller than it
         # was. Leave room to fault them back in during the first turn.
         swapped = max(0, swap_before - sample.swap_free)
-        required = UNIFIED_MINIMUM + swapped
+        required = memory_reserve(UNIFIED_MINIMUM) + swapped
         report_memory("backplane_ready", sample, before_bytes=before,
                       draw_bytes=before - host_free, swapped_bytes=swapped, required_bytes=required)
         if host_free < required:
@@ -627,10 +640,11 @@ def main():
         print(f"Phosphor memory after voice warmup: {available}; "
               f"model/projector {model.weights // MIB} MiB, estimated KV {model.kv_per_token} bytes/token", file=sys.stderr)
     if not plans:
-        memory_unavailable("Phosphor cannot fit the model and context into the available memory.")
+        memory_unavailable(f"Phosphor cannot fit the model and context while leaving "
+                           f"{memory_reserve(UNIFIED_MINIMUM if args.unified_memory else 1024 * MIB) // MIB} MiB free.")
     for tokens, placement in plans:
         if args.plan_costs and args.unified_memory:
-            required = unified_backplane_bytes(model, tokens, placement) + UNIFIED_MINIMUM
+            required = unified_backplane_bytes(model, tokens, placement) + memory_reserve(UNIFIED_MINIMUM)
             print(tokens, placement, required)
         else:
             print(tokens, placement)

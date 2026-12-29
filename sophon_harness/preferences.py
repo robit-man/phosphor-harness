@@ -7,9 +7,11 @@ import subprocess
 
 if __package__:
     from .control import SERVICE, read_json, systemctl, write_file
+    from .resource_limits import resource_limits, shared_memory
     from .runtime_observatory import publish_runtime_event
 else:
     from control import SERVICE, read_json, systemctl, write_file
+    from resource_limits import resource_limits, shared_memory
     from runtime_observatory import publish_runtime_event
 
 
@@ -38,6 +40,8 @@ def save_preferences(root, changes, *, restart=True):
         elif key == "gpu":
             if not isinstance(value, str) or not re.fullmatch(r"|GPU-[0-9a-fA-F-]{36}", value):
                 raise ValueError("Select a GPU from the list.")
+        elif key == "resources":
+            resource_limits(value, shared_memory(root))
         elif key == "dream_power":
             if value not in POWER_MODES:
                 raise ValueError("Select a dreaming power policy.")
@@ -71,8 +75,11 @@ def voice_profile(root, profile):
 if __name__ == "__main__":
     import sys
 
-    preferences = read_preferences(Path(sys.argv[1]))
+    root = Path(sys.argv[1])
+    preferences = read_preferences(root)
     for field in ("microphone", "speaker", "gpu"):
         print(preferences.get(field, "-"))
     profile_memory = read_json(Path(sys.argv[2]), {}).get("episodic_memory", False)
     print("yes" if preferences.get("memory", profile_memory) else "no")
+    limits = resource_limits(preferences.get("resources", {"mode": "auto"}), shared_memory(root))
+    print(limits.mode, limits.reserve_mib, limits.cpu_threads, limits.cache_mib, limits.microbatch)
