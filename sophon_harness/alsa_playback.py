@@ -51,13 +51,25 @@ def _pipe(stack, command):
 
 
 def _copy(source, speaker, reference, gain):
+    missed = 0
     while block := source.read1(4096):
         if gain != 1.0:
             samples = array("h", block)
             block = array("h", (round(sample * gain) for sample in samples)).tobytes()
         speaker.write(block)
         if reference is not None:
-            reference.write(block)
+            # An echo reference is best-effort. Never block the hardware
+            # writer behind a stalled PulseAudio or PipeWire graph.
+            try:
+                if reference.write(block) != len(block):
+                    missed += 1
+            except BlockingIOError:
+                missed += 1
+            except BrokenPipeError:
+                missed += 1
+                reference = None
+    if missed:
+        print(f"Phosphor echo reference missed {missed} blocks", file=sys.stderr, flush=True)
 
 
 def play(device, reference, gain):
@@ -72,13 +84,18 @@ def play(device, reference, gain):
                 "pacat", "--raw", "--playback", "--device", reference, "--rate=24000",
                 "--format=s16le", "--channels=1", "--latency-msec=65", "--client-name=Phosphor echo reference",
             ])
+            os.set_blocking(echo.stdin.fileno(), False)
         _copy(sys.stdin.buffer, speaker.stdin, echo.stdin if echo else None, gain)
         speaker.stdin.close()
         if echo:
             echo.stdin.close()
         status = speaker.wait()
-        if echo and echo.wait(timeout=3):
-            return 1
+        if echo:
+            try:
+                echo.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                echo.kill()
+                echo.wait(timeout=2)
         return status
 
 

@@ -253,3 +253,17 @@ def test_direct_output_reserves_and_releases_a_private_echo_sink():
             assert "sink_name=phosphor_duplex_123_reference" in modules[0]
             assert "sink_master=phosphor_duplex_123_reference" in modules[1]
         assert not modules
+
+
+def test_reference_congestion_cannot_block_direct_speech():
+    from io import BufferedReader, BytesIO
+    from sophon_harness.alsa_playback import _copy
+
+    class BusyReference:
+        def write(self, block):
+            raise BlockingIOError()
+
+    data = b"\x00\x40\x00\xc0" * 3000
+    hardware = BytesIO()
+    _copy(BufferedReader(BytesIO(data)), hardware, BusyReference(), 1.0)
+    assert hardware.getvalue() == data
