@@ -48,7 +48,7 @@ while true; do
     if ((status == 76)) && [[ -s "$context_growth" ]]; then
         read -r context_cap < "$context_growth"
         remember_cap
-        printf 'Phosphor will expand to up to %s tokens after sustained idle headroom.\n' "$context_cap" >&2
+        printf 'Phosphor will recheck placement and context up to %s tokens after sustained idle headroom.\n' "$context_cap" >&2
         # A growth request is a clean restart with measured spare memory.
         # A later pressure exit still takes the conservative retry below.
         recovering=0

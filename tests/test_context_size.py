@@ -9,7 +9,7 @@ from scripts.context_size import (
     HOST_MEMORY_RESERVE, MIB, PRESSURE_SAMPLES, ModelMemory, available_host_bytes, compile_jobs,
     context_growth_headroom, desktop_plans, jetson_plans, lower_context_tier, next_context_tier, neural_sleep_seconds, pressure_signature,
     select_orin_context, watch_context_growth, watch_host_memory, read_model_memory, memory_sample,
-    check_turn_memory, UNIFIED_MINIMUM, UNIFIED_TURN_RESERVE, MEMORY_UNAVAILABLE,
+    check_turn_memory, UNIFIED_MINIMUM, UNIFIED_TURN_RESERVE, MEMORY_UNAVAILABLE, prefer_resident_plan,
 )
 
 
@@ -275,3 +275,32 @@ def test_idle_growth_does_not_use_pre_turn_idle_memory(tmp_path):
             patch("scripts.context_size.time.sleep"):
         watch_context_growth("/proc/meminfo", 123, tmp_path, tmp_path / "grow", 8192, model, "gpu")
     idle.assert_not_called()
+
+
+def test_near_fit_jetson_rechecks_without_relaxing_the_reserve():
+    model = ModelMemory(7270884256, 1641775200, 17408, 8192, 52690944, 32, 144622336, 572129280)
+    available = 10761 * MIB
+    plans = jetson_plans(available, model, prefer_mapped=True)
+    assert plans[0] == (8192, "hybrid-23")
+    with patch("scripts.context_size.time.sleep"), \
+            patch("scripts.context_size.available_host_bytes", side_effect=[11112 * MIB, 11200 * MIB]):
+        preferred = prefer_resident_plan("/proc/meminfo", available, model, plans)
+    assert preferred[0] == (8192, "gpu-mapped")
+    with patch("scripts.context_size.time.sleep"), \
+            patch("scripts.context_size.available_host_bytes", return_value=11112 * MIB):
+        assert prefer_resident_plan("/proc/meminfo", available, model, plans) == plans
+
+
+def test_split_placement_rechecks_same_window_after_sustained_idle_headroom(tmp_path):
+    model = ModelMemory(7270884256, 1641775200, 17408, 8192, 52690944, 32, 144622336, 572129280)
+    request = tmp_path / "recheck"
+    with patch("scripts.context_size.os.getppid", return_value=123), \
+            patch("scripts.context_size.available_host_bytes", return_value=7000 * MIB), \
+            patch("scripts.context_size.resident_anonymous_bytes", return_value=4700 * MIB), \
+            patch("scripts.context_size.backplane_idle", side_effect=[True, False, True, True]), \
+            patch("scripts.context_size.time.monotonic", side_effect=[0, 100, 221]), \
+            patch("scripts.context_size.time.sleep"), patch("scripts.context_size.os.kill") as notify:
+        watch_context_growth("/proc/meminfo", 123, tmp_path, request, 4096, model, "hybrid-23",
+                             backplane_pid=321, slots=2)
+    assert request.read_text().strip() == "8192"
+    notify.assert_called_once_with(123, signal.SIGUSR2)

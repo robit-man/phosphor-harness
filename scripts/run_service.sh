@@ -415,9 +415,18 @@ start "$voice_python" -m sophon_harness.cli --token-file "$state/portal.token" \
     --ornith-model phosphor --vad "$sources/sophon_realtime/e2e/config/silero_vad.onnx" \
     "${audio_devices[@]}" --channels "$channels" --channel "$channel" --preferences-root "$root" --ready-file "$state/voice.ready"
 voice_pid=${pids[-1]}
-if [[ "$automatic_context" == yes && "$placement" == gpu* && -n ${PHOSPHOR_CONTEXT_GROWTH_FILE:-} ]] && (( ${#jetson_args[@]} )) && ((context < 65536)); then
+watch_placement=no
+if [[ "$placement" == gpu* ]] && ((context < 65536)); then
+    watch_placement=yes
+elif [[ "$placement" == hybrid-* && ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor &&
+        ${PHOSPHOR_CONTEXT_GROWING:-0} != 1 && ${PHOSPHOR_MEMORY_RECOVERY:-0} != 1 ]]; then
+    # Allow one idle retry. A failed retry must not cycle the listener.
+    watch_placement=yes
+fi
+if [[ "$automatic_context" == yes && "$watch_placement" == yes && -n ${PHOSPHOR_CONTEXT_GROWTH_FILE:-} ]] && (( ${#jetson_args[@]} )); then
     start "$voice_python" "$memory_tool" --watch-supervisor "$$" --grow-context "$context" \
         --growth-file "$PHOSPHOR_CONTEXT_GROWTH_FILE" --state "$state" --placement "$placement" \
+        --backplane-pid "$backplane_pid" --slots "$thinker_slots" \
         "${model_args[@]}"
 fi
 worker_status=0

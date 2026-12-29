@@ -315,22 +315,36 @@ def backplane_idle(state):
         return False
 
 
-def watch_context_growth(meminfo, supervisor, state, growth_file, context, model, placement):
-    # Host free memory includes evictable mmap pages on a split placement.
-    # Growing from there can push more model blocks onto the CPU and cause a
-    # disruptive restart while the same mapped weights are still needed.
-    if placement.startswith("hybrid-") or placement == "cpu-mmap":
+def resident_anonymous_bytes(pid):
+    """Count only the running backplane's anonymous allocation on release."""
+    status = Path(f"/proc/{pid}/status").read_text().splitlines()
+    return next(int(row.split()[1]) * 1024 for row in status if row.startswith("RssAnon:"))
+
+
+def watch_context_growth(meminfo, supervisor, state, growth_file, context, model, placement,
+                         *, backplane_pid=None, slots=1):
+    # A split placement may recover to the same window on CUDA. Do not
+    # count its file mappings twice or grow its context at the same time.
+    restoring = placement.startswith("hybrid-")
+    if placement == "cpu-mmap" or (restoring and (not backplane_pid or not model.mapped_input_bytes)):
         return
-    target = next_context_tier(context, model.training_context)
+    target = context * slots if restoring else next_context_tier(context, model.training_context)
     stable_since = None
     while os.getppid() == supervisor:
         try:
-            # Idle RAM before the first turn is not evidence of spare capacity.
-            measured = json.loads((state / "turn-memory.json").read_text())
-            peak_draw = int(measured["peak_draw_bytes"])
-            enough = measured.get("status") == "turn_complete" and target is not None and available_host_bytes(meminfo) >= context_growth_headroom(
-                context, target, model, placement, peak_draw)
-        except (OSError, ValueError, KeyError, TypeError):
+            if restoring:
+                # The supervisor will release this process and remeasure the
+                # actual free memory before choosing any new placement.
+                available = available_host_bytes(meminfo) + resident_anonymous_bytes(backplane_pid)
+                required = unified_backplane_bytes(model, target, "gpu-mapped") + memory_reserve(UNIFIED_MINIMUM)
+                enough = available >= required + 256 * MIB
+            else:
+                # Idle RAM before the first turn is not evidence of spare capacity.
+                measured = json.loads((state / "turn-memory.json").read_text())
+                peak_draw = int(measured["peak_draw_bytes"])
+                enough = measured.get("status") == "turn_complete" and target is not None and available_host_bytes(meminfo) >= context_growth_headroom(
+                    context, target, model, placement, peak_draw)
+        except (OSError, ValueError, KeyError, TypeError, StopIteration):
             enough = False
         if enough and backplane_idle(state):
             if stable_since is None:
@@ -339,7 +353,8 @@ def watch_context_growth(meminfo, supervisor, state, growth_file, context, model
                 temporary = growth_file.with_name(growth_file.name + ".next")
                 temporary.write_text(f"{target}\n")
                 temporary.replace(growth_file)
-                print(f"Phosphor has sustained idle memory for {target} tokens; expanding context.",
+                action = "rechecking full CUDA placement" if restoring else "expanding context"
+                print(f"Phosphor has sustained idle memory for {target} tokens; {action}.",
                       file=sys.stderr, flush=True)
                 if os.getppid() == supervisor:
                     os.kill(supervisor, signal.SIGUSR2)
@@ -501,6 +516,23 @@ def jetson_plans(host_free, model, requested=None, *, prefer_mapped=False):
     return plans
 
 
+def prefer_resident_plan(meminfo, host_free, model, plans):
+    """Give a near-fit mapped placement time to settle after warmup."""
+    if not plans or not plans[0][1].startswith("hybrid-") or not model.mapped_input_bytes:
+        return plans
+    tokens = plans[0][0]
+    required = unified_backplane_bytes(model, tokens, "gpu-mapped") + memory_reserve(UNIFIED_MINIMUM)
+    if required - host_free > 1024 * MIB:
+        return plans
+    print(f"Phosphor is checking for {required // MIB} MiB of mapped CUDA headroom.", file=sys.stderr, flush=True)
+    for _ in range(12):
+        time.sleep(1)
+        available = available_host_bytes(meminfo)
+        if available >= required:
+            return jetson_plans(available, model, prefer_mapped=True)
+    return plans
+
+
 def neural_sleep_seconds(host_free, model, tokens, placement):
     """Enable idle unloading only when concurrent CPU learning will not fit."""
     remaining = host_free - unified_backplane_bytes(model, tokens, placement)
@@ -545,6 +577,8 @@ def main():
     parser.add_argument("--state", type=Path)
     parser.add_argument("--grow-context", type=int)
     parser.add_argument("--placement", default="gpu")
+    parser.add_argument("--backplane-pid", type=int)
+    parser.add_argument("--slots", type=int, default=1)
     args = parser.parse_args()
     if args.unified_flags:
         # The single active slot keeps its own KV. Disable the separate
@@ -572,7 +606,8 @@ def main():
         else:
             model = ModelMemory(*args.dimensions) if args.dimensions else read_model_memory(args.model, args.projector, args.gguf_path)
             watch_context_growth(args.meminfo, args.watch_supervisor, args.state, args.growth_file,
-                                 args.grow_context, model, args.placement)
+                                 args.grow_context, model, args.placement, backplane_pid=args.backplane_pid,
+                                 slots=args.slots)
         return
     try:
         sample = memory_sample(args.meminfo)
@@ -634,6 +669,8 @@ def main():
         if args.unified_memory:
             gpu_free = None
             plans = jetson_plans(host_free, model, args.context, prefer_mapped=args.prefer_gpu)
+            if args.plan_costs and args.prefer_gpu and args.context is None:
+                plans = prefer_resident_plan(args.meminfo, host_free, model, plans)
         else:
             gpu_free = free_gpu_bytes(args.gpu)
             plans = desktop_plans(host_free, gpu_free, model, args.context, prefer_gpu=args.prefer_gpu)

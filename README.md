@@ -99,6 +99,14 @@ npm run release -- --promote
 Installed update timers fetch `latest`, verify the npm integrity field and
 preserve the local model, preferences and paused state.
 
+On the native 9B Jetson path, a near-fit startup checks available memory
+for up to twelve seconds before selecting a split GPU and CPU placement.
+The service can make one further placement check after sustained idle
+headroom. It counts the current backplane's anonymous allocation and
+excludes its file mappings. The supervisor measures available memory again
+after stopping the old workers. Both slots keep their original size and the
+configured reserve still applies.
+
 ### Backplane performance profiles (experimental)
 
 The local Ornith backplane already uses the verified model/projector pair, CUDA,
