@@ -974,8 +974,15 @@ def _capture_stream(source, channels, channel, loop, verify_route, ready, replay
                     raise AudioRouteChanged("the microphone stream stopped sending audio")
                 loop.play()
         finally:
+            # A full stdout pipe can trap arecord inside a blocking write
+            # during shutdown. Release it before restoring the desktop card.
+            capture.stdout.close()
             capture.terminate()
-            capture.wait(timeout=4)
+            try:
+                capture.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                capture.kill()
+                capture.wait(timeout=2)
 
 
 def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed, tools,
