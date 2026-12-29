@@ -1,0 +1,143 @@
+"""Exercise native speech, commit, delegation and receipt chaining together."""
+
+import json
+from threading import Event
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from sophon_harness import preferences
+from sophon_harness.ornith import AudioTurn, OrnithBackplane
+from sophon_harness.tools import PortalTools
+from training_suite.sophon_runtime import NativeTurnRuntime
+
+
+def test_system_message_tracks_installed_profile_and_resets(tmp_path, monkeypatch):
+    profile = tmp_path / "custom profile.json"
+    profile.write_text(json.dumps({"system_prompt": "Give concise answers."}))
+    (tmp_path / "service.env").write_text(f'profile="{profile}"\n')
+    default = preferences.installed_system_message(tmp_path)
+    assert default == preferences.voice_profile(tmp_path, json.loads(profile.read_text()), native=True)["system_prompt"]
+    calls = []
+    monkeypatch.setattr(preferences, "systemctl", lambda *args: calls.append(args))
+    preferences.save_preferences(tmp_path, {"volume": 50, "system_prompt": "Use plain language.\nSpeak calmly."})
+    assert preferences.voice_profile(tmp_path, {}, native=False)["system_prompt"] == "Use plain language.\nSpeak calmly."
+    with pytest.raises(ValueError):
+        preferences.save_preferences(tmp_path, {"system_prompt": " "})
+    preferences.save_preferences(tmp_path, {"system_prompt": None})
+    assert preferences.read_preferences(tmp_path) == {"volume": 50}
+    assert calls == [("try-restart", "phosphor.service")] * 2
+
+
+def schema(name):
+    return {"type": "function", "function": {"name": name, "description": name,
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}}
+
+
+def response(text, name=None, arguments=None):
+    message = {"role": "assistant", "content": text}
+    if name:
+        message["tool_calls"] = [{"id": name, "type": "function", "function": {
+            "name": name, "arguments": json.dumps(arguments or {})}}]
+    return httpx.Response(200, json={"choices": [{"finish_reason": "tool_calls" if name else "stop",
+                                                "message": message}]})
+
+
+@pytest.mark.parametrize("commit", [False, True])
+def test_delegated_tool_dispatch_and_delivery(tmp_path, monkeypatch, commit):
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE", "native")
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION", "stream-private-direct")
+    monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
+    monkeypatch.setenv("PHOSPHOR_TOOL_SCHEMA_BUDGET", "2048")
+    monkeypatch.setenv("PHOSPHOR_CONTEXT_TOKENS", "4096")
+    token = tmp_path / "portal.token"
+    token.write_text("t" * 40)
+    token.chmod(0o600)
+    definitions = [schema(name) for name in ("shell", "tool_search", "get_system_snapshot", "web_fetch")]
+    calls, supplied, spoken = [], [], []
+    approved = Event()
+    routed = Event()
+
+    def portal(request):
+        if request.url.path == "/api/tools":
+            return httpx.Response(200, json={"tools": definitions})
+        if request.url.path == "/api/harness/resources":
+            return httpx.Response(200, json={"resources": {}, "families": {
+                "system": ["get_system_snapshot"], "web": ["web_fetch"], "other": ["missing"]}})
+        assert approved.is_set()
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"result": {"uptime": "two hours"}})
+
+    def model(request):
+        body = json.loads(request.content)
+        supplied.append([row["function"]["name"] for row in body.get("tools", [])])
+        if len(supplied) == 1:
+            delegate = next(t["function"] for t in body["tools"] if t["function"]["name"] == "delegate")
+            assert "other" not in delegate["parameters"]["properties"]["family"]["enum"]
+            call = {"index": 0, "id": "delegate", "function": {"name": "delegate",
+                    "arguments": json.dumps({"task": "Check system uptime.", "family": "system"})}}
+            chunk = {"choices": [{"delta": {"content": "I'll check.", "tool_calls": [call]}, "finish_reason": "tool_calls"}]}
+            return httpx.Response(200, text="data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n")
+        if len(supplied) == 2:
+            assert approved.is_set()
+            assert "get_system_snapshot" in supplied[-1] and "web_fetch" not in supplied[-1]
+            return response("", "get_system_snapshot")
+        assert "two hours" in json.dumps(body["messages"])
+        return response("It has been running for two hours.")
+
+    class Speech:
+        def frames(self, text, language, *, cancelled):
+            if not spoken:
+                assert routed.wait(2)
+            spoken.append(text)
+            yield bytes(960)
+
+        continuing_frames = frames
+
+    def release():
+        if commit:
+            approved.set()
+        return commit
+
+    reference = SimpleNamespace(recognize=lambda *_: "How long has the computer been running?", close=lambda: None)
+    with PortalTools("http://127.0.0.1:18214", token, transport=httpx.MockTransport(portal)) as tools:
+        with OrnithBackplane("http://127.0.0.1:18215", "phosphor", transport=httpx.MockTransport(model),
+                             reference=reference) as backplane:
+            backplane.live_system_message = preferences.LIVE_SYSTEM_MESSAGE
+            monkeypatch.setattr(backplane, "review_completed_task", lambda *args, **kwargs: "accept_verified")
+            runtime = NativeTurnRuntime(backplane, Speech())
+            def observe(**event):
+                if event["event"] == "tool_dispatch_end" and event["name"] == "delegate":
+                    routed.set()
+            list(tools.run_committed_turn(runtime, [{"role": "system", "content": backplane.live_system_message},
+                                                    {"role": "user", "content": ""}],
+                                          media=AudioTurn(bytes(3200)), cancelled=Event(), await_commit=release,
+                                          tool_observer=observe))
+    assert "delegate" in supplied[0] and "web_fetch" not in supplied[0]
+    assert len(supplied) == (3 if commit else 1)
+    assert calls == (["/api/tools/get_system_snapshot/call"] if commit else [])
+    assert spoken == (["I'll check.", "It has been running for two hours."] if commit else [])
+
+
+def test_empty_reference_keeps_native_audio_and_normal_speech(monkeypatch):
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE", "native")
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION", "stream-private-evidence")
+    monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
+    reference = SimpleNamespace(recognize=lambda *_: "", close=lambda: None)
+    requests = []
+
+    def model(request):
+        requests.append(json.loads(request.content))
+        return response("That sounds lovely.")
+
+    with OrnithBackplane("http://127.0.0.1", "phosphor", reference=reference,
+                         transport=httpx.MockTransport(model)) as backplane:
+        backplane.live_system_message = "Keep the conversation informal."
+        media = AudioTurn(bytes(3200))
+        history = [{"role": "system", "content": backplane.live_system_message}, {"role": "user", "content": ""}]
+        turn = backplane.complete_direct_acoustic_turn(history, media, [], 1, 160, Event())
+    assert turn.text == "That sounds lovely."
+    assert len(requests) == 1
+    assert requests[0]["messages"][0]["content"] == backplane.live_system_message
+    assert requests[0]["messages"][-1]["content"][0]["type"] == "input_audio"

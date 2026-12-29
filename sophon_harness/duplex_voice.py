@@ -26,6 +26,7 @@ from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame
 from .episode_recording import EpisodeRecorder
 from .ornith import InvalidAcousticEvidence, NoIntelligibleSpeech, OrnithBackplane
 from .personality import prompt_suffix
+from .preferences import read_preferences
 from .pulse_audio import AudioRouteChanged, _inventory, echo_cancel, prefer_high_fidelity_output, restore_capture, select_devices
 from .speak_thinking import LiveReasoningSpeech, REASONING_GAIN_DB, REASONING_PITCH_SEMITONES, TOOL_NAME as THINKING_TOOL
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
@@ -307,7 +308,11 @@ class DuplexVoice:
                 log_transcript()
 
     def _conversation_messages(self):
-        messages = [{"role": "system", "content": self.profile["system_prompt"] + prompt_suffix(
+        system = self.profile["system_prompt"]
+        if self.preferences_root is not None and "default_system_message" in self.profile:
+            system = read_preferences(self.preferences_root).get("system_prompt", self.profile["default_system_message"])
+            self.runtime.backplane.live_system_message = system
+        messages = [{"role": "system", "content": system + prompt_suffix(
             self.preferences_root, affect_available=os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1")}]
         for previous in self.history:
             messages.extend(previous)
@@ -321,7 +326,9 @@ class DuplexVoice:
         def timing(**fields):
             self.log(event="voice_model_started" if fields.get("phase") == "start" else "voice_model_timing",
                      generation=0, committed=False, **fields)
-        self.runtime.warm_acoustic_prefix(messages, [*self.tools.definitions, TURN_AUDIO_TOOL], timing=timing)
+        tools = (self.tools.voice_prefix_tools() if getattr(self.runtime.backplane, "live_delegation", False)
+                 else [*self.tools.definitions, TURN_AUDIO_TOOL])
+        self.runtime.warm_acoustic_prefix(messages, tools, timing=timing)
 
     def _draft(self, through=None, *, pcm=None, preparing=False):
         self.number += 1
@@ -701,6 +708,8 @@ class DuplexVoice:
             turn.messages.append(event.as_message())
             data = event.data if isinstance(event.data, dict) else {}
             detail = {}
+            if event.call.name == "delegate" and event.status == "ok":
+                detail.update(family=data.get("family"), selected_tools=data.get("available_tools", []))
             if event.status == "error" and isinstance(error := data.get("error"), str) and error.isascii() and error.isidentifier():
                 detail["error_code"] = error
                 if event.call.name == "computer":

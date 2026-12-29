@@ -216,9 +216,9 @@ fi
 if (( ${#jetson_args[@]} )); then
     memory_args_plan=(--unified-memory --plan-costs)
     if [[ ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor ]]; then
-        if [[ ${PHOSPHOR_MEMORY_RECOVERY:-0} != 1 ]]; then
-            memory_args_plan+=(--prefer-gpu)
-        fi
+        # A saved context ceiling still permits a fully resident placement
+        # when current measurements show that the mapped weights fit.
+        memory_args_plan+=(--prefer-gpu)
         if [[ "$automatic_context" == yes && ${PHOSPHOR_CONTEXT_GROWING:-0} != 1 ]] &&
                 (( ${PHOSPHOR_RECOVERY_MAX_CONTEXT:-65536} >= 16384 )); then
             # A saved pressure ceiling is an upper bound. Start with two 8192-token
@@ -385,14 +385,15 @@ export PHOSPHOR_FAST_ACOUSTIC_ADMISSION=1
 # On constrained discrete GPUs, keep the initial typed menu compact. The
 # model can discover all other available interfaces through tool_search.
 export PHOSPHOR_TOOL_SCHEMA_BUDGET=0
-if [[ "$interactive_gpu" == yes ]]; then
+if [[ ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor && $context -le 8192 ]]; then
     export PHOSPHOR_TOOL_SCHEMA_BUDGET=2048
+fi
+if [[ ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor && $context -le 4096 ]]; then
+    # An empty auxiliary transcript must not suppress the native audio path.
+    export PHOSPHOR_SPECULATIVE_REPLY_ADMISSION=stream-private-direct
+fi
+if [[ "$interactive_gpu" == yes ]]; then
     export PHOSPHOR_STREAMING_PLAYBACK=1
-    if (( context <= 4096 )); then
-        # Keep independent recognition and echo checks in parallel with
-        # the native speech request on the smallest two-slot deployment.
-        export PHOSPHOR_SPECULATIVE_REPLY_ADMISSION=stream-private-direct
-    fi
 fi
 if (( ${#jetson_args[@]} == 0 && context <= 32768 )) && [[ "$effective_performance" != balanced ]]; then
     export PHOSPHOR_TOOL_SCHEMA_BUDGET=4096

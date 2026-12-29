@@ -385,7 +385,10 @@ class ManagedSpeech(SophonSpeech):
 
 def run_voice(args, profile, backplane, embed, metadata):
     root = getattr(args, "preferences_root", None)
-    profile = voice_profile(root, profile)
+    native = os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") == "native"
+    profile = voice_profile(root, profile, native=native)
+    if native:
+        backplane.live_system_message = profile["system_prompt"]
     speech = (ManagedSpeech(profile["speech_worker_url"], profile.get("voice"), root / "state")
               if root is not None else SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice"),
                                                  allow_affect=os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1",

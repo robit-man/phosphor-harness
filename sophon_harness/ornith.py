@@ -40,7 +40,7 @@ from training_suite.sophon_speculative_response import (
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
 from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, contains_prompt_echo, copied_caller_reply, control_present, grounded_addressee_evidence, partial_caller_reply, prefixed_caller_reply, prior_turn_outcomes, CONTROL_NAME
-from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, compact_active_turn, estimated_prompt_tokens,
+from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, VOICE_CORE, compact_active_turn, compact_voice_tools, estimated_prompt_tokens,
                                  fit_tool_menu, operator_request, recent_tool_names)
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
 from .learned_skills import FOLLOW_LINK
@@ -848,6 +848,12 @@ class OrnithBackplane:
                if item["role"] == "tool" and isinstance(item.get("content"), str)) > 9_000:
             messages = _compact_completed_turns(messages)
         full_tools = options.get("tools", ())
+        native_speech = timing_stage in {"native_acoustic_prefix_warmup", "speculative_native_turn"}
+        compact_voice = self.tool_schema_budget and self.context_window <= 8192 and (
+            native_speech or os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") == "native")
+        if compact_voice and full_tools:
+            full_tools = options["tools"] = compact_voice_tools(full_tools)
+            preferred_tools = (*preferred_tools, *recent_tool_names(messages), *VOICE_CORE)
         preferred_tools = tuple(dict.fromkeys([CONTROL_NAME, "conversation_update", *preferred_tools, *recent_tool_names(messages)]))
         menu_notice = False
 
@@ -877,20 +883,20 @@ class OrnithBackplane:
         # large request reaches the backplane, with exact rejection recovery
         # below for multimodal/tokenization cases the estimate cannot predict.
         if self.context_window:
-            native_speech = timing_stage in {"native_acoustic_prefix_warmup", "speculative_native_turn"}
             reserved = 768 if timing_stage == "native_acoustic_prefix_warmup" else max_tokens
             budget = self.context_window - reserved - 256
             if native_speech and self.tool_schema_budget and self.context_window <= 4096:
                 # The recurrent cache can only rewind to a shared prefix. Keep
                 # changing dialogue and audio out of the initial menu decision.
                 base = [messages[0], {"role": "user", "content": ""}]
-                limit = min(self.tool_schema_budget, budget - estimated_prompt_tokens(base, ()) - 1024)
+                limit = min(self.tool_schema_budget, budget - estimated_prompt_tokens(base, ()) - 512)
                 if limit > 0:
                     selected = fit_tool_menu([], full_tools, limit, preferred=preferred_tools)
                     if len(selected) != len(full_tools):
-                        messages = _system_instruction(messages,
-                            "Use tool_search to discover other available interfaces when needed. "
-                            "Use shell for local work. Continue with verified tool evidence.")
+                        if not hasattr(self, "live_system_message"):
+                            messages = _system_instruction(messages,
+                                "Use tool_search to discover other available interfaces when needed. "
+                                "Use shell for local work. Continue with verified tool evidence.")
                         options["tools"] = full_tools = selected
             estimated = estimated_prompt_tokens(messages, full_tools)
             exact = (self._exact_text_prompt_tokens(messages, options)
@@ -940,6 +946,8 @@ class OrnithBackplane:
                     "max_completion_tokens": max_tokens,
                     "tool_count": len(payload.get("tools", ())),
                 }
+                if compact_voice:
+                    request_metrics["tool_names"] = [tool["function"]["name"] for tool in payload.get("tools", ())]
                 if type(payload.get("reasoning_budget_tokens")) is int:
                     request_metrics["reasoning_budget_tokens"] = payload["reasoning_budget_tokens"]
                 if timing is not None:
@@ -1565,7 +1573,7 @@ class OrnithBackplane:
         instruction = {"1": DIRECT_AUDIO_RESPONSE_PROMPT, "2": DIRECT_AUDIO_RESPONSE_V2_PROMPT,
                        "3": DIRECT_AUDIO_RESPONSE_V3_PROMPT, "native": NATIVE_ACOUSTIC_TURN_PROMPT}[version]
         if version == "native" and self.direct_acoustic_streaming:
-            instruction = NATIVE_ACOUSTIC_LIVE_PROMPT
+            instruction = getattr(self, "live_system_message", NATIVE_ACOUSTIC_LIVE_PROMPT)
         if version != "1" and history:
             base = history[0].get("content", "")
             marker = "Personality and vocal delivery preferences."
@@ -1577,10 +1585,18 @@ class OrnithBackplane:
         return [{"role": "system", "content": instruction}, *conversation[-4:],
                 {"role": "user", "content": user_content}]
 
-    @staticmethod
-    def _speculative_tools(tools, history, audio_index):
+    @property
+    def live_delegation(self):
+        return self.direct_acoustic_streaming and hasattr(self, "live_system_message")
+
+    def _speculative_tools(self, tools, history, audio_index):
         from .conversation_recovery import CONTROL_TOOL
-        native_tools = active_tools(tools, history, audio_index)
+        if self.live_delegation:
+            # One spoken turn chooses the family and can start the handoff.
+            # Only the resulting task needs the family's full schemas.
+            native_tools = [tool for tool in tools if tool["function"]["name"] in {"shell", "delegate"}]
+        else:
+            native_tools = active_tools(tools, history, audio_index)
         if not control_present(native_tools):
             native_tools.append(CONTROL_TOOL)
         return native_tools
@@ -1806,13 +1822,14 @@ class OrnithBackplane:
                 if self._timing.get() is not None:
                     self._timing.get()(phase="end", stage="independent_recognition", elapsed_s=round(time.monotonic()-start_recognition,3),
                                        character_count=len(recognized or ""), thinking_enabled=False)
-                if cancelled.is_set() or not recognized:
+                if cancelled.is_set():
                     return
                 # An independent observation can disambiguate lexical content
                 # while the model retains the original acoustic input and tools.
-                prompt[-1]["content"].append({"type": "text", "text": (
-                    "Independent recognizer's tentative words (use alongside the audible speech): "
-                    + json.dumps(recognized, ensure_ascii=False))})
+                if recognized:
+                    prompt[-1]["content"].append({"type": "text", "text": (
+                        "Independent recognizer's tentative words (use alongside the audible speech): "
+                        + json.dumps(recognized, ensure_ascii=False))})
             if native:
                 native_tools = self._speculative_tools(tools, history, audio_index)
                 options = {"tools": native_tools, "tool_choice": "auto", "timing_stage": "speculative_native_turn"}
@@ -2542,9 +2559,51 @@ class OrnithBackplane:
                                  "name":"conversation_rephrase","strict":True,"schema":schema}})
         return _arguments(message.get("content"))["reply"]
 
+    def _continue_live_task(self, messages, media, tools, audio_index, max_new_tokens, cancelled):
+        """Carry the original request, actual native calls and their receipts across rounds."""
+        recent = recent_tool_names(messages)
+        work = current_turn(messages, audio_index)
+        selected = active_tools(tools, messages, audio_index, explicitly_requested=recent,
+                                initial_core=("shell", "tool_search"))
+        if not recent:
+            selected = active_tools(tools, messages, audio_index)
+        prompt = self._speculative_prompt(messages, audio_index, "native", media.admission_pcm or None)
+        if media.user_text:
+            prompt[-1]["content"].append({"type": "text", "text": "Tentative transcription: " + media.user_text})
+        for row in work:
+            item = dict(row)
+            if item.get("tool_calls"):
+                item["tool_calls"] = [
+                    {**call, "function": {**call["function"], "arguments": json.dumps(call["function"]["arguments"])}}
+                    for call in item["tool_calls"]
+                ]
+            if item.get("name") == "shell":
+                item["content"] = _shell_context(item["content"])
+            prompt.append(item)
+        if media.camera_frame:
+            prompt.append({"role": "user", _SCREEN_OBSERVATION: True, "content": [media.camera_frame]})
+            media.camera_frame = None
+        prompt = _system_instruction(prompt, (
+            "A delegate or discovery receipt only selects interfaces. "
+            "Use the selected tools to complete the task. Continue from actual results, correct errors, "
+            "and speak the supported answer as soon as the request is satisfied. Use tool_search for "
+            "additional capabilities. Avoid repeating earlier calls or spoken words."
+        ))
+        if cancelled.is_set():
+            return None
+        message = self._chat(prompt, tools=selected, tool_choice="auto", max_tokens=max(768, max_new_tokens),
+                             timing_stage="native_tool_followup", preferred_tools=recent,
+                             narrate_progress=True)
+        if cancelled.is_set():
+            return None
+        return _spoken_turn(validate_visible_turn(self._decode(message, selected)))
+
     def complete_turn(self, messages, *, media=None, tools=None, audio_index=None, max_new_tokens, cancelled):
         if cancelled.is_set():
             return None
+        if (self.live_delegation and media is not None and audio_index is not None and tools
+                and any(item.get("role") == "tool" for item in current_turn(messages, audio_index))):
+            return self._continue_live_task(messages, media, tools, audio_index, max_new_tokens, cancelled)
         admitted_conversation = self._admitted_conversation.get()
         self._admitted_conversation.set(None)
         if media is not None:
@@ -2761,7 +2820,7 @@ class OrnithBackplane:
                     if (entry["name"] == "shell" and data.get("intent") == "mutate_filesystem"
                             and isinstance(effect, dict) and effect.get("filesystem_change_verified") is True):
                         last_file_change = index
-                if entry["name"] == "tool_search":
+                if entry["name"] in {"tool_search", "delegate"}:
                     discovery_succeeded |= bool(envelope.get("status") == "ok" and isinstance(data, dict)
                                                 and data.get("available_tools"))
                     if recovery_tools and isinstance(data, dict) and data.get("allowlisted_only") is True:

@@ -10,7 +10,7 @@ from control import SERVICE, read_json, settings, systemctl
 from desktop_audio import active_audio, audio_devices, gpu_devices, input_level, test_speaker, voice_check
 from desktop_memory import request_memory
 from personality import STYLE, TRAITS, learned_profile, manual_profile, save_personality, effective_personality, spectrum_traits, spectrum_name
-from preferences import POWER_MODES, read_preferences, save_preferences
+from preferences import POWER_MODES, installed_system_message, read_preferences, save_preferences
 from resource_limits import resource_limits, shared_memory
 from speak_thinking import read_setting, write_setting
 
@@ -249,6 +249,34 @@ class DesktopDialogs:
                 else:
                     save_preferences(self.root, values)
             self.apply(update)
+
+        handle.show(save)
+
+    def system_message(self):
+        try:
+            default = installed_system_message(self.root)
+            current = read_preferences(self.root).get("system_prompt", default)
+        except (OSError, ValueError, KeyError, IndexError) as error:
+            self.show_text("System message unavailable", str(error))
+            return
+        handle = SettingsDialog("Phosphor system message")
+        handle.add("Local Phosphor · Personality and live device context are added during conversation.")
+        editor = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=10, right_margin=10,
+                              top_margin=10, bottom_margin=10)
+        editor.get_buffer().set_text(current)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_size_request(540, 300)
+        scroll.add(editor)
+        handle.grid.attach(scroll, 0, handle.index, 2, 1)
+        handle.index += 1
+        reset = Gtk.Button(label="Restore default")
+        reset.connect("clicked", lambda _button: editor.get_buffer().set_text(default))
+        handle.add("Save to use the message on the next turn.", reset)
+
+        def save():
+            buffer = editor.get_buffer()
+            text = buffer.get_text(*buffer.get_bounds(), True)
+            self.apply(save_preferences, self.root, {"system_prompt": None if text == default else text}, restart=False)
 
         handle.show(save)
 

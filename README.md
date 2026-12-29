@@ -24,6 +24,16 @@ The local operator API at `http://127.0.0.1:18214/api/harness/voices` uses the b
 
 Local Phosphor answers the transcribed request. When asked about a sound, it can use the sound evidence from that voice turn through a read-only tool.
 
+### Spoken tasks and system message
+
+The local native 9B service uses a small voice menu. The model can answer directly, use Bash or speak a short acknowledgment and issue a `delegate` call with the task and one available capability family. The family list comes from the current device inventory. Selecting a family opens its typed tools for the current turn. It grants no additional permissions and performs no device action. The model can ask for further interfaces through `tool_search`.
+
+The original acoustic turn gate still decides when to publish speech and allow calls. A revised or cancelled draft cannot start work. After commit, the executor validates the actual model call and its arguments, returns a receipt and keeps that receipt tied to the call. The next decode sees the original speech, the current task and the relevant results. It can continue working, give a short progress update or speak the verified answer. The initial family choice uses the same voice decode as the acknowledgment. There is no separate routing checkpoint.
+
+Choose **System message…** in the tray to view or edit the local Phosphor instructions. **Restore default** loads the built-in instructions and the active profile's system prompt. Save to apply the change to the next turn. The editor stores an override in `preferences.json`. Cancelling leaves the previous setting in place. The runtime adds personality, tool and device context separately. A remote Prism server controls its own system message.
+
+The log records tool names, selection, dispatch, returned status and first PCM timing. Use `phosphor logs` to check the active placement and each turn's progress. A successful delegation receipt records selection only. Look for the actual tool receipt and completed speech before treating a request as fulfilled.
+
 ### Local Phosphor resource limits
 
 Open **Models → Model details → Resource limits** in the tray. Choose **Automatic** or **Manual**. The same settings are available from the CLI. With a current harness installed, `phosphor resources` shows the resolved settings for this machine. If your global CLI is older, use `npx --yes phosphor-harness@0.4.138 resources` instead.

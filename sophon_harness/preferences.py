@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 
 if __package__:
@@ -19,6 +20,29 @@ RANGES = {"volume": (0, 100), "silence_ms": (100, 2000), "buffer_ms": (0, 2000),
           "idle_seconds": (15, 3600)}
 TOGGLES = {"interrupt", "echo_cancel", "memory", "perception_memory", "neural_memory"}
 POWER_MODES = {"plugged_in": "Plugged in only", "adaptive": "Battery-aware", "off": "Pause dreaming"}
+
+LIVE_SYSTEM_MESSAGE = (
+    "You are Phosphor, speaking with the caller on this device. Answer ordinary conversation directly. "
+    "For current facts, device state or requested actions, use the available tools. Start with one short, "
+    "specific spoken acknowledgment and immediately call delegate with the actual task. Use Bash for local "
+    "work and tool_search to find other interfaces. Continue with the actual work after discovery. "
+    "Read results, adapt to errors and give the verified answer. Establish limitations from evidence. "
+    "Respect permissions and clarify genuine ambiguity. Keep private reasoning out of speech."
+)
+
+
+def default_system_message(profile):
+    return f"{LIVE_SYSTEM_MESSAGE}\n\n{profile['system_prompt']}"
+
+
+def installed_system_message(root):
+    """Read the same profile the service uses, including custom installations."""
+    profile = root / "current/ornith-profile.example.json"
+    for line in (root / "service.env").read_text().splitlines():
+        if line.startswith("profile="):
+            profile = Path(shlex.split(line.partition("=")[2])[0])
+            break
+    return default_system_message(read_json(profile))
 
 
 def read_preferences(root):
@@ -42,6 +66,10 @@ def save_preferences(root, changes, *, restart=True):
                 raise ValueError("Select a GPU from the list.")
         elif key == "resources":
             resource_limits(value, shared_memory(root))
+        elif key == "system_prompt":
+            if value is not None and (not isinstance(value, str) or not value.strip()
+                                      or len(value) > 4096 or "\0" in value):
+                raise ValueError("Enter a system message of 1–4,096 characters or restore the default.")
         elif key == "dream_power":
             if value not in POWER_MODES:
                 raise ValueError("Select a dreaming power policy.")
@@ -49,6 +77,8 @@ def save_preferences(root, changes, *, restart=True):
             raise ValueError(f"Unknown preference {key}.")
     previous = read_preferences(root)
     updated = previous | changes
+    if updated.get("system_prompt") is None:
+        updated.pop("system_prompt", None)
     if updated == previous:
         return
     path = root / "preferences.json"
@@ -62,13 +92,16 @@ def save_preferences(root, changes, *, restart=True):
     publish_runtime_event(root, {"event": "preferences_changed", "names": list(changes), "restart": restart})
 
 
-def voice_profile(root, profile):
+def voice_profile(root, profile, *, native=False):
     if root is None:
         return profile
     settings = read_preferences(root)
+    if native:
+        default = default_system_message(profile)
+        profile = {**profile, "system_prompt": default, "default_system_message": default}
     merge = {"volume": "playback_volume", "silence_ms": "turn_silence_ms",
              "buffer_ms": "playback_prebuffer_ms", "interrupt": "interrupt_replies",
-             "echo_cancel": "echo_cancel", "memory": "episodic_memory"}
+             "echo_cancel": "echo_cancel", "memory": "episodic_memory", "system_prompt": "system_prompt"}
     return profile | {name: settings[key] for key, name in merge.items() if key in settings}
 
 

@@ -273,14 +273,54 @@ def recent_tool_names(messages):
     for message in reversed(messages[current + 1:]):
         if message.get("role") != "tool":
             continue
-        if message.get("name") == "tool_search":
+        if message.get("name") in {"tool_search", "delegate"}:
             try:
                 data = json.loads(message.get("content", "")).get("data", {})
                 recent.extend(name for name in data.get("available_tools", ()) if isinstance(name, str))
             except (AttributeError, TypeError, ValueError):
                 pass
-        recent.append(message.get("name"))
+        if message.get("name") != "delegate":
+            recent.append(message.get("name"))
     return [name for name in dict.fromkeys(recent) if isinstance(name, str)]
+
+
+VOICE_CORE = (
+    "get_current_time", "web_search", "get_system_snapshot", "get_user_location",
+    "safe_math_eval", "request_camera_view", "get_runtime_activity", "get_memory_activity",
+    "web_fetch", "peripheral_inventory", "desktop_controls",
+)
+
+
+def compact_voice_tools(tools):
+    """Reduce prompt prose only. The executor retains the original live definitions."""
+    descriptions = {
+        "shell": "Run Bash locally. Set intent. Declare mutation_paths for file changes. Verify effects using cwd, exit status, stdout and stderr.",
+        "tool_search": "Find available tools by family. Use the returned interfaces in the next call.",
+        "conversation_update": "Speak a brief acknowledgment or progress update while continuing work.",
+        "web_search": "Look up current public information. Read the results and verify sources.",
+        "get_system_snapshot": "Inspect current host state.",
+        "get_user_location": "Read the device's available location evidence.",
+        "conversation_disposition": "Ignore unrelated speech or repeat the caller's exact requested words.",
+    }
+    result = []
+    for tool in tools:
+        function = tool["function"]
+        name = function["name"]
+        if name not in descriptions:
+            result.append(tool)
+            continue
+        params = function["parameters"]
+        props = {key: {k: v for k, v in value.items() if k != "description"}
+                 for key, value in params.get("properties", {}).items()}
+        if name == "shell" and "verification_targets" in props:
+            props["verification_targets"]["description"] = "Exact resources checked by audited verification."
+        if name == "tool_search" and "family" in props:
+            props["family"]["description"] = "Choose the relevant family, or uncertain to see the catalog."
+        if name == "web_search" and "mode" in props:
+            props["mode"] = params["properties"]["mode"]
+        result.append({**tool, "function": {**function, "description": descriptions[name],
+                       "parameters": {**params, "properties": props}}})
+    return result
 
 
 def fit_tool_menu(messages, tools, budget, *, preferred=()):

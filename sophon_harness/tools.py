@@ -31,6 +31,34 @@ from .acoustic_history import recognition_text, with_recognition_text
 from .resources import available_catalog, filter_discovery, host_resources, resource_context
 
 TURN_AUDIO_OBSERVATION = "observe_turn_audio"
+
+def delegation_tool(groups):
+    """Let the first acoustic decode choose a family without loading its schemas."""
+    return {"type": "function", "function": {
+        "name": "delegate",
+        "description": ("Hand off work needing current facts, memory, device observations or actions. "
+                        "Speak a brief acknowledgment first. Give the goal and select the most relevant family."),
+        "parameters": {"type": "object", "properties": {
+            "task": {"type": "string", "minLength": 1, "maxLength": 1024},
+            "family": {"type": "string", "enum": [*sorted(groups), "uncertain"]},
+        }, "required": ["task", "family"], "additionalProperties": False},
+    }}
+
+
+def tool_families(names, families):
+    """Project the current inventory, including harness-local interfaces."""
+    groups = {key: [name for name in members if name in names] for key, members in families.items()}
+    for group, members in {
+        "web": ("get_news_headlines",), "desktop": ("computer", "desktop_controls"),
+        "peripherals": ("scan_wifi_networks", "scan_bluetooth_devices"),
+        "memory": ("get_memory_activity", "get_identity_context", "recall_perception", "recall_learned_memory"),
+        "system": ("get_runtime_activity", "speak-thinking"), "filesystem": ("file_locations",),
+        "media": (TURN_AUDIO_OBSERVATION,),
+    }.items():
+        groups.setdefault(group, []).extend(name for name in members if name in names)
+    return {key: list(dict.fromkeys(members)) for key, members in groups.items() if members}
+
+
 TURN_AUDIO_TOOL = {"type": "function", "function": {
     "name": TURN_AUDIO_OBSERVATION,
     "description": "Read non-speech sound evidence from the current voice turn when the speaker asks about a sound.",
@@ -197,7 +225,7 @@ def active_tools(definitions, messages, audio_index, *, explicitly_requested=(),
             continue
         data = envelope.get("data")
         if isinstance(data, dict):
-            if message.get("name") == "tool_search" and data.get("allowlisted_only") is True:
+            if message.get("name") in {"tool_search", "delegate"} and data.get("allowlisted_only") is True:
                 chosen.update(name for name in data.get("available_tools", []) if isinstance(name, str))
             if envelope.get("status") == "error" and data.get("capability_unavailable") is True:
                 unavailable.add(message.get("name"))
@@ -695,6 +723,13 @@ class PortalTools:
         context, _ = self._voice_resource_context(resources, directory, observations, names, stable_prefix=True)
         return definitions, context
 
+    def voice_prefix_tools(self):
+        resources, families, _, _ = self.current_resources()
+        definitions = self._available_definitions(resources, families, visual_session=True)
+        definitions.append(TURN_AUDIO_TOOL)
+        names = {item["function"]["name"] for item in definitions}
+        return [*definitions, delegation_tool(tool_families(names, families))]
+
     def camera_available(self):
         try:
             value = self._request("GET", "/api/harness/camera-capability", timeout=2).get("available")
@@ -1043,6 +1078,10 @@ class PortalTools:
             messages = [system, *history]
         if hasattr(media, "audio_observation"):
             definitions = [*definitions, TURN_AUDIO_TOOL]
+        can_delegate = media is not None and getattr(runtime.backplane, "live_delegation", False)
+        if can_delegate:
+            groups = tool_families({item["function"]["name"] for item in definitions}, families)
+            definitions = [*definitions, delegation_tool(groups)]
         browser_learning = BrowserLearningTurn(self._browser, self.skills)
 
         def remember_observed_urls(name, data):
@@ -1059,6 +1098,18 @@ class PortalTools:
 
         def invoke_dispatch(call, cancelled):
             request = getattr(media, "user_text", None) or messages[-1].get("content", "")
+            if call.name == "delegate":
+                if cancelled.is_set():
+                    return NativeToolResult(call, "cancelled", None)
+                if not can_delegate or not call.arguments["task"].strip():
+                    return NativeToolResult(call, "error", {"message": "Give the current task in one sentence."})
+                group = call.arguments["family"]
+                # Delegation only selects schemas. All effects still require a
+                # separate native call validated against the live catalog.
+                return NativeToolResult(call, "ok", {
+                    "allowlisted_only": True, "family": group, "available_tools": groups.get(group, []),
+                    "message": "Continue the task using actual tools and verify the result.",
+                })
             if call.name in {"get_identity_context", "remember_person"}:
                 from .runtime_observatory import publish_runtime_event
                 observation = getattr(media, "perception_observation", None)

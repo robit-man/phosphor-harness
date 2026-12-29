@@ -74,6 +74,7 @@ class Tray(DesktopDialogs):
         self.menu_model = "phosphor"
         self.show_voice_sources()
         self.item(self.menu, "Conversation settings…", self.conversation_settings)
+        self.system_message_item = self.item(self.menu, "System message…", self.system_message)
         self.item(self.menu, "Memory and dreaming…", self.memory_settings)
         self.item(self.menu, "Personality…", self.personality_settings)
 
@@ -172,6 +173,7 @@ class Tray(DesktopDialogs):
             self.update.set_sensitive(not updating)
             model = configuration.get("model", "phosphor")
             self.menu_model = model
+            self.system_message_item.set_sensitive(model == "phosphor")
             self.show_voice_sources(voice_sources, ready=ready)
             for candidate, item in self.models.items():
                 self.set_label(item, f"{'●' if model == candidate else '○'} {MODELS[candidate]}")
