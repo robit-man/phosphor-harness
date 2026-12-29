@@ -897,8 +897,10 @@ def _capture_stream(source, channels, channel, loop, verify_route, ready, replay
                f"--channels={channels}", "--latency-msec=35", "--client-name=Phosphor microphone",
                "--stream-name=Phosphor duplex input"]
     if hardware_echo is not None:
+        # Keep the 20 ms read cadence. The kernel can hold input until a
+        # temporary stall in inference or playback clears without losing it.
         command = ["arecord", "-D", source, "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "6",
-                   "--buffer-time=200000", "--period-time=20000"]
+                   "--buffer-time=1000000", "--period-time=20000"]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as capture:
         try:
             size = INPUT_FRAME_BYTES * channels
