@@ -36,6 +36,22 @@ def test_battery_reserve_and_external_power(tmp_path):
     assert power.should_suspend()
 
 
+def test_hot_voice_gpu_defers_idle_work_even_on_external_power(tmp_path):
+    now = [0]
+    facts = {"available": True, "external": True, "percentage": 100, "gpu_thermal_slowdown": False}
+    power = DreamPower(tmp_path, lambda: dict(facts), Budget, clock=lambda: now[0])
+    assert power.can_start()
+    facts["gpu_thermal_slowdown"] = True
+    now[0] += 5
+    assert not power.can_start()
+    assert power.should_suspend()
+    assert power.policy()[2] == "Waiting for the voice GPU to cool"
+    facts["gpu_thermal_slowdown"] = False
+    now[0] += 5
+    assert power.can_start()
+    assert not power.should_suspend()
+
+
 def test_linux_battery_reader_ignores_peripherals(tmp_path):
     for name, data in {
         "BAT0": {"type": "Battery", "capacity": "62"},

@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
 from threading import Event, Lock
 from uuid import uuid4
 import time
@@ -71,8 +72,23 @@ def power_facts(supplies=SUPPLIES):
             "external": False, "percentage": min(capacities)}
 
 
+def gpu_thermal_slowdown(scope):
+    """Read the driver's thermal limit for the physical GPU assigned to voice."""
+    if not scope or "," in scope:
+        return False
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", f"--id={scope}", "--query-gpu=clocks_event_reasons.sw_thermal_slowdown",
+             "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=0.8, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.stdout.strip() == "Active"
+
+
 class DreamPower:
-    """Use adapter duty cycling on battery and enforce an immediate reserve."""
+    """Defer optional work when the battery or shared voice GPU is constrained."""
 
     def __init__(self, root, facts, budget_class, *, clock=time.monotonic):
         self.root, self.facts, self.clock = root, facts, clock
@@ -96,6 +112,8 @@ class DreamPower:
         facts = self.read_power()
         if mode == "off":
             reason, status = "Dreaming paused", "paused"
+        elif facts.get("gpu_thermal_slowdown"):
+            reason, status = "Waiting for the voice GPU to cool", "gpu_thermal_slowdown"
         elif not facts["available"]:
             reason, status = "Waiting for a battery reading", "battery_unavailable"
         elif facts["external"]:
@@ -110,7 +128,8 @@ class DreamPower:
         if state != self._reported_policy:
             self._reported_policy = state
             publish_runtime_event(self.root, {"event": "memory_power_policy", "policy": mode, "status": status,
-                                             "external_power": facts["external"], "battery_percent": facts.get("percentage")})
+                                             "external_power": facts["external"], "battery_percent": facts.get("percentage"),
+                                             "gpu_thermal_slowdown": bool(facts.get("gpu_thermal_slowdown"))})
         return mode, facts, reason
 
     def can_start(self):
@@ -156,6 +175,7 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
 
     battery_path = Path(os.environ.get("EGG_BATTERY_STATE", DEFAULT_BATTERY_STATE))
     egg_seen = "EGG_BATTERY_STATE" in os.environ
+    discrete_gpu = os.environ.get("CUDA_VISIBLE_DEVICES") if os.environ.get("PHOSPHOR_UNIFIED_MEMORY") != "1" else None
 
     def facts():
         nonlocal egg_seen
@@ -163,7 +183,10 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
         if egg_seen:
             value = battery_facts(battery_path)
             return value | {"external": value.get("charging") is True}
-        return power_facts()
+        current = power_facts()
+        if discrete_gpu:
+            current["gpu_thermal_slowdown"] = gpu_thermal_slowdown(discrete_gpu)
+        return current
 
     budget = DreamPower(root, facts, IdlePowerBudget)
 

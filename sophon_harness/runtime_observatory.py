@@ -117,7 +117,8 @@ def event_packet(fields, timestamp=None):
               "probability_finished", "probability_backchannel", "threshold", "active_facts", "cpu_embeddings", "external_power", "battery_percent", "speaker_stream", "encoding_active",
               "seq", "before_seq", "through_seq", "spectrum", "mean", "dry", "terse", "cruel", "sultry", "expressive", "restart",
               "prior_receipts", "completed_receipts", "retained_turns", "acoustic", "draft_review", "http_status", "thinking_enabled",
-              "synthesis_rate", "segment_complete", "recent_slow_synthesis"}
+              "synthesis_rate", "segment_complete", "recent_slow_synthesis", "gpu_thermal_slowdown",
+              "automatic_camera_captured"}
     for key, value in fields.items():
         if (key not in packet and type(value) in (int, float, bool)
                 and isinstance(key, str) and len(key) <= 64 and key.isidentifier()
