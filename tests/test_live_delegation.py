@@ -120,7 +120,7 @@ def test_delegated_tool_dispatch_and_delivery(tmp_path, monkeypatch, commit):
     assert spoken == (["I'll check.", "It has been running for two hours."] if commit else [])
 
 
-def test_empty_reference_keeps_native_audio_and_normal_speech(monkeypatch):
+def test_empty_reference_checks_native_audio_before_speech(monkeypatch):
     monkeypatch.setenv("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE", "native")
     monkeypatch.setenv("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION", "stream-private-evidence")
     monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
@@ -129,6 +129,9 @@ def test_empty_reference_keeps_native_audio_and_normal_speech(monkeypatch):
 
     def model(request):
         requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return response("<speech_transcript>We visited the coast.</speech_transcript>"
+                            "<audio_observation>Clear speech.</audio_observation>")
         return response("That sounds lovely.")
 
     with OrnithBackplane("http://127.0.0.1", "phosphor", reference=reference,
@@ -138,9 +141,10 @@ def test_empty_reference_keeps_native_audio_and_normal_speech(monkeypatch):
         history = [{"role": "system", "content": backplane.live_system_message}, {"role": "user", "content": ""}]
         turn = backplane.complete_direct_acoustic_turn(history, media, [], 1, 160, Event())
     assert turn.text == "That sounds lovely."
-    assert len(requests) == 1
-    assert requests[0]["messages"][0]["content"] == backplane.live_system_message
-    assert requests[0]["messages"][-1]["content"][0]["type"] == "input_audio"
+    assert len(requests) == 2
+    assert backplane.live_system_message in requests[1]["messages"][0]["content"]
+    assert requests[1]["messages"][-1]["content"][0]["type"] == "input_audio"
+    assert "We visited the coast." in requests[1]["messages"][-1]["content"][-1]["text"]
 
 
 def test_opening_only_prepares_complete_spoken_text():
