@@ -224,6 +224,45 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual([request["max_tokens"] for request in requests], [256, 512])
         self.assertEqual(requests[0]["messages"], requests[1]["messages"])
 
+    def test_completed_task_feedback_reaches_the_next_live_tool_round_once(self):
+        from unittest.mock import PropertyMock, patch
+        from sophon_harness.desktop_controls import DESKTOP_CONTROL_TOOL
+
+        request = "Show me the active window."
+        reason = "The successful application lookup did not establish which window is active."
+        receipt = {"status": "ok", "data": {"count": 1}}
+        history = [
+            {"role": "system", "content": "Use observed desktop state."},
+            {"role": "user", "content": request},
+            {"role": "tool", "name": "desktop_controls", "tool_call_id": "lookup",
+             "content": json.dumps(receipt)},
+        ]
+        media = AudioTurn(b"", user_text=request)
+        review = [{"role": "user", "content": json.dumps({
+            "latest_room_speech": request, "current_task_receipts": [receipt],
+            "proposed_response": "The application is active.",
+        })}]
+        replies = [
+            {"content": json.dumps({"decision": "retry", "speech": "", "reason": reason})},
+            {"content": "I'll check the window."},
+            {"content": "I have the application lookup result."},
+        ]
+        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native"}), patch.object(
+                OrnithBackplane, "live_delegation", new_callable=PropertyMock, return_value=True):
+            with OrnithBackplane("http://127.0.0.1", "ornith") as model, patch.object(
+                    model, "_chat", side_effect=replies) as chat:
+                self.assertEqual(model.review_completed_task(review, cancelled=Event()), "retry")
+                for _ in range(2):
+                    model.complete_turn(history, media=media, tools=[DESKTOP_CONTROL_TOOL], audio_index=1,
+                                        max_new_tokens=128, cancelled=Event())
+
+        first = chat.call_args_list[1].args[0]
+        second = chat.call_args_list[2].args[0]
+        self.assertIn(reason, first[0]["content"])
+        self.assertNotIn(reason, second[0]["content"])
+        self.assertIn({"role": "user", "content": request}, first)
+        self.assertEqual(first[-1], history[-1])
+
     def test_parallel_native_admission_retains_disagreeing_draft_for_recovery(self):
         from types import SimpleNamespace
         from unittest.mock import patch

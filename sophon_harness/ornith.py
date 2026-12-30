@@ -2725,6 +2725,17 @@ class OrnithBackplane:
                                  "name":"conversation_rephrase","strict":True,"schema":schema}})
         return _arguments(message.get("content"))["reply"]
 
+    def _with_task_review_feedback(self, messages):
+        feedback_context = getattr(self, "_review_feedback", None)
+        if feedback_context is None or not (feedback := feedback_context.get()):
+            return messages
+        feedback_context.set(None)
+        return _system_instruction(
+            messages, "The preceding model draft did not meet the current request. "
+            "Address the specific review feedback using the observed evidence and actual available capabilities: "
+            + json.dumps(feedback, ensure_ascii=False),
+        )
+
     def _continue_live_task(self, messages, media, tools, audio_index, max_new_tokens, cancelled):
         """Carry the original request, actual native calls and their receipts across rounds."""
         recent = recent_tool_names(messages)
@@ -2770,6 +2781,7 @@ class OrnithBackplane:
         )))
         if cancelled.is_set():
             return None
+        prompt = self._with_task_review_feedback(prompt)
         message = self._chat(prompt, tools=selected, tool_choice="auto", max_tokens=max(768, max_new_tokens),
                              timing_stage="native_tool_followup", preferred_tools=recent,
                              narrate_progress=True)
@@ -2827,12 +2839,7 @@ class OrnithBackplane:
             else:
                 message.pop("tool_calls", None)
             rendered.append(message)
-        feedback_context = getattr(self, "_review_feedback", None)
-        if feedback_context is not None and (feedback := feedback_context.get()):
-            feedback_context.set(None)
-            rendered = _system_instruction(rendered, "The preceding model draft did not meet the current request. "
-                                           "Address the specific review feedback using the observed evidence and actual available capabilities: "
-                                           + json.dumps(feedback, ensure_ascii=False))
+        rendered = self._with_task_review_feedback(rendered)
         current = current_turn(messages, audio_index)
         rounds = [entry["tool_calls"] for entry in current if entry.get("tool_calls")]
         requests = [message["content"] for message in rendered if message["role"] == "user"]
