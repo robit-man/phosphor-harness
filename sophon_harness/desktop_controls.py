@@ -52,6 +52,7 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
                    "Use window_status for window IDs, geometry and known tiling shortcuts. "
                    "Use window_focus for the intended app, window_place to position it, or window_close to request a graceful close. "
                    "Use application_status to discover installed apps by name or MIME type, and application_open to launch a listed app by ID. "
+                   "For the desktop's default app, omit application and supply a URL or MIME type. "
                    "Give application_open an absolute file path to open that file in the selected app. "
                    "Brightness and volume can be read, stepped up or down, or set to a percentage. "
                    "Check effect_verified before reporting a change.",
@@ -66,7 +67,8 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
         "window": {"type": "string", "maxLength": 180, "description": "Window ID or app name from window_status."},
         "application": {"type": "string", "maxLength": 180,
                         "description": "Name query for application_status, or an installed ID for application_open."},
-        "mime_type": {"type": "string", "maxLength": 128, "description": "Optional file MIME type for application_status."},
+        "mime_type": {"type": "string", "maxLength": 128,
+                      "description": "Content type to inspect or open with its registered desktop default."},
         "quadrant": {"type": "string", "enum": list(QUADRANTS), "description": "Destination for window_place."},
         "level": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Percentage for a brightness or volume set action."},
         "device": {"type": "string", "maxLength": 180, "description": "Keyboard backlight ID from capabilities, if multiple are exposed."},
@@ -372,12 +374,16 @@ def desktop_control(arguments, *, tool_timeout=35):
     url = arguments.get("url")
     application = arguments.get("application")
     mime_type = arguments.get("mime_type")
-    if action == "application_open" and (
-        not isinstance(application, str) or not application.endswith(".desktop")
-        or application.startswith(".") or "/" in application
-    ):
-        return {"ok": False, "error": "ToolInputError",
-                "message": "Use the installed .desktop ID returned by application_status as application."}
+    if action == "application_open":
+        if application is None and url is None and mime_type is None:
+            return {"ok": False, "error": "ToolInputError",
+                    "message": "Supply the installed app ID, or give a URL or MIME type for the desktop default."}
+        if application is not None and (
+            not isinstance(application, str) or not application.endswith(".desktop")
+            or application.startswith(".") or "/" in application
+        ):
+            return {"ok": False, "error": "ToolInputError",
+                    "message": "Use the installed .desktop ID from application_status. Omit application to use the desktop default for a URL or MIME type."}
     if action == "application_open" and url is not None:
         try:
             address = urlsplit(url) if isinstance(url, str) else None

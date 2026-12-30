@@ -37,7 +37,7 @@ class OrnithTests(unittest.TestCase):
             menu = model._speculative_tools([DESKTOP_CONTROL_TOOL, COMPUTER_TOOL], [], 0)
         desktop = next(tool["function"] for tool in menu if tool["function"]["name"] == "desktop_controls")
         fields = desktop["parameters"]["properties"]
-        self.assertEqual(set(fields), {"acknowledgment", "action", "application", "url", "window", "path"})
+        self.assertEqual(set(fields), {"acknowledgment", "action", "application", "url", "window", "path", "mime_type"})
         self.assertEqual(set(fields["action"]["enum"]), {"application_status", "application_open", "window_status", "window_focus"})
         self.assertIn("acknowledgment", desktop["parameters"]["required"])
         computer = next(tool["function"] for tool in menu if tool["function"]["name"] == "computer")

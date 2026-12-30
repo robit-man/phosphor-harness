@@ -104,6 +104,35 @@ def test_application_launch_passes_http_url_only_to_selected_app(monkeypatch):
     app.launch_uris_as_manager.assert_not_called()
 
 
+def test_application_launch_with_no_app_uses_registered_default(monkeypatch):
+    app = Mock()
+    app.get_is_hidden.return_value = False
+    app.get_id.return_value = "org.example.Default.desktop"
+    app.get_display_name.return_value = "Default App"
+    app.get_boolean.return_value = False
+    app.supports_uris.return_value = True
+    registry = Mock()
+    registry.AppInfo.get_default_for_uri_scheme.return_value = app
+    registry.AppInfo.get_default_for_type.return_value = app
+    registry.DesktopAppInfo.new.return_value = app
+    glib = SimpleNamespace(SpawnFlags=SimpleNamespace(SEARCH_PATH=1, STDOUT_TO_DEV_NULL=2, STDERR_TO_DEV_NULL=4))
+    monkeypatch.setattr(controls, "_run", lambda _python, _helper, *args, **_: json.dumps(
+        desktop_applications.applications(registry, glib, *args)))
+
+    url = "http://localhost:8888/example"
+    endpoint = controls.desktop_control({"action": "application_open", "url": url})
+    assert endpoint["selected_desktop_default"] and endpoint["application"] == app.get_id()
+    registry.AppInfo.get_default_for_uri_scheme.assert_called_once_with("http")
+    app.launch_uris_as_manager.assert_called_once_with([url], None, 7)
+
+    assert controls.desktop_control({"action": "application_open", "mime_type": "text/plain"})["selected_desktop_default"]
+    registry.AppInfo.get_default_for_type.assert_called_once_with("text/plain", False)
+
+    registry.AppInfo.get_default_for_uri_scheme.return_value = None
+    assert controls.desktop_control({"action": "application_open", "url": url})["error"] == "default_application_unavailable"
+    assert controls.desktop_control({"action": "application_open", "url": "file:///tmp/example"})["error"] == "ToolInputError"
+
+
 def test_focused_modal_bounds_work_without_a_window_list_entry(monkeypatch):
     run = Mock()
     monkeypatch.setattr(desktop_windows, "focused_window", lambda _run: ("0x00000019", (120, 40, 760, 300)))

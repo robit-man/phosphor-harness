@@ -47,6 +47,7 @@ WORKFLOWS = (
     ToolWorkflow("desktop_control", frozenset({"computer", "desktop_controls"}), (
         "Use desktop_controls application_status to find an installed app by name or by MIME type, and application_open "
         "to launch an application by its returned ID, with url when a known link should open there. "
+        "For the device's default app, use application_open with the URL or MIME type and omit the application field. "
         "Verify the intended window before input. Use window_focus when its ID is available; otherwise inspect the "
         "active screen. Use native_ui when it exposes grounded controls in the intended window. Use computer for "
         "screen input and fresh screenshots. After an action, verify the resulting page or application state there. "

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from urllib.parse import urlsplit
 
 
 def _launch(app, glib, uris):
@@ -31,6 +32,16 @@ def _launch(app, glib, uris):
 
 def applications(gio, glib, action, selector, content_type, filename="", url=""):
     if action == "application_open":
+        use_default = not selector
+        if use_default:
+            if url:
+                default = gio.AppInfo.get_default_for_uri_scheme(urlsplit(url).scheme)
+            else:
+                default = gio.AppInfo.get_default_for_type(content_type, False) if content_type else None
+            selector = default.get_id() if default else None
+            if not selector:
+                return {"ok": False, "error": "default_application_unavailable", "action": action,
+                        "message": "The desktop has no default handler. Use application_status to choose an installed app."}
         app = gio.DesktopAppInfo.new(selector)
         if app is None or app.get_is_hidden():
             return {"ok": False, "error": "application_unknown",
@@ -59,6 +70,7 @@ def applications(gio, glib, action, selector, content_type, filename="", url="")
             return {"ok": False, "error": "application_launch_failed",
                     "message": "The desktop did not accept the launch."}
         return {"ok": True, "action": action, "application": app.get_id(), "name": app.get_display_name(),
+                **({"selected_desktop_default": True} if use_default else {}),
                 **({"path": filename} if filename else {}),
                 **({"requested_url": url} if url else {}),
                 "launch_requested": True, "next": "Check window_status or the screen for the opened application."}

@@ -1600,9 +1600,9 @@ class OrnithBackplane:
                 instruction += "\n\n" + SPOKEN_REPLY_GUIDANCE
             if TASK_OUTCOME_GUIDANCE not in instruction:
                 instruction += "\n\n" + TASK_OUTCOME_GUIDANCE
-            instruction += (" For an installed app or a named browser, use the desktop capabilities. "
-                            "Use desktop_controls to select the actual app and computer to observe and act in the window. "
-                            "Use the managed Chromium tab or web lookup for general web work.")
+            instruction += (" For requests to open or use an app on this device, use desktop_controls to select the named "
+                            "app or desktop default and computer to observe and act in its window. "
+                            "Use web lookup or a managed Chromium tab for web research.")
             current_instruction = ""
         user_content = [{"type": "text", "text": current_instruction}] if current_instruction or pcm is None else []
         if pcm is not None:
@@ -1633,11 +1633,12 @@ class OrnithBackplane:
                     if not actions:
                         continue
                     properties = {key: value for key, value in properties.items()
-                                  if key in {"application", "url", "window", "path"}}
+                                  if key in {"application", "url", "window", "path", "mime_type"}}
                     properties["action"] = {"type": "string", "enum": actions}
                     function = {**function, "description": (
                         "Find and open the requested installed app, including a browser, with application_status "
-                        "and application_open. Pass an observed URL or local path when needed. Check its window with window_status."
+                        "and application_open. When the desktop should choose its default app, omit application and supply a URL "
+                        "or MIME type. Pass an observed URL or local path when needed. Check its window with window_status."
                     )}
                 elif function["name"] == "computer":
                     actions = [action for action in properties["action"]["enum"] if action in COMPUTER_OPENING_ACTIONS]
