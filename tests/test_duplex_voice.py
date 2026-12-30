@@ -1,10 +1,11 @@
+from collections import deque
 from contextlib import nullcontext
 import subprocess
 from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 try:
     from sophon_harness.duplex_voice import DuplexVoice
@@ -465,6 +466,66 @@ class DuplexVoiceTests(unittest.TestCase):
         self.assertFalse(loop._playback_ready(turn))
         loop._event(turn, NativeSpeechSegmentDone())
         self.assertTrue(loop._playback_ready(turn))
+
+    def test_discrete_playback_keeps_slow_pcm_contiguous_and_fast_onset(self):
+        from sophon_harness.duplex_voice import _Turn
+        from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone
+
+        frames = [NativeSpeechFrame(bytes([value, value]) * 7680) for value in range(1, 5)]
+        for fast_start in (False, True):
+            with self.subTest(fast_start=fast_start), patch.dict("os.environ", {"PHOSPHOR_UNIFIED_MEMORY": "0"}):
+                loop, _, _, _, events = self.make_loop({}, with_tool=False, prebuffer_ms=200)
+                loop.turn = _Turn(1, generation=1, committed_at=0)
+                player = Mock()
+                player.stdin.closed = False
+                player.poll.return_value = 0
+                loop.start_player = lambda: player
+                pending = deque()
+                writes = []
+                rendered = bytearray()
+                now = 0.0
+
+                def receive(timeout):
+                    return SimpleNamespace(generation=1, event=pending.popleft()) if pending else None
+
+                def write(_fd, pcm):
+                    writes.append((now, len(pcm)))
+                    rendered.extend(pcm)
+                    return len(pcm)
+
+                def tick(at, *arrivals):
+                    nonlocal now
+                    now = at
+                    pending.extend(arrivals)
+                    loop.play()
+
+                with (patch.object(loop.session, "receive", receive),
+                      patch("sophon_harness.duplex_voice.time.monotonic", side_effect=lambda: now),
+                      patch("sophon_harness.duplex_voice.os.set_blocking"),
+                      patch("sophon_harness.duplex_voice.os.write", side_effect=write)):
+                    tick(1.0, frames[0])
+                    self.assertEqual(writes, [])
+                    if fast_start:
+                        tick(1.2, frames[1])
+                        onset = [(1.2, len(frames[0].pcm) + len(frames[1].pcm))]
+                        tail = frames[2:]
+                        tick(1.82)
+                        self.assertFalse(any(e["event"] == "voice_playback_refill_requested" for e in events))
+                        # The next poll sees a new packet after the previous queue ran dry.
+                        tick(1.90, frames[2])
+                    else:
+                        tick(1.6, frames[1])
+                        tick(2.2, frames[2])
+                        onset = []
+                        tail = frames
+                    self.assertEqual(writes, onset)
+                    tick(2.8, frames[3])
+                    self.assertEqual(writes, onset)
+                    tick(2.9, NativeSpeechSegmentDone())
+                    self.assertEqual(writes, onset + [(2.9, sum(len(frame.pcm) for frame in tail))])
+                self.assertTrue(rendered == b"".join(frame.pcm for frame in frames), "PCM arrived missing or out of order")
+                self.assertEqual(sum(e["event"] == "voice_playback_refill_requested" for e in events), int(fast_start))
+                self.assertEqual(loop.turn.submitted, loop.turn.received)
 
 
 def test_learned_duplex_activation_checks_the_encoder_qualification(tmp_path, monkeypatch):

@@ -398,6 +398,8 @@ class DesktopDialogs:
         handle.add("Remember conversations", enabled)
         perception = toggle(prefs.get("perception_memory", False))
         handle.add("Remember enrolled people and observed scenes", perception)
+        automatic_camera = toggle(prefs.get("automatic_camera_identity", False))
+        handle.add("Use the camera during speech to recognize enrolled people", automatic_camera)
         neural = toggle(prefs.get("neural_memory", prefs.get("memory", False)))
         handle.add("Learn compact model-bound memories during idle time", neural)
         handle.add("Dreaming power policy", policy)
@@ -462,7 +464,9 @@ class DesktopDialogs:
         def save():
             changed = enabled.get_active() != prefs.get("memory", False)
             self.apply(save_preferences, self.root, {
-                "memory": enabled.get_active(), "perception_memory": perception.get_active(), "neural_memory": neural.get_active(), "dream_power": policy.get_active_id(),
+                "memory": enabled.get_active(), "perception_memory": perception.get_active(),
+                "automatic_camera_identity": automatic_camera.get_active(),
+                "neural_memory": neural.get_active(), "dream_power": policy.get_active_id(),
                 "idle_seconds": minutes.get_value_as_int(),
             }, restart=changed)
 

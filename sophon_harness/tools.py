@@ -264,7 +264,7 @@ def _json_page_first(value) -> str:
 def _browser_summary(value):
     retained = {key: value[key] for key in (
         "url", "final_url", "title", "action_receipt", "coordinate_space", "viewport", "interaction_mode",
-        "rendered", "ready_state", "task_blocked", "next_action", "http_status", "browser_visible_on_desktop",
+        "rendered", "ready_state", "task_blocked", "next_action", "http_status", "browser_visible_on_desktop", "surface",
     ) if key in value}
     fields = ("id", "role", "label", "name", "text", "href", "type", "disabled", "checked", "focused", "x", "y", "width", "height")
     elements = value.get("elements")
@@ -499,6 +499,7 @@ class PortalTools:
 
     def _observe_perception(self, pcm, camera, cancelled):
         from .perception_memory import Observation
+        from .preferences import read_preferences
         from .runtime_observatory import publish_runtime_event
 
         observation = Observation()
@@ -508,13 +509,19 @@ class PortalTools:
         activity_id = uuid4().hex
         started = time.monotonic()
         publish_runtime_event(self.perception_root, {"event": "identity_observation_started", "phase": "start", "activity_id": activity_id})
+        automatic_camera = camera and read_preferences(self.perception_root).get("automatic_camera_identity", False)
+        camera_captured = False
+
         def observe_faces():
-            if camera and perception.capabilities()["face"] and not cancelled.is_set():
+            nonlocal camera_captured
+            if automatic_camera and perception.capabilities()["face"] and not cancelled.is_set():
                 try:
                     result = self._request("POST", "/api/harness/camera", json={"mode": "still"}, timeout=4)
                     frame = result.get("frame", {})
                     if frame.get("mime_type") == "image/jpeg":
-                        perception.observe_faces(observation, base64.b64decode(frame["data"], validate=True))
+                        jpeg = base64.b64decode(frame["data"], validate=True)
+                        camera_captured = True
+                        perception.observe_faces(observation, jpeg)
                 except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError):
                     pass
         try:
@@ -529,6 +536,7 @@ class PortalTools:
             publish_runtime_event(self.perception_root, {"event": "identity_observation_finished", "phase": "end",
                 "activity_id": activity_id, "face_count": len(observation.face_evidence),
                 "recognized_count": len(observation.identified_people()), "elapsed_s": round(time.monotonic()-started, 3),
+                "automatic_camera_captured": camera_captured,
                 "status": "interrupted" if cancelled.is_set() else "ok"})
 
     def _available_definitions(self, resources, families, *, visual_session):
@@ -688,6 +696,10 @@ class PortalTools:
                       if stable_prefix else observations)
         context = resource_context(resources, visual_session="request_camera_view" in names,
                                    working_directory=directory, observations=persistent)
+        if "computer" in names:
+            context += (" For actions in a named or existing desktop app, including a browser, use the desktop family. "
+                        "The web family's managed tab has its own Chromium profile. "
+                        "Use computer for screen input and verification. The camera sees physical surroundings.")
         current = resource_context({}, visual_session=False, observations={key: value for key, value in observations.items()
                                                                                  if key in changing}) if stable_prefix else ""
         if "get_runtime_activity" in names or "get_memory_activity" in names:
@@ -883,6 +895,8 @@ class PortalTools:
                                            "It excludes unrelated desktop terminals and other shell processes on the machine.")
             if name == "workspace_file" and arguments.get("action") == "list" and arguments.get("path") in (".", ""):
                 receipt["standard_folders"] = file_locations()["folders"]
+            if name == "browser_interact":
+                receipt["surface"] = "managed_chromium"
             if name == "web_fetch" and receipt.get("truncated") is True:
                 receipt["source_content_truncated"] = True
                 receipt["more_content"] = (
@@ -898,8 +912,9 @@ class PortalTools:
                 ))
                 if local:
                     receipt["desktop_guidance"] = (
-                        "Use desktop_controls for application, player, window and device state. "
-                        "Use computer for screen observations and input in the operator's desktop."
+                        "Find the requested installed app using application_status. Verify its window with "
+                        "window_status or a computer screenshot, then act and verify again. Use application_open "
+                        "with the app ID and a known URL to open it there. Use computer for screen input."
                     )
             if visible_catalog is not None and name in {"tool_search", "get_portal_capabilities"}:
                 receipt = filter_discovery(receipt, *visible_catalog)
@@ -997,6 +1012,7 @@ class PortalTools:
                     return NativeToolResult(call, "cancelled", None)
                 if call.name == FOLLOW_LINK and "browser_interact" in self._definitions:
                     result = _text_receipt(follow_link(call.arguments, self.skills, self._browser, cancelled), self.token)
+                    result["surface"] = "managed_chromium"
                     if learning is not None:
                         learning.links = {}
                 else:
@@ -1158,10 +1174,14 @@ class PortalTools:
                     return NativeToolResult(call, "error", {"error": "visual_locator_failed",
                         "message": "The visual locator did not return a usable point. Try the grid or keyboard focus."})
                 return NativeToolResult(call, "ok", {**located, "action": "locate_control", "screenshot": screenshot})
-            if (not cancelled.is_set() and call.name == "desktop_controls" and call.arguments.get("action") == "media_open_link"
-                    and not browser_learning.grounded_navigation(call.arguments.get("url"), request)):
-                return NativeToolResult(call, "error", {"error": "media_link_unverified", "retry_mode": "correct_arguments",
-                                                        "message": "Supply the exact link from a web search or the user's request."})
+            if not cancelled.is_set() and call.name == "desktop_controls":
+                action = call.arguments.get("action")
+                url = call.arguments.get("url")
+                if (action == "media_open_link" or action == "application_open" and url is not None
+                        ) and not browser_learning.grounded_navigation(url, request):
+                    error = "media_link_unverified" if action == "media_open_link" else "application_link_unverified"
+                    return NativeToolResult(call, "error", {"error": error, "retry_mode": "correct_arguments",
+                                                            "message": "Supply the exact link from a tool observation or the user's request."})
             if call.name == "request_camera_view":
                 store_frame = None
                 if media is not None:

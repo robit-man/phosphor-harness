@@ -29,7 +29,7 @@ def _launch(app, glib, uris):
     return outcomes[0]
 
 
-def applications(gio, glib, action, selector, content_type, filename=""):
+def applications(gio, glib, action, selector, content_type, filename="", url=""):
     if action == "application_open":
         app = gio.DesktopAppInfo.new(selector)
         if app is None or app.get_is_hidden():
@@ -45,6 +45,11 @@ def applications(gio, glib, action, selector, content_type, filename=""):
                 return {"ok": False, "error": "application_does_not_open_files",
                         "message": "This application cannot accept a file at launch. Choose another installed app."}
             uris.append(path.as_uri())
+        if url:
+            if not app.supports_uris():
+                return {"ok": False, "error": "application_does_not_open_urls",
+                        "message": "Open this application and use its visible navigation controls."}
+            uris.append(url)
         try:
             accepted = _launch(app, glib, uris)
         except glib.Error as error:
@@ -55,6 +60,7 @@ def applications(gio, glib, action, selector, content_type, filename=""):
                     "message": "The desktop did not accept the launch."}
         return {"ok": True, "action": action, "application": app.get_id(), "name": app.get_display_name(),
                 **({"path": filename} if filename else {}),
+                **({"requested_url": url} if url else {}),
                 "launch_requested": True, "next": "Check window_status or the screen for the opened application."}
 
     apps = gio.AppInfo.get_all_for_type(content_type) if content_type else gio.AppInfo.get_all()

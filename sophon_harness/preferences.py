@@ -18,7 +18,8 @@ else:
 
 RANGES = {"volume": (0, 100), "silence_ms": (100, 2000), "buffer_ms": (0, 2000),
           "idle_seconds": (15, 3600)}
-TOGGLES = {"interrupt", "echo_cancel", "memory", "perception_memory", "neural_memory", "direct_usb_playback"}
+TOGGLES = {"interrupt", "echo_cancel", "memory", "perception_memory", "automatic_camera_identity",
+           "neural_memory", "direct_usb_playback"}
 POWER_MODES = {"plugged_in": "Plugged in only", "adaptive": "Battery-aware", "off": "Pause dreaming"}
 
 LIVE_SYSTEM_MESSAGE = (

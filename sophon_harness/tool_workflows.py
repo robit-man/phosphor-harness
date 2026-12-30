@@ -30,6 +30,7 @@ WORKFLOWS = (
     ToolWorkflow("browser_navigation", frozenset({
         "browser_interact", "web_search", "web_fetch", "web_crawl", FOLLOW_LINK,
     }), (
+        "The managed Chromium tab is for general web work. For a named or existing browser window use desktop tools. "
         "Use the user's URL or a search result to navigate. Use an element ID from the current rendered "
         "snapshot to act. A snapshot or a visible hyperlink does not by itself establish navigation. "
         "For a requested current-page link, follow it before reporting its destination. If a failed URL "
@@ -45,7 +46,10 @@ WORKFLOWS = (
     )),
     ToolWorkflow("desktop_control", frozenset({"computer", "desktop_controls"}), (
         "Use desktop_controls application_status to find an installed app by name or by MIME type, and application_open "
-        "to launch an application by its returned ID. Use the resulting window for graphical work. "
+        "to launch an application by its returned ID, with url when a known link should open there. "
+        "Verify the intended window before input. Use window_focus when its ID is available; otherwise inspect the "
+        "active screen. Use native_ui when it exposes grounded controls in the intended window. Use computer for "
+        "screen input and fresh screenshots. After an action, verify the resulting page or application state there. "
         "Use computer click_text with the exact visible label to click a labeled control. "
         "Use find_text for reported matches if the label is ambiguous. "
         "If several apps are visible, use the intended window's ID from window_status to restrict label search, clicks, or the grid. "

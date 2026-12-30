@@ -163,6 +163,27 @@ class ToolTests(unittest.TestCase):
             {"action": "navigate", "url": destination}, {"action": "navigate", "url": supplied},
         ])
         self.assertEqual(results[0].data["url"], destination)
+        self.assertEqual(results[0].data["surface"], "managed_chromium")
+
+    def test_perception_memory_keeps_automatic_camera_opt_in(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = object.__new__(PortalTools)
+            tools.perception_root = root
+            perception = mock.Mock()
+            perception.capabilities.return_value = {"face": True}
+            tools._perception_memory = lambda: perception
+            tools._request = mock.Mock(return_value={"frame": {"mime_type": "image/jpeg", "data": "YWJj"}})
+            prefs = root / "preferences.json"
+            prefs.write_text('{"perception_memory":true}')
+            tools._observe_perception(b"sample", True, Event())
+            tools._request.assert_not_called()
+            perception.observe_voice.assert_called_once()
+
+            prefs.write_text('{"perception_memory":true,"automatic_camera_identity":true}')
+            tools._observe_perception(b"sample", True, Event())
+            tools._request.assert_called_once_with("POST", "/api/harness/camera", json={"mode": "still"}, timeout=4)
+            perception.observe_faces.assert_called_once()
 
     def test_catalog_dispatches_registered_shell_directly(self):
         with TemporaryDirectory() as directory, mock.patch("sophon_harness.tools.display_available", return_value=False), \

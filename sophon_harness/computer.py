@@ -93,6 +93,8 @@ COMPUTER_TOOL = {
             "literal text. read_focused_text reads the active editable surface. select_text selects one exact "
             "passage from it for replacement with type. open_file opens a known absolute local file in its default desktop application. "
             "diagnostics reports recent computer tool failures with their failed actions and recovery guidance."
+            " For input in a selected app, pass the focused application name from the screenshot as application. "
+            "Pass the focused window ID when available to match the exact window. Inspect the screen after acting."
         ),
         "parameters": {
             "type": "object",
@@ -103,7 +105,7 @@ COMPUTER_TOOL = {
                            "description": "The action, or the first action when steps follow."},
                 "steps": {
                     "type": "array", "maxItems": MAX_STEPS,
-                    "description": "Further actions run in order after action, each an object with the same fields.",
+                    "description": "Further actions run in order. Each step inherits the outer application unless it supplies its own.",
                     "items": {"type": "object"},
                 },
                 "x": {"type": "integer", "minimum": 0},
@@ -122,6 +124,8 @@ COMPUTER_TOOL = {
                          "description": "Absolute path of an existing local file for open_file."},
                 "window": {"type": "string", "maxLength": 180,
                            "description": "Window ID from the screenshot or window_status. Scopes text lookup, grid, and window-space coordinates."},
+                "application": {"type": "string", "maxLength": 180,
+                                "description": "Focused application name from the screenshot. Input requires this app to still be active."},
                 "space": {"type": "string", "enum": ["screen", "window"],
                           "description": "Use screen for full-screen x/y, such as find_text matches. The default follows the latest screenshot view."},
                 "color": {"type": "string", "maxLength": 32, "description": "CSS color name or hex color for locate_control."},
@@ -363,11 +367,12 @@ class Desktop:
         except ComputerError:
             text = None
         editor = None
+        foreground = {}
         if with_text:
             try:
-                accessible = _focused_text(timeout=2)
-                editor = {key: accessible[key] for key in ("window", "role", "focused")}
-            except (ComputerError, ValueError, KeyError):
+                foreground = _focused_text({"foreground": True, "editor": True}, timeout=2)
+                editor = foreground.pop("editor", None)
+            except (ComputerError, ValueError):
                 pass
         if self.scale < 1.0:
             image = image.resize((round(image.width * self.scale), round(image.height * self.scale)), Image.LANCZOS)
@@ -401,6 +406,7 @@ class Desktop:
                 "screen_width": self.screen[0], "screen_height": self.screen[1],
                 "pointer": None if pointer is None else [round(v * self.scale) for v in pointer],
                 **({"focused_window": focus[0]} if focus else {}),
+                **({"foreground": foreground} if foreground else {}),
                 **({"focus_preview": detail} if detail else {}),
                 **({"focused_editor": editor} if editor else {}),
                 **({"visible_text": text} if text is not None else {})}
@@ -779,13 +785,26 @@ def run_computer(arguments: dict) -> dict:
     try:
         if len(steps) > MAX_STEPS + 1 or not all(isinstance(step, dict) for step in steps):
             raise ComputerError(f"pass at most {MAX_STEPS} step objects")
-        if action in _REQUIRES_ARGUMENT and len(first) == 1 and followups and followups[0].get("action") == action:
+        if (action in _REQUIRES_ARGUMENT and first.keys() <= {"action", "application"}
+                and followups and followups[0].get("action") == action):
             steps = steps[1:]
         for number, step in enumerate(steps):
             action = step.get("action")
             if action not in _ACTIONS or "steps" in step:
                 raise ComputerError(f"step {number + 1} has no valid action")
             step = normalized(step)
+            if (action in INPUT_ACTIONS or action == "select_text") and action not in {"open_file", "left_mouse_up"}:
+                if application := step.get("application", first.get("application")):
+                    foreground = _focused_text({"foreground": True}, timeout=2)
+                    if foreground.get("application") != application:
+                        raise ComputerError("Focus the intended application and take a fresh screenshot before sending input.",
+                                            cause="foreground_application_mismatch")
+                if window := step.get("window"):
+                    active = focused_window(_run)
+                    if (not isinstance(window, str) or not re.fullmatch(r"0x[0-9a-f]+", window, re.I)
+                            or not active or int(active[0], 16) != int(window, 16)):
+                        raise ComputerError("Focus the intended window and use its ID from the current window receipt.",
+                                            cause="foreground_window_mismatch")
             if action == "grid":
                 if number != len(steps) - 1:
                     raise ComputerError("grid must be the last step")

@@ -453,7 +453,9 @@ With the 9B profile, add `--image /path/to/image.png` to attach the current cont
 sophon-harness --token-file runtime/state/portal.token tools
 ```
 
-The tool server can enable local cameras with `--camera`. The automatic setup enables on-demand camera capture. Use `--manual --no-camera` to disable it, or specify each permitted `--camera-device`. Exact tools receive permissions from the current OS account and session. If a dedicated terminal is at an echo-disabled password prompt, the harness can request the credential aloud. Say “password is” followed by the credential, spell its characters, or say cancel. Spoken recognition can mishear characters. Use the original terminal when exact entry is required.
+For work in a specific browser or an existing desktop window, Phosphor can find the installed application, open a known address in that application, and inspect the actual window before and after input. The `computer` tool can bind input to the foreground application reported by Linux accessibility and to a window ID where the display server provides one. General web tasks can use a managed Chromium tab with an isolated profile.
+
+The tool server can enable local cameras with `--camera`. The automatic setup enables on-demand camera capture. Automatic camera recognition during speech requires the separate opt-in under **Memory and dreaming** in the tray. Use `--manual --no-camera` to disable capture, or specify each permitted `--camera-device`. Exact tools receive permissions from the current OS account and session. If a dedicated terminal is at an echo-disabled password prompt, the harness can request the credential aloud. Say “password is” followed by the credential, spell its characters, or say cancel. Spoken recognition can mishear characters. Use the original terminal when exact entry is required.
 
 Use `attach /path/to/document.pdf` with the same CLI options to index an operator-selected document in the current voice session. Attach an audio or video file the same way to use the adapter's media inspection tools. These tools report observed media metadata. Native image input uses `voice --image`.
 
@@ -504,7 +506,8 @@ The tool API and catalog come from Qwen Omni Adapters. The committed-turn runtim
 The authenticated local tool portal reports passive host inventory before each
 voice turn. The runtime uses that inventory to select device tool schemas,
 action enums and typed discovery results. Camera candidates are checked through
-OS metadata, and a camera is opened only for a requested capture. Device classes,
+OS metadata. Camera capture occurs on request or when automatic camera recognition
+is enabled. Device classes,
 audio endpoints, desktop controls, connectivity and sensor availability are
 observed again on the next turn, so hot-plugged hardware does not require a model
 restart. The same authenticated inventory names the actual shell starting directory

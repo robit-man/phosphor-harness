@@ -166,8 +166,10 @@ class DuplexVoice:
         if type(prebuffer_ms) is not int or not 0 <= prebuffer_ms <= 2_000:
             raise ValueError("playback_prebuffer_ms must be an integer between 0 and 2000")
         self.prebuffer_bytes = prebuffer_ms * PLAYBACK_BYTES_PER_SECOND // 1_000
-        self.adaptive_playback = os.environ.get("PHOSPHOR_UNIFIED_MEMORY") == "1" and prebuffer_ms > 0
-        self.stream_native_speech = (self.adaptive_playback and native_floor
+        unified_memory = os.environ.get("PHOSPHOR_UNIFIED_MEMORY") == "1"
+        self.adaptive_playback = prebuffer_ms > 0
+        self.conservative_refill = self.adaptive_playback and not unified_memory
+        self.stream_native_speech = (self.adaptive_playback and unified_memory and native_floor
                                      and os.environ.get("PHOSPHOR_STREAMING_PLAYBACK") == "1")
         self.direct_playback = False
         self.hardware_reference = False
@@ -763,18 +765,22 @@ class DuplexVoice:
             return True
         if len(self.pending_audio) < self.prebuffer_bytes:
             return False
-        if self.stream_native_speech:
+        if not self.adaptive_playback or len(self.pending_audio) >= MAX_PLAYBACK_LEAD_BYTES:
+            return True
+        if self.stream_native_speech or self.conservative_refill:
+            # Once playback catches up to the producer, drain the rest of this segment
+            # together so short arrivals cannot split it into more fragments.
+            if self.conservative_refill and turn.playback_queued_until is not None:
+                return False
             # A slow producer would drain the lead and leave a gap between
             # blocks. Recheck the rate on each arrival until the segment ends.
-            if 0 < turn.synthesis_rate < 1.0 and len(self.pending_audio) < MAX_PLAYBACK_LEAD_BYTES:
+            if 0 < turn.synthesis_rate < 1.0:
                 return False
             # Both drivers can start at the configured lead. A first packet
             # alone gives no rate estimate, so allow one more packet unless
             # there is already enough PCM to cover a normal Talker interval.
-            return (turn.first_pcm or turn.synthesis_rate >= 1.0
+            return (turn.synthesis_rate >= 1.0 or (self.stream_native_speech and turn.first_pcm)
                     or len(self.pending_audio) >= 480 * PLAYBACK_BYTES_PER_SECOND // 1000)
-        if not self.adaptive_playback or len(self.pending_audio) >= MAX_PLAYBACK_LEAD_BYTES:
-            return True
         # A fixed startup buffer drains repeatedly when synthesis is slower
         # than playback. Keep collecting the original PCM until the producer
         # is ahead of real time or the segment is complete. A refill means
@@ -795,6 +801,7 @@ class DuplexVoice:
                 turn.failed = True
                 turn.failure_type = "PlaybackPipeClosed"
             self.player = None
+        pending_before_receive = bool(self.pending_audio)
         while not turn.ended and (not self.pending_audio or not self._playback_ready(turn)):
             output = self.session.receive(timeout=0)
             if output is None:
@@ -802,11 +809,18 @@ class DuplexVoice:
             if output.generation != turn.generation or isinstance(output.event, AcousticTurnCancelled):
                 continue
             self._event(turn, output.event)
-        if (not self.pending_audio and not turn.buffering_pcm and not turn.segment_complete and not turn.ended
-                and turn.playback_queued_until is not None
-                and turn.playback_queued_until - time.monotonic() < PLAYBACK_LOW_WATER_SECONDS):
-            turn.buffering_pcm = True
-            self.log(event="voice_playback_refill_requested", generation=turn.generation)
+        if (not turn.buffering_pcm and not turn.segment_complete and not turn.ended
+                and turn.playback_queued_until is not None):
+            lead = turn.playback_queued_until - time.monotonic()
+            if self.conservative_refill:
+                # Recover only after the estimated queue runs out, even if
+                # another frame has arrived since the previous playback poll.
+                refill = lead <= 0 and not pending_before_receive
+            else:
+                refill = lead < PLAYBACK_LOW_WATER_SECONDS and not self.pending_audio
+            if refill:
+                turn.buffering_pcm = True
+                self.log(event="voice_playback_refill_requested", generation=turn.generation)
         if (self.interruption is not None or self.deferred_start is not None) and self.pending_audio and not turn.first_pcm:
             return
         if self.pending_audio and self._playback_ready(turn):

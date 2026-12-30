@@ -38,6 +38,25 @@ def test_grid_regions_subdivide_exactly():
     assert desktop.region([4], 2) == (450, 300, 900, 600)
 
 
+def test_scoped_input_stops_when_foreground_application_changes(monkeypatch):
+    monkeypatch.setattr(computer, "display_available", lambda: True)
+    monkeypatch.setattr(computer, "_desktop", None)
+    monkeypatch.setattr(computer.Desktop, "screenshot", lambda *_args, **_kwargs: {"path": "p"})
+    monkeypatch.setattr(computer, "_focused_text", mock.Mock(side_effect=[
+        {"application": "Editor", "title": "Document"}, {"application": "Browser", "title": "New tab"},
+    ]))
+    execute = mock.Mock(return_value=None)
+    monkeypatch.setattr(computer, "_execute", execute)
+
+    result = computer.run_computer({"action": "key", "application": "Editor", "text": "Tab", "steps": [
+        {"action": "type", "text": "Notes"},
+    ]})
+    assert result["ok"] is False
+    assert result["cause"] == "foreground_application_mismatch"
+    assert result["completed_steps"] == [{"action": "key"}]
+    execute.assert_called_once()
+
+
 def test_window_scoped_grid_and_click_share_the_same_coordinates(monkeypatch):
     desktop = computer.Desktop()
     desktop.screen = (1200, 900)

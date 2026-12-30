@@ -59,7 +59,8 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
         "action": {"type": "string", "enum": list(ACTIONS)},
         "player": {"type": "string", "maxLength": 128, "description": "Optional media player name from media_status."},
         "enabled": {"type": "boolean", "description": "Requested shuffle state for media_shuffle."},
-        "url": {"type": "string", "maxLength": 4096, "description": "Observed HTTPS catalog link for media_open_link."},
+        "url": {"type": "string", "maxLength": 4096,
+                "description": "Observed or user-supplied HTTP(S) URL to open in the selected application, or HTTPS catalog link for media_open_link."},
         "path": {"type": "string", "maxLength": 4096,
                  "description": "Absolute file path for application_open, audio_info, or audio_play."},
         "window": {"type": "string", "maxLength": 180, "description": "Window ID or app name from window_status."},
@@ -377,6 +378,17 @@ def desktop_control(arguments, *, tool_timeout=35):
     ):
         return {"ok": False, "error": "ToolInputError",
                 "message": "Use the installed .desktop ID returned by application_status as application."}
+    if action == "application_open" and url is not None:
+        try:
+            address = urlsplit(url) if isinstance(url, str) else None
+            valid_url = (address and address.scheme in {"http", "https"} and address.hostname
+                         and address.username is None and address.port != 0
+                         and len(url) <= 4096 and not any(char.isspace() or ord(char) < 32 for char in url))
+        except ValueError:
+            valid_url = False
+        if filename is not None or not valid_url:
+            return {"ok": False, "error": "ToolInputError",
+                    "message": "Supply a valid HTTP(S) URL without credentials, or supply a local path."}
     if (action not in ACTIONS or action.endswith("_set") and (type(level) is not int or not 0 <= level <= 100)
             or action == "media_shuffle" and type(enabled) is not bool
             or action == "media_open_link" and (not isinstance(url, str) or not url)
@@ -404,6 +416,7 @@ def desktop_control(arguments, *, tool_timeout=35):
             helper = Path(__file__).with_name("desktop_applications.py")
             return json.loads(_run("/usr/bin/python3", str(helper), action, application or "", mime_type or "",
                                    filename if action == "application_open" and filename else "",
+                                   url if action == "application_open" and url else "",
                                    timeout=12 if action == "application_open" else 4))
         if action.startswith("media_"):
             return _media(action, player.strip() if player else None, enabled, url)

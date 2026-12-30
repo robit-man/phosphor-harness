@@ -74,6 +74,36 @@ def test_application_launch_passes_existing_file_to_selected_app(tmp_path, monke
     app.launch_uris_as_manager.assert_not_called()
 
 
+def test_application_launch_passes_http_url_only_to_selected_app(monkeypatch):
+    app = Mock()
+    app.get_is_hidden.return_value = False
+    app.get_id.return_value = "example-browser.desktop"
+    app.get_display_name.return_value = "Example Browser"
+    app.supports_uris.return_value = True
+    app.get_boolean.return_value = False
+    registry = Mock()
+    registry.DesktopAppInfo.new.return_value = app
+    glib = SimpleNamespace(SpawnFlags=SimpleNamespace(SEARCH_PATH=1, STDOUT_TO_DEV_NULL=2, STDERR_TO_DEV_NULL=4))
+    monkeypatch.setattr(controls, "_run", lambda _python, _helper, *args, **_: json.dumps(
+        desktop_applications.applications(registry, glib, *args)))
+
+    args = {"action": "application_open", "application": "example-browser.desktop"}
+    url = "http://localhost:8888/two?from=one"
+    result = controls.desktop_control({**args, "url": url})
+    assert result["launch_requested"] and result["requested_url"] == url
+    registry.DesktopAppInfo.new.assert_called_once_with(args["application"])
+    app.launch_uris_as_manager.assert_called_once_with([url], None, 7)
+    app.launch_uris_as_manager.reset_mock()
+
+    for invalid in ("file:///tmp/test", "https://me:secret@example.test", "https://example.test:bad/",
+                    "https://example.test/a\nb", ""):
+        assert controls.desktop_control({**args, "url": invalid})["error"] == "ToolInputError"
+    assert controls.desktop_control({**args, "url": url, "path": "/tmp/test"})["error"] == "ToolInputError"
+    app.supports_uris.return_value = False
+    assert controls.desktop_control({**args, "url": url})["error"] == "application_does_not_open_urls"
+    app.launch_uris_as_manager.assert_not_called()
+
+
 def test_focused_modal_bounds_work_without_a_window_list_entry(monkeypatch):
     run = Mock()
     monkeypatch.setattr(desktop_windows, "focused_window", lambda _run: ("0x00000019", (120, 40, 760, 300)))

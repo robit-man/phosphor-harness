@@ -24,8 +24,25 @@ def active_windows(atspi):
     return active
 
 
-def editor(atspi):
-    active = active_windows(atspi)
+def foreground(atspi, *, include_editor=False):
+    windows = active_windows(atspi)
+    if len(windows) != 1:
+        return {}
+    window = windows[0]
+    app = window.get_application()
+    result = {"application": app.get_name(), "title": window.get_name()} if app is not None else {}
+    if include_editor:
+        try:
+            _, node, _, focused = editor(atspi, active=windows)
+        except RuntimeError:
+            return result
+        result["editor"] = {"window": window.get_name(), "role": node.get_role_name(), "focused": focused}
+    return result
+
+
+def editor(atspi, *, active=None):
+    if active is None:
+        active = active_windows(atspi)
     if len(active) != 1:
         raise RuntimeError("Focus one window before inspecting its editable text.")
     pending = deque(active)
@@ -121,7 +138,12 @@ def main():
     Atspi.set_timeout(700, 700)
     try:
         selection = json.load(sys.stdin)
-        result = labeled_controls(Atspi, selection["label"]) if isinstance(selection, dict) else inspect(Atspi, selection)
+        if isinstance(selection, dict) and selection.get("foreground") is True:
+            result = foreground(Atspi, include_editor=selection.get("editor", False))
+        elif isinstance(selection, dict):
+            result = labeled_controls(Atspi, selection["label"])
+        else:
+            result = inspect(Atspi, selection)
         print(json.dumps(result, ensure_ascii=False))
     except (GLib.Error, RuntimeError, ValueError) as error:
         sys.exit(str(error))

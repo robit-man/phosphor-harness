@@ -161,10 +161,19 @@ def available_catalog(definitions, resources, families, *, visual_session):
         if name == 'capture_view' and 'surface' in props:
             if not resources.get('desktop'):
                 props['surface']['enum'] = ['browser']
-            function['description'] = 'Capture a screenshot of an available surface and return a downloadable image.'
+            function['description'] = ('Capture an image of the selected surface. Browser is the managed Chromium tab. '
+                                       'For the operator’s desktop and installed apps use desktop or computer.')
+        if name == 'browser_interact':
+            function['description'] = ('Operate a separate managed Chromium tab with an isolated profile. '
+                                       'For a named browser, existing desktop window, or signed-in profile use desktop tools. '
+                                       + function.get('description', ''))
+        if name == 'follow_verified_browser_link':
+            function['description'] = ('Follow a link in the managed Chromium tab. '
+                                       + function.get('description', ''))
         if name == 'request_camera_view' and 'mode' in props:
             props['mode']['enum'] = ['still']
-            function['description'] = 'Obtain a fresh still image from the attached physical imaging device when needed for the request.'
+            function['description'] = ('Get a still image of the physical surroundings through the attached camera when requested. '
+                                       'For the desktop, windows or browser tabs use the appropriate screen tool.')
         if name == 'desktop_controls' and 'action' in props:
             actions = props['action']['enum']
             if not resources.get('screen_backlight'):
@@ -180,7 +189,12 @@ def available_catalog(definitions, resources, families, *, visual_session):
                 props.pop('device', None)
             if 'level' in props:
                 props['level']['description'] = 'Requested percentage for a listed level-setting action.'
-            function['description'] = 'Operate available local device and desktop controls. Choose a listed action and inspect its result.'
+            function['description'] = (
+                'Discover, open and focus installed desktop applications, including the requested browser. '
+                'Use application_status for its ID, application_open with a known URL, and window_status to verify. '
+                'Also operate available media, display, keyboard and speaker controls.'
+                if resources.get('desktop') else 'Operate available media and speaker controls and inspect their results.'
+            )
         result.append(item)
     names = {tool['function']['name'] for tool in result}
     for item in result:
