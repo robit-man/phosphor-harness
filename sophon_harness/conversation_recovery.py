@@ -3,6 +3,7 @@ from difflib import SequenceMatcher
 import json
 
 from training_suite.sophon_speech import MARKUP
+from training_suite.sophon_spoken_numeric import normalize_product_transcript
 from .context_compaction import receipt_previews
 
 
@@ -36,7 +37,15 @@ def contains_prompt_echo(text, *instructions):
 
 def copied_caller_reply(reply, caller):
     """Detect a draft largely composed of the caller's words."""
-    request, draft = _words(caller), _words(reply)
+    if _copied_words(_words(caller), _words(reply)):
+        return True
+    if not isinstance(caller, str) or not isinstance(reply, str):
+        return False
+    request, draft = normalize_product_transcript(caller), normalize_product_transcript(reply)
+    return request is not None and draft is not None and _copied_words(_words(request), _words(draft))
+
+
+def _copied_words(request, draft):
     if len(draft) < 3 or len(request) < 3:
         return False
     matches = SequenceMatcher(None, request, draft, autojunk=False).get_matching_blocks()

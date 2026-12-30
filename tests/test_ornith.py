@@ -881,6 +881,15 @@ class OrnithTests(unittest.TestCase):
         self.assertTrue(copied_caller_reply(caller, caller))
         self.assertFalse(copied_caller_reply("The notebook is blue.", caller))
 
+    def test_copy_review_normalizes_written_products_without_losing_an_answer(self):
+        from sophon_harness.conversation_recovery import copied_caller_reply
+
+        question = "Could you calculate 6,115 multiplied by 243?"
+        self.assertTrue(copied_caller_reply(
+            "Six thousand one hundred fifteen times two hundred forty-three.", question))
+        self.assertFalse(copied_caller_reply(
+            "Six thousand one hundred fifteen times two hundred forty-three is 1,485,945.", question))
+
     def test_interrupted_history_is_labeled_for_model_and_source_text_is_unchanged(self):
         from sophon_harness.duplex_voice import _Turn
 
