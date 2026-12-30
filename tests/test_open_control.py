@@ -23,6 +23,19 @@ def test_relative_page_links_count_as_observed_and_learnable():
     assert set(turn.links) == {"e5", "e6"}
 
 
+def test_spoken_host_and_port_ground_only_the_stated_endpoint():
+    turn = BrowserLearningTurn(None, None)
+    request = "Open example.test, port 8247, in my browser."
+    assert turn.grounded_navigation("http://example.test:8247", request)
+    assert turn.grounded_navigation("https://example.test:8247/", request)
+    assert not turn.grounded_navigation("http://example.test:8274/", request)
+    assert not turn.grounded_navigation("http://example.test.other.test:8247/", request)
+    assert not turn.grounded_navigation("http://example.test:8247/private", request)
+    assert not turn.grounded_navigation("http://example.test:8247/?action=delete", request)
+    assert not turn.grounded_navigation("http://example.test:8247/", "Open example.test. The room number is 8247.")
+    assert not turn.grounded_navigation("http://example.test:99999/", "Open example.test port 99999.")
+
+
 def test_long_results_keep_page_fields_first_and_point_to_the_full_result(tmp_path, monkeypatch):
     monkeypatch.setenv("PHOSPHOR_TOOL_OUTPUT_DIR", str(tmp_path))
     receipt = {"coordinate_space": {"rows": ["x" * 50] * 400}, "browser_visible_on_desktop": True,

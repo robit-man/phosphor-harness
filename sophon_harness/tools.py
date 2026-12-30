@@ -1181,8 +1181,11 @@ class PortalTools:
                 if (action == "media_open_link" or action == "application_open" and url is not None
                         ) and not browser_learning.grounded_navigation(url, request):
                     error = "media_link_unverified" if action == "media_open_link" else "application_link_unverified"
+                    message = "Supply the exact link from a tool observation or the user's request."
+                    if action == "application_open":
+                        message += " A spoken host and port specify the root HTTP(S) address at that endpoint."
                     return NativeToolResult(call, "error", {"error": error, "retry_mode": "correct_arguments",
-                                                            "message": "Supply the exact link from a tool observation or the user's request."})
+                                                            "message": message})
             if call.name == "request_camera_view":
                 store_frame = None
                 if media is not None:
@@ -1215,9 +1218,15 @@ class PortalTools:
                 result = invoke_dispatch(call, cancelled)
                 return result
             finally:
+                metadata = {}
+                if result is not None and result.status == "error" and isinstance(result.data, dict):
+                    code = result.data.get("error")
+                    if isinstance(code, str) and code.isidentifier() and len(code) <= 80:
+                        metadata["error_type"] = code
                 tool_observer(event="tool_dispatch_end", name=call.name, call_id=call.id,
                               status=result.status if result is not None else "interrupted",
-                              elapsed_s=round(time.monotonic() - started, 3))
+                              elapsed_s=round(time.monotonic() - started, 3),
+                              **metadata)
 
         settled = False
         final_text = ""

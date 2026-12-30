@@ -225,16 +225,33 @@ class BrowserLearningTurn:
             return True
         if not isinstance(user_text, str):
             return False
-        for token in user_text.split():
+        tokens = user_text.split()
+        punctuation = ".,;!?()[]<>\"'`"
+        for token in tokens:
             if _page_url(token.rstrip(".,;!?")) == target:
                 return True
-            literal = token.strip(".,;!?()[]<>\"'`")
+            literal = token.strip(punctuation)
             if _page_url(literal) == target:
                 return True
             if "://" not in literal and "." in literal and "@" not in literal:
                 domain_url = urlsplit(target).scheme + "://" + literal
                 if _page_url(domain_url) == target:
                     return True
+        # Speech recognition can render the explicitly spoken port as a
+        # separate field. That grounds the endpoint, with no path or query.
+        address = urlsplit(target)
+        try:
+            port_number = address.port
+        except ValueError:
+            return False
+        if address.path != "/" or address.query or not port_number:
+            return False
+        for host, field, value in zip(tokens, tokens[1:], tokens[2:]):
+            port = value.strip(punctuation)
+            if (host.strip(punctuation).casefold() == address.hostname.casefold()
+                    and field.strip(punctuation).casefold() == "port"
+                    and port.isascii() and port.isdecimal() and len(port) <= 5 and int(port) == port_number):
+                return True
         return False
 
     def remember_urls(self, receipt, *, fields=(), elements=()):
