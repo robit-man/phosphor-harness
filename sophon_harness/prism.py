@@ -172,7 +172,9 @@ async def listen_route(args, config, token, prefs, route):
                 reply_active = False
                 stop_preparation()
                 if kind == "response.done":
-                    log_event(args.root, "turn_ignored" if event.get("reason") == "conversation_ignored" else "turn_failed")
+                    reason = event.get("reason")
+                    log_event(args.root, "turn_ignored" if reason == "conversation_ignored" else "turn_failed",
+                              generation=event.get("generation"), reason=reason)
             if kind in {"response.tool.call", "tool.result", "response.text.final"}:
                 # Trace native activity without copying tool arguments, result data or spoken text into the journal.
                 details = {key: event[key] for key in ("generation", "name", "status") if key in event}
