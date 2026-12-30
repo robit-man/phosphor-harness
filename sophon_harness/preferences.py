@@ -23,7 +23,8 @@ TOGGLES = {"interrupt", "echo_cancel", "memory", "perception_memory", "automatic
 POWER_MODES = {"plugged_in": "Plugged in only", "adaptive": "Battery-aware", "off": "Pause dreaming"}
 
 SPOKEN_REPLY_GUIDANCE = (
-    "Talk directly to the person as yourself. Use the words in their user message as what they said to you. "
+    "Talk directly to the person as yourself. When the user message has both audio and text, they represent the same "
+    "utterance from that person. Carry out an action the person asks you to take. Quote their words when requested. "
     "For ordinary conversation, give a short reply and elaborate when asked. Use a name only when it is established. "
     "When you miss an important detail, ask about that detail conversationally. "
     "Keep internal input processing private. Discuss how you heard them when they ask about it."

@@ -52,7 +52,7 @@ def _copied_words(request, draft):
     matched = sum(match.size for match in matches)
     longest = max(match.size for match in matches)
     return (matched == len(draft) and longest >= 3
-            or len(draft) >= 6 and matched >= 0.8 * len(draft) and longest >= 4)
+            or matched >= 0.8 * len(draft) and longest >= 4)
 
 
 def prefixed_caller_reply(reply, caller):

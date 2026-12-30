@@ -991,6 +991,14 @@ class OrnithTests(unittest.TestCase):
         self.assertFalse(copied_caller_reply(
             "Six thousand one hundred fifteen times two hundred forty-three is 1,485,945.", question))
 
+    def test_short_copied_draft_with_an_added_word_is_not_an_answer(self):
+        from sophon_harness.conversation_recovery import copied_caller_reply
+
+        request = "Could you check the front door?"
+        self.assertTrue(copied_caller_reply("Check the front door now.", request))
+        self.assertFalse(copied_caller_reply("I'll check the front door.", request))
+        self.assertFalse(copied_caller_reply("Is the door unlocked?", request))
+
     def test_interrupted_history_is_labeled_for_model_and_source_text_is_unchanged(self):
         from sophon_harness.duplex_voice import _Turn
 
