@@ -329,6 +329,47 @@ class OrnithTests(unittest.TestCase):
                 self.assertIn("shell", [item["function"]["name"] for item in requests[-1]["tools"]])
                 self.assertEqual(media.speculative_response["decision"], "reply")
 
+    def test_live_native_turn_checks_empty_evidence_on_desktop_audio(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from sophon_harness.ornith import NoIntelligibleSpeech
+
+        reference = SimpleNamespace(recognize=lambda *_: None, close=lambda: None)
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+        pcm = bytes(3200)
+        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native",
+                                      "PHOSPHOR_SPECULATIVE_REPLY_ADMISSION": "stream-private-evidence"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith", reference=reference) as model:
+                model.live_system_message = "Speak directly."
+                with patch.object(model, "_recognize", side_effect=NoIntelligibleSpeech) as recognize:
+                    with patch.object(model, "_chat") as chat:
+                        turn = model.complete_direct_acoustic_turn(history, AudioTurn(pcm), [], 1, 256, Event())
+                recognize.assert_called_once_with(pcm, retry_empty=True)
+                chat.assert_not_called()
+        self.assertEqual(turn.disposition, "ignored")
+
+    def test_unconfirmed_repeat_goes_to_conversation_review(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        spoken = "How are you holding up this morning?"
+        reference = SimpleNamespace(recognize=lambda *_: spoken, close=lambda: None)
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+        with patch.dict("os.environ", {"PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE": "native",
+                                      "PHOSPHOR_SPECULATIVE_REPLY_ADMISSION": "stream-private-evidence"}):
+            with OrnithBackplane("http://127.0.0.1", "ornith", reference=reference) as model:
+                model.live_system_message = "Speak directly."
+                media = AudioTurn(bytes(3200))
+                call = {"id": "r", "type": "function", "function": {"name": "conversation_disposition",
+                        "arguments": json.dumps({"action": "repeat", "text": spoken})}}
+                with patch.object(model, "_chat", return_value={"content": "", "tool_calls": [call]}) as chat:
+                    self.assertIsNone(model.complete_direct_acoustic_turn(history, media, [], 1, 256, Event()))
+                prompt = chat.call_args.args[0]
+                self.assertIn("In your reply, speak for yourself", prompt[0]["content"])
+                self.assertIn("person speaking", prompt[-1]["content"][-1]["text"])
+        self.assertEqual(media.reference_transcript, spoken)
+        self.assertIsNone(media.speculative_response)
+
     def test_native_floor_cold_start_has_its_own_deadline_and_live_timeout_is_recoverable(self):
         from unittest.mock import patch
         from sophon_harness.learned_duplex import load_turn_policy

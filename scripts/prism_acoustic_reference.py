@@ -178,7 +178,9 @@ def install_acoustic_reference(profile):
         reference = AcousticReference(model, os.environ.get("PHOSPHOR_PRISM_REFERENCE_PYTHON", "/usr/bin/python3"), language)
         if not reference.start():
             print("Prism: CPU acoustic reference is not ready; will retry on later turns.", file=sys.stderr, flush=True)
-    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="prism-acoustic-reference") if reference else None
+    # One recognizer owns the CPU worker. Queue a replacement turn behind a
+    # cancelled preview instead of dropping its words on lock contention.
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prism-acoustic-reference") if reference else None
     original_load = sophon_native_server.load_acoustic_stack
 
     def load_with_reference(*args, **kwargs):

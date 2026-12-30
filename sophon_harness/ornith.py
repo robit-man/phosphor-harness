@@ -35,6 +35,7 @@ from training_suite.sophon_speculative_response import (
     DIRECT_AUDIO_RESPONSE_INSTRUCTION, DIRECT_AUDIO_RESPONSE_PROMPT, DIRECT_AUDIO_RESPONSE_SCHEMA,
     DIRECT_AUDIO_RESPONSE_V2_PROMPT, DIRECT_AUDIO_RESPONSE_V2_SCHEMA,
     DIRECT_AUDIO_RESPONSE_V3_PROMPT,
+    LIVE_AUDIO_INSTRUCTION, LIVE_SPEAKER_GUIDANCE,
     NATIVE_ACOUSTIC_LIVE_PROMPT, NATIVE_ACOUSTIC_TURN_PROMPT, NATIVE_ACTION_GUIDANCE as _ACTION_GUIDANCE,
 )
 
@@ -1589,7 +1590,11 @@ class OrnithBackplane:
             marker = "Personality and vocal delivery preferences."
             if isinstance(base, str) and marker in base:
                 instruction += "\n\n" + base[base.index(marker):].split("\n\n", 1)[0]
-        user_content = [{"type": "text", "text": DIRECT_AUDIO_RESPONSE_INSTRUCTION}]
+        current_instruction = DIRECT_AUDIO_RESPONSE_INSTRUCTION
+        if version == "native" and self.direct_acoustic_streaming:
+            instruction += "\n\n" + LIVE_SPEAKER_GUIDANCE
+            current_instruction = LIVE_AUDIO_INSTRUCTION
+        user_content = [{"type": "text", "text": current_instruction}]
         if pcm is not None:
             user_content.insert(0, _audio_part(pcm))
         return [{"role": "system", "content": instruction}, *conversation[-4:],
@@ -1725,6 +1730,10 @@ class OrnithBackplane:
         if cancelled.is_set():
             return None
         candidate, native = media.speculative_response, media.speculative_native_turn
+        if candidate is not None and candidate["decision"] == "repeat":
+            # Confirm repetition intent through the normal conversation path.
+            media.speculative_response = media.speculative_native_turn = None
+            return None
         if self.live_delegation and media.reference_transcript and (
                 candidate is None or candidate["decision"] == "reply" and (
                     not candidate["speech"].strip() or copied_caller_reply(candidate["speech"], media.reference_transcript)
@@ -1780,7 +1789,7 @@ class OrnithBackplane:
                 action = turn.calls[0].arguments
                 if action["action"] == "ignore":
                     return NativeAssistantTurn("", (), disposition="ignored")
-                turn = NativeAssistantTurn(action.get("text", ""), ())
+                return None
             turn = _spoken_turn(self._unwrap_opening(turn, media.reference_transcript))
             if not turn.calls and not turn.text.strip():
                 return None
@@ -1838,7 +1847,7 @@ class OrnithBackplane:
         def evidence_accepts(text):
             if not recognition.done() or admission is not None and (not admission.done() or admission.result() != "reply"):
                 return False
-            reference = recognition.result()
+            reference = media.reference_transcript or recognition.result()
             return bool(reference and not copied_caller_reply(text, reference)
                         and not prefixed_caller_reply(text, reference)
                         and not (self.incremental_acoustic_speech and partial_caller_reply(text, reference)))
@@ -1898,10 +1907,9 @@ class OrnithBackplane:
                 if cancelled.is_set():
                     return
                 media.reference_transcript = recognized
-                if media.hardware_reference and not recognized:
-                    # A hardware loopback can leave a brief residual at onset.
-                    # Let the native acoustic model check the original waveform
-                    # before releasing speech or tools on an empty transcript.
+                if not recognized and (media.hardware_reference or self.live_delegation):
+                    # Check the original audio before releasing a reply or
+                    # tool call on a turn without independent words.
                     try:
                         recognized = self._recognize(pcm, retry_empty=True)["speech_transcript"]
                     except NoIntelligibleSpeech:
@@ -1914,7 +1922,7 @@ class OrnithBackplane:
                 # while the model retains the original acoustic input and tools.
                 if recognized:
                     prompt[-1]["content"].append({"type": "text", "text": (
-                        "Independent recognizer's tentative words (use alongside the audible speech): "
+                        "Tentative transcript of the person speaking in this user audio: "
                         + json.dumps(recognized, ensure_ascii=False))})
             if native:
                 native_tools = self._speculative_tools(tools, history, audio_index)
@@ -1951,8 +1959,7 @@ class OrnithBackplane:
                                               "path": list(error.absolute_path)})
                 if len(native_turn.calls) == 1 and native_turn.calls[0].name == CONTROL_NAME:
                     action = native_turn.calls[0].arguments
-                    candidate = {"decision": "elsewhere" if action["action"] == "ignore" else "reply",
-                                 "speech": action.get("text", "")}
+                    candidate = {"decision": "elsewhere" if action["action"] == "ignore" else "repeat", "speech": ""}
                     native_turn = None
                 else:
                     candidate = {"decision": "task" if native_turn.calls else "reply", "speech": native_turn.text,
