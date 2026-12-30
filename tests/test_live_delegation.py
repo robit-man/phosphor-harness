@@ -55,7 +55,7 @@ def test_delegated_tool_dispatch_and_delivery(tmp_path, monkeypatch, commit):
     token.write_text("t" * 40)
     token.chmod(0o600)
     definitions = [schema(name) for name in ("shell", "tool_search", "get_system_snapshot", "web_fetch")]
-    calls, supplied, spoken = [], [], []
+    calls, supplied, spoken, reviewed = [], [], [], []
     approved = Event()
     routed = Event()
 
@@ -71,6 +71,12 @@ def test_delegated_tool_dispatch_and_delivery(tmp_path, monkeypatch, commit):
 
     def model(request):
         body = json.loads(request.content)
+        review = body.get("response_format", {}).get("json_schema", {})
+        if review.get("name") == "live_public_delivery":
+            if "addressed" in review["schema"]["properties"]["decision"]["enum"]:
+                return response('{"decision":"addressed"}')
+            reviewed.append(json.loads(body["messages"][-1]["content"]))
+            return response('{"decision":"speak"}')
         supplied.append([row["function"]["name"] for row in body.get("tools", [])])
         if len(supplied) == 1:
             delegate = next(t["function"] for t in body["tools"] if t["function"]["name"] == "delegate")
@@ -93,7 +99,11 @@ def test_delegated_tool_dispatch_and_delivery(tmp_path, monkeypatch, commit):
             spoken.append(text)
             yield bytes(960)
 
-        continuing_frames = frames
+        def continuing_frames(self, _text, final_text, language, *, cancelled):
+            while not final_text.done():
+                if cancelled.wait(.01):
+                    return
+            yield from self.frames(final_text.result(), language, cancelled=cancelled)
 
     def release():
         if commit:
@@ -118,6 +128,8 @@ def test_delegated_tool_dispatch_and_delivery(tmp_path, monkeypatch, commit):
     assert len(supplied) == (3 if commit else 1)
     assert calls == (["/api/tools/get_system_snapshot/call"] if commit else [])
     assert spoken == (["I'll check.", "It has been running for two hours."] if commit else [])
+    assert reviewed[0]["proposed_speech"] == "I'll check."
+    assert len(reviewed) == (3 if commit else 1)
 
 
 def test_empty_reference_checks_native_audio_before_speech(monkeypatch):

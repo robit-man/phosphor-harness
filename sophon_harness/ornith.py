@@ -1614,6 +1614,49 @@ class OrnithBackplane:
     def live_delegation(self):
         return self.direct_acoustic_streaming and hasattr(self, "live_system_message")
 
+    @property
+    def live_public_delivery_review(self):
+        return self.live_delegation
+
+    def review_live_delivery(self, messages, *, media, heard, cancelled):
+        from training_suite.sophon_public_delivery import PUBLIC_DELIVERY_DECISIONS
+
+        return self._review_live_decision(messages, media, heard, cancelled,
+                                          PUBLIC_DELIVERY_DECISIONS, "live_public_delivery_review")
+
+    def review_live_address(self, messages, *, media, heard, cancelled):
+        from training_suite.sophon_public_delivery import PUBLIC_ADDRESS_DECISIONS
+
+        return self._review_live_decision(messages, media, heard, cancelled,
+                                          PUBLIC_ADDRESS_DECISIONS, "live_public_address_review")
+
+    def _review_live_decision(self, messages, media, heard, cancelled, decisions, stage):
+        if cancelled.is_set():
+            return None
+        if not heard:
+            pcm = media.admission_pcm or media.pcm
+            if not pcm:
+                return None
+            last = messages[-1]
+            messages = [*messages[:-1], {**last, "content": [
+                _audio_part(pcm), {"type": "text", "text": last["content"]},
+            ]}]
+        schema = {"type": "object", "additionalProperties": False, "properties": {
+            "decision": {"type": "string", "enum": list(decisions)}
+        }, "required": ["decision"]}
+        # Keep the text-only review in the auxiliary slot. The native audio
+        # draft and its cached prefix stay in the speech slot.
+        system, *evidence = messages
+        prompt = [{**system, "content": system["content"] + " Put the decision word in the JSON decision field."},
+                  *evidence]
+        try:
+            result = self._chat(prompt, max_tokens=36, timing_stage=stage,
+                                response_format={"type": "json_schema", "json_schema": {
+                                    "name": "live_public_delivery", "strict": True, "schema": schema}})
+        except httpx.HTTPError as error:
+            raise RuntimeError("Live delivery review unavailable") from error
+        return _arguments(result.get("content")).get("decision")
+
     def _speculative_tools(self, tools, history, audio_index):
         from .conversation_recovery import CONTROL_TOOL
         if self.live_delegation:
