@@ -564,7 +564,7 @@ def test_unpublished_copied_caller_draft_is_retried_with_same_native_audio_and_h
 
 @pytest.mark.parametrize("draft, intent, review, expected, disposition", [
     ("There are two chairs.", "ignore", None, "", "ignored"),
-    ("Please repeat the calendar date.", "respond", "accept", "Please repeat the calendar date.", None),
+    ("Please repeat the calendar date.", "respond", "accept", "Today is Friday.", None),
     ("Today is Friday.", "respond", None, "Today is Friday.", None),
 ])
 def test_live_disposition_is_native_and_committed_without_dispatch(draft, intent, review, expected, disposition):
@@ -573,6 +573,8 @@ def test_live_disposition_is_native_and_committed_without_dispatch(draft, intent
     from training_suite.sophon_runtime import NativeTurnRuntime
 
     class Backplane:
+        replies = iter((draft, expected))
+
         def classify_conversation(self, messages, choices, *, cancelled, deliberate=False):
             assert "latest_room_speech" in messages[-1]["content"]
             return intent if "respond" in choices else review
@@ -580,7 +582,7 @@ def test_live_disposition_is_native_and_committed_without_dispatch(draft, intent
         def complete_turn(self, messages, **options):
             assert intent != "ignore"
             assert all(tool["function"]["name"] != "conversation_disposition" for tool in options["tools"])
-            return NativeAssistantTurn(draft, ())
+            return NativeAssistantTurn(next(self.replies), ())
 
     media = SimpleNamespace(transcript_evidence="There are two chairs. Please repeat the calendar date.")
     result = list(NativeTurnRuntime(Backplane()).run_committed_turn(
