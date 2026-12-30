@@ -62,7 +62,7 @@ DESKTOP_CONTROL_TOOL = {"type": "function", "function": {
         "url": {"type": "string", "maxLength": 4096,
                 "description": "Observed or user-supplied HTTP(S) URL to open in the selected application, or HTTPS catalog link for media_open_link."},
         "path": {"type": "string", "maxLength": 4096,
-                 "description": "Absolute file path for application_open, audio_info, or audio_play."},
+                 "description": "Absolute file or folder path for application_open. Use a file path for audio_info or audio_play."},
         "window": {"type": "string", "maxLength": 180, "description": "Window ID or app name from window_status."},
         "application": {"type": "string", "maxLength": 180,
                         "description": "Name query for application_status, or an installed ID for application_open."},

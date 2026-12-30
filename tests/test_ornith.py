@@ -29,16 +29,20 @@ def completion(*, content=None, calls=None, finish="stop"):
 class OrnithTests(unittest.TestCase):
     def test_live_opening_offers_compact_native_application_controls(self):
         from unittest.mock import PropertyMock, patch
+        from sophon_harness.computer import COMPUTER_TOOL
         from sophon_harness.desktop_controls import DESKTOP_CONTROL_TOOL
 
         with OrnithBackplane("http://127.0.0.1", "ornith") as model, patch.object(
                 OrnithBackplane, "live_delegation", new_callable=PropertyMock, return_value=True):
-            menu = model._speculative_tools([DESKTOP_CONTROL_TOOL], [], 0)
+            menu = model._speculative_tools([DESKTOP_CONTROL_TOOL, COMPUTER_TOOL], [], 0)
         desktop = next(tool["function"] for tool in menu if tool["function"]["name"] == "desktop_controls")
         fields = desktop["parameters"]["properties"]
-        self.assertEqual(set(fields), {"acknowledgment", "action", "application", "url", "window"})
+        self.assertEqual(set(fields), {"acknowledgment", "action", "application", "url", "window", "path"})
         self.assertEqual(set(fields["action"]["enum"]), {"application_status", "application_open", "window_status", "window_focus"})
         self.assertIn("acknowledgment", desktop["parameters"]["required"])
+        computer = next(tool["function"] for tool in menu if tool["function"]["name"] == "computer")
+        self.assertEqual(set(computer["parameters"]["properties"]["action"]["enum"]),
+                         {"screenshot", "find_text", "open_file"})
 
     def test_live_audio_message_keeps_instructional_text_out_of_user_turn(self):
         from unittest.mock import PropertyMock, patch

@@ -63,7 +63,7 @@ WORKFLOWS = (
         "After opening local media or selecting a track, use media_status to check the actual app, media, and playback. "
         "When results mix collections and individual items, use the displayed item types and filters to select what was requested. "
         "When you have an observed media catalog address for the requested item, use desktop_controls with action "
-        "media_open_link and the url field to open it in the requested player. Computer open_file takes a local file path. "
+        "media_open_link and the url field to open it in the requested player. Computer open_file takes a local file or folder path. "
         "If the app's search stays empty or mixes similarly named items, use web_search to find a catalog address. "
         "Continue in the requested app and verify the displayed item and playback. "
         "For currently playing media, trust the player's album and track metadata over the page the app is displaying. "

@@ -287,7 +287,7 @@ def recent_tool_names(messages):
 VOICE_CORE = (
     "get_current_time", "web_search", "get_system_snapshot", "get_user_location",
     "safe_math_eval", "request_camera_view", "get_runtime_activity", "get_memory_activity",
-    "web_fetch", "peripheral_inventory", "desktop_controls",
+    "desktop_controls", "computer", "file_locations", "web_fetch", "peripheral_inventory",
 )
 
 

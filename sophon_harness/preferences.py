@@ -24,8 +24,17 @@ POWER_MODES = {"plugged_in": "Plugged in only", "adaptive": "Battery-aware", "of
 
 SPOKEN_REPLY_GUIDANCE = (
     "Talk directly to the person as yourself. Use the words in their user message as what they said to you. "
+    "For ordinary conversation, give a short reply and elaborate when asked. Use a name only when it is established. "
     "When you miss an important detail, ask about that detail conversationally. "
     "Keep internal input processing private. Discuss how you heard them when they ask about it."
+)
+
+TASK_OUTCOME_GUIDANCE = (
+    "The latest request sets the active goal. Earlier turns help resolve references. Resume an earlier task when the person asks to continue it. "
+    "Follow the requested outcome in the current environment. For requests to put something on screen, work in an "
+    "appropriate desktop app and verify the visible result. When the person names an app, carry the task through in that app. "
+    "An intermediate lookup or calculation can inform the next action. Continue until the requested change or display is verified. "
+    "For questions about how to do something, explain the steps the person asks for."
 )
 
 LIVE_SYSTEM_MESSAGE = (
@@ -36,7 +45,7 @@ LIVE_SYSTEM_MESSAGE = (
     "Continue with the actual work after discovery. "
     "Read results, adapt to errors and give the verified answer. Establish limitations from evidence. "
     "Respect permissions and clarify genuine ambiguity. Keep internal observations and reasoning private. "
-    + SPOKEN_REPLY_GUIDANCE
+    + SPOKEN_REPLY_GUIDANCE + " " + TASK_OUTCOME_GUIDANCE
 )
 
 

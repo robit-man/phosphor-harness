@@ -38,9 +38,9 @@ def applications(gio, glib, action, selector, content_type, filename="", url="")
         uris = []
         if filename:
             path = Path(filename)
-            if not path.is_absolute() or not path.is_file() or not os.access(path, os.R_OK):
+            if not path.is_absolute() or not (path.is_file() or path.is_dir()) or not os.access(path, os.R_OK):
                 return {"ok": False, "error": "ToolInputError",
-                        "message": "Supply the absolute path of a readable, existing file."}
+                        "message": "Supply the absolute path of a readable, existing file or folder."}
             if not (app.supports_files() or app.supports_uris()):
                 return {"ok": False, "error": "application_does_not_open_files",
                         "message": "This application cannot accept a file at launch. Choose another installed app."}

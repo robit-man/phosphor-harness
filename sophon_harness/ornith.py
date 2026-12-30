@@ -49,14 +49,16 @@ from .regex_tools import tighten_quoted_escapes
 from .speak_thinking import ProgressChatStream
 from .tool_workflows import tool_evidence, workflow_context
 from .tools import FILE_TOOL_ROUNDS, VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
-from .preferences import SPOKEN_REPLY_GUIDANCE
+from .preferences import SPOKEN_REPLY_GUIDANCE, TASK_OUTCOME_GUIDANCE
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
 # Keep the initial native prompt stable across drafts. The model can use a
 # small read directly or select a family for more specialized work.
 LIVE_OPENING_TOOLS = {"get_current_time", "get_system_snapshot", "get_user_location",
-                      "web_search", "safe_math_eval", "tool_search", "desktop_controls", "shell", "delegate"}
+                      "web_search", "safe_math_eval", "tool_search", "desktop_controls", "computer",
+                      "file_locations", "shell", "delegate"}
 DESKTOP_OPENING_ACTIONS = {"application_status", "application_open", "window_status", "window_focus"}
+COMPUTER_OPENING_ACTIONS = {"screenshot", "find_text", "open_file"}
 
 FAILURE_INSTRUCTIONS = (
     "Use the tool receipt to diagnose failure. For correct_arguments, fix the evidenced problem. "
@@ -1596,6 +1598,8 @@ class OrnithBackplane:
             instruction += "\n\n" + LIVE_SPEAKER_GUIDANCE
             if SPOKEN_REPLY_GUIDANCE not in instruction:
                 instruction += "\n\n" + SPOKEN_REPLY_GUIDANCE
+            if TASK_OUTCOME_GUIDANCE not in instruction:
+                instruction += "\n\n" + TASK_OUTCOME_GUIDANCE
             instruction += (" For an installed app or a named browser, use the desktop capabilities. "
                             "Use desktop_controls to select the actual app and computer to observe and act in the window. "
                             "Use the managed Chromium tab or web lookup for general web work.")
@@ -1629,11 +1633,19 @@ class OrnithBackplane:
                     if not actions:
                         continue
                     properties = {key: value for key, value in properties.items()
-                                  if key in {"application", "url", "window"}}
+                                  if key in {"application", "url", "window", "path"}}
                     properties["action"] = {"type": "string", "enum": actions}
                     function = {**function, "description": (
                         "Find and open the requested installed app, including a browser, with application_status "
-                        "and application_open. Pass an observed URL when needed. Check its actual window with window_status."
+                        "and application_open. Pass an observed URL or local path when needed. Check its window with window_status."
+                    )}
+                elif function["name"] == "computer":
+                    actions = [action for action in properties["action"]["enum"] if action in COMPUTER_OPENING_ACTIONS]
+                    properties = {key: value for key, value in properties.items() if key in {"text", "path", "window", "space"}}
+                    properties["action"] = {"type": "string", "enum": actions}
+                    function = {**function, "description": (
+                        "Observe the actual desktop with screenshot or find_text. Open a known local file or folder "
+                        "in its default desktop app with open_file. Use file_locations for standard folders."
                     )}
                 properties = {"acknowledgment": opening, **properties}
                 native_tools.append({**tool, "function": {**function, "parameters": {
@@ -2717,8 +2729,8 @@ class OrnithBackplane:
         """Carry the original request, actual native calls and their receipts across rounds."""
         recent = recent_tool_names(messages)
         work = current_turn(messages, audio_index)
-        core = ("shell", "tool_search")
-        if any(name in {"desktop_controls", "computer", "native_ui", "gui_interact"} for name in recent):
+        core = ("shell", "tool_search", "file_locations")
+        if any(tool["function"]["name"] == "computer" for tool in tools):
             core += ("desktop_controls", "computer")
         selected = active_tools(tools, messages, audio_index, explicitly_requested=recent,
                                 initial_core=core)
@@ -2753,6 +2765,7 @@ class OrnithBackplane:
             "Use the selected tools to complete the task. Continue from actual results, correct errors, "
             "and speak the supported answer as soon as the request is satisfied. Use tool_search for "
             "additional capabilities. Avoid repeating earlier calls or spoken words.",
+            TASK_OUTCOME_GUIDANCE,
             *(workflow.guidance for workflow in workflows),
         )))
         if cancelled.is_set():

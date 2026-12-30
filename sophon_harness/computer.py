@@ -91,7 +91,7 @@ COMPUTER_TOOL = {
             "key takes chords such as Ctrl+L, Shift+Tab, Alt+Left, F1 through F12, Return, Space, and Escape. "
             "Tab and Shift+Tab move focus. Use KP_0 through KP_9 for keypad keys and a space between separate chords. type enters "
             "literal text. read_focused_text reads the active editable surface. select_text selects one exact "
-            "passage from it for replacement with type. open_file opens a known absolute local file in its default desktop application. "
+            "passage from it for replacement with type. open_file opens a known absolute local file or folder in its default desktop application. "
             "diagnostics reports recent computer tool failures with their failed actions and recovery guidance."
             " For input in a selected app, pass the focused application name from the screenshot as application. "
             "Pass the focused window ID when available to match the exact window. Inspect the screen after acting."
@@ -121,7 +121,7 @@ COMPUTER_TOOL = {
                 "text": {"type": "string", "maxLength": 4000,
                          "description": "Text to type, key names, a visible label, or the icon description for locate_control."},
                 "path": {"type": "string", "maxLength": 4096,
-                         "description": "Absolute path of an existing local file for open_file."},
+                         "description": "Absolute path of an existing local file or folder for open_file."},
                 "window": {"type": "string", "maxLength": 180,
                            "description": "Window ID from the screenshot or window_status. Scopes text lookup, grid, and window-space coordinates."},
                 "application": {"type": "string", "maxLength": 180,
@@ -635,14 +635,14 @@ class Desktop:
 
     def open_file(self, value):
         if not value:
-            raise ComputerError("Supply an existing absolute file path. Use desktop_controls application_status to "
+            raise ComputerError("Supply an existing absolute file or folder path. Use desktop_controls application_status to "
                                 "discover installed apps, or application_open to launch one.", cause="file_path_required")
         if isinstance(value, str) and value.lower().startswith(("http://", "https://")):
-            raise ComputerError("This address needs a link tool. Use desktop_controls media_open_link for a known "
-                                "media catalog link, or use browser_interact to open a web page.", cause="use_link_tool")
+            raise ComputerError("Use desktop_controls application_open with url for an installed browser, or "
+                                "browser_interact for the managed Chromium tab.", cause="use_link_tool")
         path = Path(value or "")
-        if not path.is_absolute() or not path.is_file() or not os.access(path, os.R_OK):
-            raise ComputerError("open_file needs the absolute path of a readable, existing regular file.",
+        if not path.is_absolute() or not (path.is_file() or path.is_dir()) or not os.access(path, os.R_OK):
+            raise ComputerError("open_file needs the absolute path of a readable, existing file or folder.",
                                 cause="file_unavailable")
         _run("gio", "open", path.as_uri())
 

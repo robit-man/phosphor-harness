@@ -57,6 +57,13 @@ def test_scoped_input_stops_when_foreground_application_changes(monkeypatch):
     execute.assert_called_once()
 
 
+def test_open_file_can_show_a_known_folder_in_the_default_file_manager(monkeypatch, tmp_path):
+    run = mock.Mock()
+    monkeypatch.setattr(computer, "_run", run)
+    computer.Desktop().open_file(str(tmp_path))
+    run.assert_called_once_with("gio", "open", tmp_path.as_uri())
+
+
 def test_window_scoped_grid_and_click_share_the_same_coordinates(monkeypatch):
     desktop = computer.Desktop()
     desktop.screen = (1200, 900)
