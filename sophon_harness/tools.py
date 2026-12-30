@@ -1045,8 +1045,7 @@ class PortalTools:
         if reference and messages[-1].get("role") == "user":
             *history, user = messages
             if isinstance(user.get("content"), str):
-                # The real projected audio remains attached to this message.
-                # Label the machine transcription as supporting evidence, not a second user instruction.
+                # Keep the words in the same user message as their projected audio.
                 messages = [*history, {**user, "content": with_recognition_text(user['content'], reference)}]
         resources, families, directory, observations = (resource_future.result() if resource_future is not None
                                                          else self.current_resources())

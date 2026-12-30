@@ -9,7 +9,7 @@ from sophon_harness.acoustic_history import with_acoustic_history, with_recognit
 
 
 def test_reference_observation_is_not_duplicated_by_a_second_runtime_layer():
-    reference = 'Speech recognition hypothesis for this audio: "Hello."'
+    reference = 'Hello.'
     content = with_recognition_text('', reference)
     assert with_recognition_text(content, reference) == content
     parts = with_recognition_text([{'type': 'input_audio', 'input_audio': {}}], reference)
@@ -35,7 +35,7 @@ def test_reference_retained_alongside_raw_audio_with_interrupted_note():
     prior = histories[1][1]
     assert 'interrupted' in prior['content']
     assert 'The earlier caller words.' in prior['content']
-    assert 'hypothesis' in prior['content']
+    assert 'hypothesis' not in prior['content']
     assert torch.equal(prior['_projected_audio'], torch.ones(2, 3))
     assert '_phosphor_recognition_reference' not in prior
 

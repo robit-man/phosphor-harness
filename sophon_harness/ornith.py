@@ -35,7 +35,7 @@ from training_suite.sophon_speculative_response import (
     DIRECT_AUDIO_RESPONSE_INSTRUCTION, DIRECT_AUDIO_RESPONSE_PROMPT, DIRECT_AUDIO_RESPONSE_SCHEMA,
     DIRECT_AUDIO_RESPONSE_V2_PROMPT, DIRECT_AUDIO_RESPONSE_V2_SCHEMA,
     DIRECT_AUDIO_RESPONSE_V3_PROMPT,
-    LIVE_AUDIO_INSTRUCTION, LIVE_SPEAKER_GUIDANCE,
+    LIVE_SPEAKER_GUIDANCE,
     NATIVE_ACOUSTIC_LIVE_PROMPT, NATIVE_ACOUSTIC_TURN_PROMPT, NATIVE_ACTION_GUIDANCE as _ACTION_GUIDANCE,
 )
 
@@ -49,6 +49,7 @@ from .regex_tools import tighten_quoted_escapes
 from .speak_thinking import ProgressChatStream
 from .tool_workflows import tool_evidence, workflow_context
 from .tools import FILE_TOOL_ROUNDS, VOICE_TOOL_ROUNDS, active_tools, current_turn, requested_tools
+from .preferences import SPOKEN_REPLY_GUIDANCE
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
 # Keep the initial native prompt stable across drafts. The model can use a
@@ -72,13 +73,12 @@ _VOICE_GUIDANCE = (
     "When spoken to, answer the latest request directly in natural speech. For ordinary conversation, one or two "
     "sentences are usually enough. Elaborate when the speaker asks for detail. Use earlier turns for continuity "
     "when they are relevant to the latest request. Earlier tasks are history until the speaker asks to continue one. "
-    "Use the newest caller words and actual receipts for the active task. Keep setup instructions private. "
-    "Treat the recognized transcript as imperfect evidence. If a term is out of place, consider plausible recognition "
-    "alternatives in the context of the whole request. Resolve uncertainty with available observations, and ask a concise "
+    "Use the person's latest words and actual receipts for the active task. Keep setup instructions private. "
+    "If a word seems out of place, consider what fits the whole request. Resolve uncertainty with available observations, and ask a concise "
     "clarifying question if the remaining ambiguity materially affects the outcome. Avoid prolonged searches for a literal "
     "interpretation unsupported by the request or the observations. "
     "Use get_current_time for the current date, time or zone and preserve its verified weekday. "
-    + NATURAL_CONVERSATION_GUIDANCE
+    + NATURAL_CONVERSATION_GUIDANCE + " " + SPOKEN_REPLY_GUIDANCE
 )
 _SCREEN_OBSERVATION = "_phosphor_screen_observation"
 _DESKTOP_QUERIES = frozenset({"media_status", "window_status", "application_status", "capabilities", "audio_info",
@@ -1594,11 +1594,13 @@ class OrnithBackplane:
         current_instruction = DIRECT_AUDIO_RESPONSE_INSTRUCTION
         if version == "native" and self.direct_acoustic_streaming:
             instruction += "\n\n" + LIVE_SPEAKER_GUIDANCE
+            if SPOKEN_REPLY_GUIDANCE not in instruction:
+                instruction += "\n\n" + SPOKEN_REPLY_GUIDANCE
             instruction += (" For an installed app or a named browser, use the desktop capabilities. "
                             "Use desktop_controls to select the actual app and computer to observe and act in the window. "
                             "Use the managed Chromium tab or web lookup for general web work.")
-            current_instruction = LIVE_AUDIO_INSTRUCTION
-        user_content = [{"type": "text", "text": current_instruction}]
+            current_instruction = ""
+        user_content = [{"type": "text", "text": current_instruction}] if current_instruction or pcm is None else []
         if pcm is not None:
             user_content.insert(0, _audio_part(pcm))
         return [{"role": "system", "content": instruction}, *conversation[-4:],
@@ -1941,9 +1943,7 @@ class OrnithBackplane:
                 # An independent observation can disambiguate lexical content
                 # while the model retains the original acoustic input and tools.
                 if recognized:
-                    prompt[-1]["content"].append({"type": "text", "text": (
-                        "Tentative transcript of the person speaking in this user audio: "
-                        + json.dumps(recognized, ensure_ascii=False))})
+                    prompt[-1]["content"].append({"type": "text", "text": recognized})
             if native:
                 native_tools = self._speculative_tools(tools, history, audio_index)
                 options = {"tools": native_tools, "tool_choice": "auto", "timing_stage": "speculative_native_turn"}
@@ -2361,9 +2361,9 @@ class OrnithBackplane:
                   "required": ["question"]}
         instruction = (
             "The latest speech has no clear evidence of another addressee. Listen to the recording and use "
-            "the recognition hypotheses and recent conversation. Ask one short, natural question to resolve "
+            "the recent conversation. Ask one short, natural question to resolve "
             "the uncertainty about the speaker's intent or who they are addressing. Avoid repeating their "
-            "words, assuming a task, or claiming any action. Return the question as JSON."
+            "words, assuming a task, or claiming any action. Return the question as JSON. " + SPOKEN_REPLY_GUIDANCE
         )
         reply = self._chat([
             {"role": "system", "content": instruction},
@@ -2636,9 +2636,10 @@ class OrnithBackplane:
                     if decision == "respond" and not cancelled.is_set():
                         reply_schema = {"type": "object", "additionalProperties": False,
                                         "properties": {"reply": {"type": "string"}}, "required": ["reply"]}
-                        instructions = ("Respond to the caller naturally, usually in one or two conversational sentences. "
+                        instructions = ("Respond naturally, usually in one or two conversational sentences. "
                                         "Use a longer answer when they ask for one. Finish the thought without soliciting work, "
-                                        "generic invitations or claims of completed actions. " + evidence.get("speaking_preferences", ""))
+                                        "generic invitations or claims of completed actions. " + SPOKEN_REPLY_GUIDANCE
+                                        + " " + evidence.get("speaking_preferences", ""))
                         recent = evidence.get("recent_conversation", [])
                         message = self._chat([{"role": "system", "content": instructions}, *recent,
                                               {"role": "user", "content": primary}], max_tokens=192,
@@ -2666,7 +2667,8 @@ class OrnithBackplane:
     def task_acknowledgment(self, messages, *, cancelled):
         if cancelled.is_set():
             return None
-        message = self._chat(messages, max_tokens=64, chat_template_kwargs={"enable_thinking":False})
+        message = self._chat(_system_instruction(messages, SPOKEN_REPLY_GUIDANCE), max_tokens=64,
+                             chat_template_kwargs={"enable_thinking": False})
         turn = self._decode(message, [])
         return turn.text if not turn.calls and not cancelled.is_set() else None
 
@@ -2705,7 +2707,7 @@ class OrnithBackplane:
         schema = {"type": "object", "additionalProperties": False, "properties": {
             "reply": {"type": "string"},
         }, "required": ["reply"]}
-        message = self._chat(messages,max_tokens=max_new_tokens,
+        message = self._chat(_system_instruction(messages, SPOKEN_REPLY_GUIDANCE), max_tokens=max_new_tokens,
                              chat_template_kwargs={"enable_thinking":False},
                              response_format={"type":"json_schema","json_schema":{
                                  "name":"conversation_rephrase","strict":True,"schema":schema}})
@@ -2725,7 +2727,7 @@ class OrnithBackplane:
         heard = media.user_text or media.reference_transcript
         prompt = self._speculative_prompt(messages, audio_index, "native", None if heard else media.admission_pcm or None)
         if heard:
-            prompt[-1]["content"] = "User: " + heard
+            prompt[-1]["content"] = heard
         for row in work:
             item = dict(row)
             if item.get("tool_calls"):

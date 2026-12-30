@@ -40,6 +40,20 @@ class OrnithTests(unittest.TestCase):
         self.assertEqual(set(fields["action"]["enum"]), {"application_status", "application_open", "window_status", "window_focus"})
         self.assertIn("acknowledgment", desktop["parameters"]["required"])
 
+    def test_live_audio_message_keeps_instructional_text_out_of_user_turn(self):
+        from unittest.mock import PropertyMock, patch
+        from sophon_harness.preferences import SPOKEN_REPLY_GUIDANCE
+
+        with OrnithBackplane("http://127.0.0.1", "ornith") as model, patch.object(
+                OrnithBackplane, "direct_acoustic_streaming", new_callable=PropertyMock, return_value=True):
+            model.live_system_message = "You are Phosphor."
+            prompt = model._speculative_prompt(
+                [{"role": "system", "content": "Speak naturally."}, {"role": "user", "content": ""}],
+                1, "native", bytes(1600),
+            )
+        self.assertIn(SPOKEN_REPLY_GUIDANCE, prompt[0]["content"])
+        self.assertEqual([part["type"] for part in prompt[-1]["content"]], ["input_audio"])
+
     def test_live_desktop_continuation_observes_the_model_screenshot(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -65,6 +79,7 @@ class OrnithTests(unittest.TestCase):
                     model, "_chat", return_value={"content": "I checked the window."}) as chat:
                 model._continue_live_task(history, media, [DESKTOP_CONTROL_TOOL, COMPUTER_TOOL], 1, 128, Event())
             prompt = chat.call_args.args[0]
+            self.assertIn("Read the open application.", [row.get("content") for row in prompt if row["role"] == "user"])
             screen = next(row for row in prompt if row.get(_SCREEN_OBSERVATION))
             self.assertEqual(screen["content"][1]["type"], "image_url")
             self.assertEqual({tool["function"]["name"] for tool in chat.call_args.kwargs["tools"]},
@@ -410,7 +425,7 @@ class OrnithTests(unittest.TestCase):
                 self.assertEqual(chat.call_count, 2)
                 prompt = chat.call_args_list[0].args[0]
                 self.assertIn("In your reply, speak for yourself", prompt[0]["content"])
-                self.assertIn("person speaking", prompt[-1]["content"][-1]["text"])
+                self.assertEqual(prompt[-1]["content"][-1]["text"], spoken)
                 self.assertEqual(chat.call_args_list[1].args[0][-1]["content"], spoken)
         self.assertEqual(media.reference_transcript, spoken)
         self.assertIsNone(media.speculative_response)

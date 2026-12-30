@@ -1,17 +1,15 @@
-"""Keep the recognizer's uncertainty alongside retained native caller audio."""
-import json
+"""Keep the person's recognized words alongside retained native audio."""
 
 
 def recognition_text(media):
     evidence = getattr(media, 'transcript_evidence', None)
     if not isinstance(evidence, str) or not evidence.strip():
         return ''
-    return ('Speech recognition hypothesis for this audio (may be imperfect): '
-            + json.dumps(evidence.strip()[:4096], ensure_ascii=False).replace('<', r'\u003c').replace('>', r'\u003e'))
+    return evidence.strip()[:4096].replace('<', r'\u003c').replace('>', r'\u003e')
 
 
 def with_recognition_text(content, reference):
-    """Keep one fallible recognition observation alongside the native audio."""
+    """Keep one text rendering of the utterance in its user message."""
     if isinstance(content, list):
         if any(part.get('type') == 'text' and part.get('text') == reference for part in content if isinstance(part, dict)):
             return content
