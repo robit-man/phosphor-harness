@@ -559,14 +559,16 @@ and option shapes, observed mutation/verification receipts and reusable process
 evidence; raw command operands and stream contents stay out of these added
 receipts. The normal microphone path is restored after testing.
 
-The Personality dialog provides a continuous spectrum from malevolent and caustic
-through deadpan, neutral, playful and sultry to intensely flirtatious delivery.
-The mean, dry, terse, cruel, sultry and expressive traits can be independently
-adjusted, and additional personality direction can be saved. The selected
-personality is a dedicated prompt suffix refreshed at each native turn on local
-Phosphor and managed Prism. It guides the model's wording, cadence and selection
-of the supported native affect controls. The user's explicit delivery request
-takes precedence.
+In the tray's **Personality…** dialog, the top slider sets interpersonal
+demeanor, from Evil through Neurotic, Sardonic, Sly, Neutral, Kind, and
+Helpful to Loving. The lower slider controls emotional mood, from Distraught
+through Depressive, Melancholic, Neutral, Excited, Teasing, and Sultry to
+Horny. The two settings can be mixed independently.
+The mean, dry, terse, cruel, sultry and expressive traits and additional
+personality direction are also editable. Both sliders feed the prompt
+refreshed at each native turn on local Phosphor and managed Prism. The model
+uses those preferences for its wording and selection of supported native
+affect cues. An explicit request about delivery takes precedence.
 
 In live task conversations, a native assistant round may contain short public
 speech alongside its own tool calls. The runtime dispatches the calls while the

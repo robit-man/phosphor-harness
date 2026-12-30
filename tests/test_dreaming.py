@@ -73,8 +73,8 @@ def test_personality_spectrum_traits_and_native_cues(tmp_path):
     from sophon_harness.personality import spectrum_traits, effective_personality, manual_profile
 
     assert spectrum_traits(-100)["cruel"] == 100
-    assert spectrum_traits(100)["sultry"] == 100
-    assert 0 < spectrum_traits(50)["sultry"] < 100
+    assert spectrum_traits(100)["cruel"] == 0
+    assert spectrum_traits(50)["expressive"] < spectrum_traits(100)["expressive"]
     save_personality(tmp_path, True, {"detail": "concise"}, 85,
                      {"dry": 30, "terse": 80, "sultry": 90}, "Use playful double entendres.")
     value, traits = effective_personality(manual_profile(tmp_path))
@@ -92,6 +92,39 @@ def test_personality_spectrum_traits_and_native_cues(tmp_path):
 
 def test_personality_defaults_do_not_change_unconfigured_native_prompt(tmp_path):
     assert prompt_suffix(tmp_path, affect_available=True) == ""
+
+
+def test_personality_emotional_mood_is_independent_of_demeanor(tmp_path):
+    from sophon_harness.personality import effective_mood, effective_personality, manual_profile
+
+    save_personality(tmp_path, False, {}, 100, mood=-76)
+    tense = prompt_suffix(tmp_path, affect_available=True)
+    demeanor = effective_personality(manual_profile(tmp_path))
+    assert "Interpersonal demeanor: Loving" in tense and "Emotional mood: Depressive" in tense
+    assert "sadness" in tense
+
+    save_personality(tmp_path, False, {}, mood=100)
+    flirtatious = prompt_suffix(tmp_path, affect_available=True)
+    assert "Interpersonal demeanor: Loving" in flirtatious and "Emotional mood: Horny" in flirtatious
+    assert "sultry" in flirtatious
+    assert effective_personality(manual_profile(tmp_path)) == demeanor
+
+    save_personality(tmp_path, False, {}, -76)
+    assert effective_mood(manual_profile(tmp_path)) == 100
+    assert "Interpersonal demeanor: Neurotic" in prompt_suffix(tmp_path)
+
+
+def test_legacy_personality_slider_preserves_positive_mood(tmp_path):
+    from sophon_harness.personality import effective_mood, effective_personality, manual_profile
+
+    (tmp_path / "personality.json").write_text('{"spectrum": 100, "traits": {"sultry": 87}}')
+    profile = manual_profile(tmp_path)
+    assert effective_mood(profile) == 100
+    assert effective_personality(profile)[0] == 0
+    save_personality(tmp_path, False, {"detail": "concise"})
+    profile = manual_profile(tmp_path)
+    assert profile["mood"] == 100
+    assert effective_personality(profile)[1]["sultry"] == 87
 
 
 def test_bounded_consolidation_annotations_accept_actual_mapping():

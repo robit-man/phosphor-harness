@@ -9,7 +9,10 @@ from gi.repository import GLib, Gtk
 from control import SERVICE, read_json, settings, systemctl
 from desktop_audio import active_audio, audio_devices, gpu_devices, input_level, test_speaker, voice_check
 from desktop_memory import request_memory
-from personality import STYLE, TRAITS, learned_profile, manual_profile, save_personality, effective_personality, spectrum_traits, spectrum_name
+from personality import (
+    MOOD, SPECTRUM, STYLE, TRAITS, demeanor_anchor, effective_mood, effective_personality, learned_profile, manual_profile,
+    mood_anchor, save_personality, spectrum_traits,
+)
 from preferences import POWER_MODES, installed_system_message, read_preferences, save_preferences
 from resource_limits import resource_limits, shared_memory
 from speak_thinking import read_setting, write_setting
@@ -469,6 +472,7 @@ class DesktopDialogs:
         profile = manual_profile(self.root)
         learned = learned_profile(self.root)
         value, traits = effective_personality(profile)
+        mood_value = effective_mood(profile)
         handle = SettingsDialog("Personality")
         handle.window.set_default_size(620, 680)
         handle.window.set_resizable(True)
@@ -479,16 +483,28 @@ class DesktopDialogs:
         scroll.set_vexpand(True)
         scroll.add(handle.grid)
         content.pack_start(scroll, True, True, 0)
-        handle.add("Personality shapes the model’s conversational style and native affect cues.")
-        spectrum = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -100, 100, 1)
-        spectrum.set_hexpand(True)
-        spectrum.set_size_request(350, -1)
-        spectrum.set_digits(0)
-        spectrum.set_value(value)
-        for position, label in ((-100, "Evil"), (-50, "Dry"), (0, "Neutral"), (50, "Teasing"), (100, "Horny")):
-            spectrum.add_mark(position, Gtk.PositionType.BOTTOM, label)
-        handle.add("Personality spectrum", spectrum)
-        selected = handle.add(f"Selected · {spectrum_name(value)}")
+        def add_spectrum(label, value, anchors, anchor_at):
+            scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -100, 100, 1)
+            scale.set_hexpand(True)
+            scale.set_size_request(350, -1)
+            scale.set_digits(0)
+            scale.set_value(value)
+            scale.get_accessible().set_name(label)
+            for position, name, *_ in anchors:
+                scale.add_mark(position, Gtk.PositionType.BOTTOM, name if position in (-100, 0, 100) else None)
+            handle.add(label, scale).set_mnemonic_widget(scale)
+            selected = handle.add("")
+
+            def update_selection(widget):
+                _, name, description, *_ = anchor_at(round(widget.get_value()))
+                selected.set_text(f"{name} · {description}")
+
+            update_selection(scale)
+            scale.connect("value-changed", update_selection)
+            return scale
+
+        spectrum = add_spectrum("Interpersonal demeanor", value, SPECTRUM, demeanor_anchor)
+        mood = add_spectrum("Emotional mood", mood_value, MOOD, mood_anchor)
         controls = {}
         for trait in TRAITS:
             slider = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
@@ -500,7 +516,6 @@ class DesktopDialogs:
 
         def spectrum_changed(scale):
             current = round(scale.get_value())
-            selected.set_text(f"Selected · {spectrum_name(current)}")
             for name, level in spectrum_traits(current).items():
                 controls[name].set_value(level)
 
@@ -534,6 +549,6 @@ class DesktopDialogs:
             self.apply(save_personality, self.root, learn.get_active(),
                        {key: widget.get_active_id() for key, widget in widgets.items() if widget.get_active_id()},
                        round(spectrum.get_value()), {key: round(widget.get_value()) for key, widget in controls.items()},
-                       text)
+                       text, mood=round(mood.get_value()))
 
         handle.show(save)

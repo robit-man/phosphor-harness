@@ -251,10 +251,10 @@ def test_managed_prism_reloads_personality_on_each_native_round(tmp_path):
     assert compact_round_prompt(base, [], 1, personality_root=tmp_path, affect_available=True) == base
     save_personality(tmp_path, False, {}, -100)
     first = compact_round_prompt(base, [], 1, personality_root=tmp_path, affect_available=True)
-    assert "Malevolent" in first[0]["content"] and "anger" in first[0]["content"]
+    assert "Evil" in first[0]["content"] and "anger" in first[0]["content"]
     assert first[0]["content"].startswith(base[0]["content"])
-    save_personality(tmp_path, False, {}, 100)
+    save_personality(tmp_path, False, {}, 100, mood=100)
     second = compact_round_prompt(base, [], 1, personality_root=tmp_path, affect_available=True)
-    assert "Horny" in second[0]["content"] and "sultry" in second[0]["content"]
+    assert all(label in second[0]["content"] for label in ("Loving", "Horny", "sultry"))
     assert base[0]["content"] == "Base voice instructions."
     assert first[1:] == second[1:] == base[1:]
