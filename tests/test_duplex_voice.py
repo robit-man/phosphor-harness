@@ -528,6 +528,33 @@ class DuplexVoiceTests(unittest.TestCase):
                 self.assertEqual(loop.turn.submitted, loop.turn.received)
 
 
+    def test_discrete_followup_waits_for_new_cadence_after_slow_segment(self):
+        from sophon_harness.duplex_voice import _Turn
+        from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone
+
+        with patch.dict("os.environ", {"PHOSPHOR_UNIFIED_MEMORY": "0"}):
+            loop, _, _, _, _ = self.make_loop({}, with_tool=False, prebuffer_ms=200)
+        turn = _Turn(1, generation=1, committed_at=0)
+        frame = NativeSpeechFrame(b"\x11\x11" * 11520)
+        with patch("sophon_harness.duplex_voice.time.monotonic", side_effect=[0.1, 0.1, 1.0, 2.0, 2.00004, 2.2]):
+            loop._event(turn, NativeAssistantTurn("Checking.", ()))
+            loop._event(turn, frame)
+            loop._event(turn, frame)
+            self.assertFalse(loop._playback_ready(turn))
+            loop._event(turn, NativeSpeechSegmentDone())
+            self.assertTrue(loop._playback_ready(turn))
+            loop.pending_audio.clear()
+            turn.submitted = turn.received
+
+            loop._event(turn, NativeAssistantTurn("Here is what I found.", ()))
+            loop._event(turn, frame)
+            self.assertFalse(loop._playback_ready(turn))
+            loop._event(turn, frame)
+            self.assertFalse(loop._playback_ready(turn))
+            loop._event(turn, frame)
+            self.assertTrue(loop._playback_ready(turn))
+
+
 def test_learned_duplex_activation_checks_the_encoder_qualification(tmp_path, monkeypatch):
     import json
     from sophon_harness.learned_duplex import load_turn_policy

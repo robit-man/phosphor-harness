@@ -37,6 +37,7 @@ from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
 PLAYBACK_BYTES_PER_SECOND = 48_000
 PLAYBACK_LOW_WATER_SECONDS = 0.04
+PLAYBACK_CADENCE_SAMPLE_SECONDS = 0.1
 MAX_PLAYBACK_LEAD_BYTES = 60 * PLAYBACK_BYTES_PER_SECOND
 MERGE_WINDOW_SECONDS = 2.0
 PREROLL_FRAMES = 20
@@ -93,6 +94,7 @@ class _Turn:
     first_frame_at: float | None = None
     first_frame_end: int = 0
     synthesis_rate: float = 0.0
+    synthesis_was_slow: bool = False
     buffering_pcm: bool = True
     segment_complete: bool = False
     first_generated_pcm: bool = False
@@ -673,9 +675,12 @@ class DuplexVoice:
                 if turn.first_frame_at is None:
                     turn.first_frame_at = now
                     turn.first_frame_end = turn.received
-                elif now > turn.first_frame_at:
+                elif now - turn.first_frame_at > (PLAYBACK_CADENCE_SAMPLE_SECONDS if self.conservative_refill else 0):
+                    # A burst already waiting in the queue cannot establish
+                    # a sustained synthesis rate from one playback poll.
                     turn.synthesis_rate = ((turn.received - turn.first_frame_end)
                                            / PLAYBACK_BYTES_PER_SECOND / (now - turn.first_frame_at))
+                    turn.synthesis_was_slow = turn.synthesis_rate < 1.0
             return
         if isinstance(event, NativeSpeechFailure):
             turn.failed = True
@@ -776,11 +781,11 @@ class DuplexVoice:
             # blocks. Recheck the rate on each arrival until the segment ends.
             if 0 < turn.synthesis_rate < 1.0:
                 return False
-            # Both drivers can start at the configured lead. A first packet
-            # alone gives no rate estimate, so allow one more packet unless
-            # there is already enough PCM to cover a normal Talker interval.
+            # A first packet cannot establish a rate. Keep slow cadence evidence
+            # across segments until new frames show that synthesis has recovered.
             return (turn.synthesis_rate >= 1.0 or (self.stream_native_speech and turn.first_pcm)
-                    or len(self.pending_audio) >= 480 * PLAYBACK_BYTES_PER_SECOND // 1000)
+                    or (len(self.pending_audio) >= 480 * PLAYBACK_BYTES_PER_SECOND // 1000
+                        and not (self.conservative_refill and turn.synthesis_was_slow)))
         # A fixed startup buffer drains repeatedly when synthesis is slower
         # than playback. Keep collecting the original PCM until the producer
         # is ahead of real time or the segment is complete. A refill means
@@ -820,6 +825,8 @@ class DuplexVoice:
                 refill = lead < PLAYBACK_LOW_WATER_SECONDS and not self.pending_audio
             if refill:
                 turn.buffering_pcm = True
+                if self.conservative_refill:
+                    turn.synthesis_was_slow = True
                 self.log(event="voice_playback_refill_requested", generation=turn.generation)
         if (self.interruption is not None or self.deferred_start is not None) and self.pending_audio and not turn.first_pcm:
             return
@@ -830,6 +837,7 @@ class DuplexVoice:
                          buffered_ms=len(self.pending_audio) * 1000 // PLAYBACK_BYTES_PER_SECOND,
                          target_ms=self.prebuffer_bytes * 1000 // PLAYBACK_BYTES_PER_SECOND,
                          synthesis_rate=round(turn.synthesis_rate, 3),
+                         recent_slow_synthesis=turn.synthesis_was_slow,
                          segment_complete=turn.segment_complete or turn.ended)
             if self.player is None:
                 self._stop_progress()
