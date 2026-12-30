@@ -1731,8 +1731,11 @@ class OrnithBackplane:
             return None
         candidate, native = media.speculative_response, media.speculative_native_turn
         if candidate is not None and candidate["decision"] == "repeat":
-            # Confirm repetition intent through the normal conversation path.
+            # Try one fresh proposal from the recognized words. Only the
+            # normal conversation path can confirm a request to repeat.
             media.speculative_response = media.speculative_native_turn = None
+            if self.live_delegation and media.reference_transcript:
+                return self._retry_live_opening(history, media, tools, audio_index, max_new_tokens, cancelled)
             return None
         if self.live_delegation and media.reference_transcript and (
                 candidate is None or candidate["decision"] == "reply" and (
@@ -1771,9 +1774,9 @@ class OrnithBackplane:
         prompt = self._speculative_prompt(history, audio_index, "native")
         prompt[-1]["content"] = media.reference_transcript
         prompt = _system_instruction(prompt, (
-            "The first proposal could not be delivered. Answer the caller directly or use the available "
-            "tools to resolve their request. Use a brief acknowledgment with the call. "
-            "Choose the conversation disposition when the caller is addressing someone else."
+            "The first proposal could not be delivered. Give your own answer to the latest question, from your "
+            "perspective and about the subject asked about. For an actual task, use the available tools and a brief "
+            "acknowledgment. Use conversation disposition for speech addressed elsewhere or an explicit request to repeat."
         ))
         try:
             message = self._chat(prompt, tools=menu, tool_choice="auto", max_tokens=max_new_tokens,
@@ -1791,7 +1794,8 @@ class OrnithBackplane:
                     return NativeAssistantTurn("", (), disposition="ignored")
                 return None
             turn = _spoken_turn(self._unwrap_opening(turn, media.reference_transcript))
-            if not turn.calls and not turn.text.strip():
+            if not turn.calls and (not turn.text.strip() or copied_caller_reply(turn.text, media.reference_transcript)
+                                   or prefixed_caller_reply(turn.text, media.reference_transcript)):
                 return None
             media.user_text = media.reference_transcript
             media.admission_pcm = media.admission_pcm or media.pcm

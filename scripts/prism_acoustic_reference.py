@@ -201,7 +201,8 @@ def install_acoustic_reference(profile):
                 return media
             if os.environ.get("PHOSPHOR_TEST_MODEL_FLOOR") == "prism":
                 # The native audio projection is ready. Keep ASR evidence on
-                # this turn and never block the initial decoder on its worker.
+                # this turn without blocking the initial decoder on its worker.
+                media.transcript_future = future
                 def keep_reference(result):
                     if not cancelled.is_set() and not result.cancelled() and result.exception() is None:
                         if text := result.result():

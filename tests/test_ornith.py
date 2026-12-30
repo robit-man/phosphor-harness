@@ -364,9 +364,11 @@ class OrnithTests(unittest.TestCase):
                         "arguments": json.dumps({"action": "repeat", "text": spoken})}}
                 with patch.object(model, "_chat", return_value={"content": "", "tool_calls": [call]}) as chat:
                     self.assertIsNone(model.complete_direct_acoustic_turn(history, media, [], 1, 256, Event()))
-                prompt = chat.call_args.args[0]
+                self.assertEqual(chat.call_count, 2)
+                prompt = chat.call_args_list[0].args[0]
                 self.assertIn("In your reply, speak for yourself", prompt[0]["content"])
                 self.assertIn("person speaking", prompt[-1]["content"][-1]["text"])
+                self.assertEqual(chat.call_args_list[1].args[0][-1]["content"], spoken)
         self.assertEqual(media.reference_transcript, spoken)
         self.assertIsNone(media.speculative_response)
 
