@@ -74,8 +74,10 @@ def editor(atspi, *, active=None):
 
 def inspect(atspi, selection):
     window, node, text, focused = editor(atspi)
-    count = text.get_character_count()
-    content = text.get_text(0, min(count, MAX_TEXT))
+    # The proxy also exposes deprecated Accessible methods with the same names.
+    text_interface = atspi.Text
+    count = text_interface.get_character_count(text)
+    content = text_interface.get_text(text, 0, min(count, MAX_TEXT))
     result = {"window": window.get_name(), "role": node.get_role_name(), "focused": focused,
               "text": content, "truncated": count > MAX_TEXT}
     if selection is None:
@@ -90,8 +92,11 @@ def inspect(atspi, selection):
         if component is None or not component.grab_focus():
             raise RuntimeError("The accessibility service could not focus the editable field.")
     end = start + len(selection)
-    changed = text.set_selection(0, start, end) if text.get_n_selections() else text.add_selection(start, end)
-    selected = text.get_selection(0) if changed else None
+    if text_interface.get_n_selections(text):
+        changed = text_interface.set_selection(text, 0, start, end)
+    else:
+        changed = text_interface.add_selection(text, start, end)
+    selected = text_interface.get_selection(text, 0) if changed else None
     if selected is None or selected.start_offset != start or selected.end_offset != end:
         raise RuntimeError("The editor did not confirm the requested selection.")
     return {"window": window.get_name(), "focused": True, "selected_text": selection, "start": start, "end": end}

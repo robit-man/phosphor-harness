@@ -32,18 +32,28 @@ def test_window_quadrant_is_verified_on_the_windows_monitor(monkeypatch):
 
 
 def test_exact_editor_selection_is_verified(monkeypatch):
-    text = Mock()
+    accessible = Mock()
+    accessible.get_text.side_effect = TypeError("The accessible method takes no offsets")
+    text_interface = Mock()
+    atspi = SimpleNamespace(Text=text_interface)
     content = "One: queued\nTwo: queued"
-    text.get_character_count.return_value = len(content)
-    text.get_text.return_value = content
-    text.get_n_selections.return_value = 0
-    text.get_selection.return_value = SimpleNamespace(start_offset=0, end_offset=11)
-    monkeypatch.setattr(focused_text, "editor", lambda _: (Mock(get_name=lambda: "Editor"), Mock(), text, True))
+    text_interface.get_character_count.return_value = len(content)
+    text_interface.get_text.return_value = content
+    text_interface.get_n_selections.return_value = 0
+    text_interface.get_selection.return_value = SimpleNamespace(start_offset=0, end_offset=11)
+    monkeypatch.setattr(focused_text, "editor", lambda _: (Mock(get_name=lambda: "Editor"), Mock(), accessible, True))
+    assert focused_text.inspect(atspi, None)["text"] == content
     with pytest.raises(RuntimeError, match="exact passage"):
-        focused_text.inspect(None, "queued")
-    text.add_selection.assert_not_called()
-    assert focused_text.inspect(None, "One: queued")["end"] == 11
-    text.add_selection.assert_called_once_with(0, 11)
+        focused_text.inspect(atspi, "queued")
+    text_interface.add_selection.assert_not_called()
+    assert focused_text.inspect(atspi, "One: queued")["end"] == 11
+    text_interface.add_selection.assert_called_once_with(accessible, 0, 11)
+    text_interface.set_selection.assert_not_called()
+
+    text_interface.get_n_selections.return_value = 1
+    assert focused_text.inspect(atspi, "One: queued")["end"] == 11
+    text_interface.set_selection.assert_called_once_with(accessible, 0, 0, 11)
+    accessible.get_text.assert_not_called()
 
 
 def test_workspace_copy_and_checksum_use_verified_file_bytes(tmp_path):
