@@ -40,7 +40,9 @@ def delegation_tool(groups):
                         "Speak a brief acknowledgment first. Give the goal and select the most relevant family."),
         "parameters": {"type": "object", "properties": {
             "task": {"type": "string", "minLength": 1, "maxLength": 1024},
-            "family": {"type": "string", "enum": [*sorted(groups), "uncertain"]},
+            "family": {"type": "string", "enum": [*sorted(groups), "uncertain"],
+                       "description": "Use desktop for an installed app, named browser, or current window. "
+                                      "Use web for page lookup and the managed Chromium tab."},
         }, "required": ["task", "family"], "additionalProperties": False},
     }}
 

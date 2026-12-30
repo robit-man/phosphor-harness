@@ -27,6 +27,49 @@ def completion(*, content=None, calls=None, finish="stop"):
 
 @unittest.skipIf(OrnithBackplane is None, "requires the pinned Fine-Tuning Suite source")
 class OrnithTests(unittest.TestCase):
+    def test_live_opening_offers_compact_native_application_controls(self):
+        from unittest.mock import PropertyMock, patch
+        from sophon_harness.desktop_controls import DESKTOP_CONTROL_TOOL
+
+        with OrnithBackplane("http://127.0.0.1", "ornith") as model, patch.object(
+                OrnithBackplane, "live_delegation", new_callable=PropertyMock, return_value=True):
+            menu = model._speculative_tools([DESKTOP_CONTROL_TOOL], [], 0)
+        desktop = next(tool["function"] for tool in menu if tool["function"]["name"] == "desktop_controls")
+        fields = desktop["parameters"]["properties"]
+        self.assertEqual(set(fields), {"acknowledgment", "action", "application", "url", "window"})
+        self.assertEqual(set(fields["action"]["enum"]), {"application_status", "application_open", "window_status", "window_focus"})
+        self.assertIn("acknowledgment", desktop["parameters"]["required"])
+
+    def test_live_desktop_continuation_observes_the_model_screenshot(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from PIL import Image
+        from sophon_harness.computer import COMPUTER_TOOL
+        from sophon_harness.desktop_controls import DESKTOP_CONTROL_TOOL
+        from sophon_harness.ornith import _SCREEN_OBSERVATION
+
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"PHOSPHOR_SCREENSHOT_DIR": directory}):
+            shot = Path(directory) / "fixture.png"
+            Image.new("RGB", (16, 16), "white").save(shot)
+            history = [
+                {"role": "system", "content": "Use tools for observed effects."},
+                {"role": "user", "content": "Read the open application."},
+                {"role": "tool", "name": "computer", "tool_call_id": "screen", "content": json.dumps({
+                    "status": "ok", "data": {"screenshot": {"path": str(shot)}},
+                })},
+            ]
+            media = AudioTurn(b"")
+            media.user_text = "Read the open application."
+            with OrnithBackplane("http://127.0.0.1", "ornith") as model, patch.object(
+                    model, "_chat", return_value={"content": "I checked the window."}) as chat:
+                model._continue_live_task(history, media, [DESKTOP_CONTROL_TOOL, COMPUTER_TOOL], 1, 128, Event())
+            prompt = chat.call_args.args[0]
+            screen = next(row for row in prompt if row.get(_SCREEN_OBSERVATION))
+            self.assertEqual(screen["content"][1]["type"], "image_url")
+            self.assertEqual({tool["function"]["name"] for tool in chat.call_args.kwargs["tools"]},
+                             {"desktop_controls", "computer"})
+
     def test_reference_recognition_runs_during_native_acoustic_inference(self):
         from types import SimpleNamespace
         from unittest.mock import patch

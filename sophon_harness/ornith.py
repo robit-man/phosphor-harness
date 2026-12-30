@@ -53,8 +53,9 @@ from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
 # Keep the initial native prompt stable across drafts. The model can use a
 # small read directly or select a family for more specialized work.
-LIVE_READ_TOOLS = {"get_current_time", "get_system_snapshot", "get_user_location",
-                   "web_search", "safe_math_eval", "tool_search"}
+LIVE_OPENING_TOOLS = {"get_current_time", "get_system_snapshot", "get_user_location",
+                      "web_search", "safe_math_eval", "tool_search", "desktop_controls", "shell", "delegate"}
+DESKTOP_OPENING_ACTIONS = {"application_status", "application_open", "window_status", "window_focus"}
 
 FAILURE_INSTRUCTIONS = (
     "Use the tool receipt to diagnose failure. For correct_arguments, fix the evidenced problem. "
@@ -1593,6 +1594,9 @@ class OrnithBackplane:
         current_instruction = DIRECT_AUDIO_RESPONSE_INSTRUCTION
         if version == "native" and self.direct_acoustic_streaming:
             instruction += "\n\n" + LIVE_SPEAKER_GUIDANCE
+            instruction += (" For an installed app or a named browser, use the desktop capabilities. "
+                            "Use desktop_controls to select the actual app and computer to observe and act in the window. "
+                            "Use the managed Chromium tab or web lookup for general web work.")
             current_instruction = LIVE_AUDIO_INSTRUCTION
         user_content = [{"type": "text", "text": current_instruction}]
         if pcm is not None:
@@ -1612,12 +1616,24 @@ class OrnithBackplane:
             native_tools = []
             for tool in tools:
                 function = tool["function"]
-                if function["name"] not in {"shell", "delegate"} | LIVE_READ_TOOLS:
+                if function["name"] not in LIVE_OPENING_TOOLS:
                     continue
                 parameters = function["parameters"]
                 opening = {"type": "string", "minLength": 1, "maxLength": 160,
                            "description": "Brief spoken intention before this call. No result yet."}
-                properties = {"acknowledgment": opening, **parameters.get("properties", {})}
+                properties = parameters.get("properties", {})
+                if function["name"] == "desktop_controls":
+                    actions = [action for action in properties["action"]["enum"] if action in DESKTOP_OPENING_ACTIONS]
+                    if not actions:
+                        continue
+                    properties = {key: value for key, value in properties.items()
+                                  if key in {"application", "url", "window"}}
+                    properties["action"] = {"type": "string", "enum": actions}
+                    function = {**function, "description": (
+                        "Find and open the requested installed app, including a browser, with application_status "
+                        "and application_open. Pass an observed URL when needed. Check its actual window with window_status."
+                    )}
+                properties = {"acknowledgment": opening, **properties}
                 native_tools.append({**tool, "function": {**function, "parameters": {
                     **parameters, "properties": properties,
                     "required": ["acknowledgment", *parameters.get("required", ())],
@@ -2011,7 +2027,7 @@ class OrnithBackplane:
     def _opening_prefix(call):
         """Privately prepare only a complete model-written opening, never command text."""
         function = call["function"]
-        if function["name"] not in {"delegate", "shell"} | LIVE_READ_TOOLS:
+        if function["name"] not in LIVE_OPENING_TOOLS:
             return ""
         raw = function["arguments"].lstrip()
         if not raw.startswith("{"):
@@ -2699,14 +2715,17 @@ class OrnithBackplane:
         """Carry the original request, actual native calls and their receipts across rounds."""
         recent = recent_tool_names(messages)
         work = current_turn(messages, audio_index)
+        core = ("shell", "tool_search")
+        if any(name in {"desktop_controls", "computer", "native_ui", "gui_interact"} for name in recent):
+            core += ("desktop_controls", "computer")
         selected = active_tools(tools, messages, audio_index, explicitly_requested=recent,
-                                initial_core=("shell", "tool_search"))
+                                initial_core=core)
         if not recent:
             selected = active_tools(tools, messages, audio_index)
         heard = media.user_text or media.reference_transcript
         prompt = self._speculative_prompt(messages, audio_index, "native", None if heard else media.admission_pcm or None)
         if heard:
-            prompt[-1]["content"] = "Caller: " + heard
+            prompt[-1]["content"] = "User: " + heard
         for row in work:
             item = dict(row)
             if item.get("tool_calls"):
@@ -2717,15 +2736,23 @@ class OrnithBackplane:
             if item.get("name") == "shell":
                 item["content"] = _shell_context(item["content"])
             prompt.append(item)
+        if screen := newest_screenshot(messages, audio_index):
+            prompt.append({"role": "user", _SCREEN_OBSERVATION: True, "content": [
+                {"type": "text", "text": "Current desktop after your last action. Verify the intended app before sending "
+                 "input. Use exact visible labels or points in this screen image with space screen."},
+                image_part(screen[1]),
+            ]})
         if media.camera_frame:
             prompt.append({"role": "user", _SCREEN_OBSERVATION: True, "content": [media.camera_frame]})
             media.camera_frame = None
-        prompt = _system_instruction(prompt, (
+        workflows, _ = workflow_context(work, selected, set(recent))
+        prompt = _system_instruction(prompt, " ".join((
             "A delegate or discovery receipt only selects interfaces. "
             "Use the selected tools to complete the task. Continue from actual results, correct errors, "
             "and speak the supported answer as soon as the request is satisfied. Use tool_search for "
-            "additional capabilities. Avoid repeating earlier calls or spoken words."
-        ))
+            "additional capabilities. Avoid repeating earlier calls or spoken words.",
+            *(workflow.guidance for workflow in workflows),
+        )))
         if cancelled.is_set():
             return None
         message = self._chat(prompt, tools=selected, tool_choice="auto", max_tokens=max(768, max_new_tokens),
