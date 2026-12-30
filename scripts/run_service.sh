@@ -418,7 +418,7 @@ voice_pid=${pids[-1]}
 watch_placement=no
 if [[ "$placement" == gpu* ]] && ((context < 65536)); then
     watch_placement=yes
-elif [[ "$placement" == hybrid-* && ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor &&
+elif [[ ( "$placement" == hybrid-* || "$placement" == cpu-mmap ) && ${PHOSPHOR_TEST_MODEL_FLOOR:-} == phosphor &&
         ${PHOSPHOR_CONTEXT_GROWING:-0} != 1 && ${PHOSPHOR_MEMORY_RECOVERY:-0} != 1 ]]; then
     # Allow one idle retry. A failed retry must not cycle the listener.
     watch_placement=yes

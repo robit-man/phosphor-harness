@@ -323,10 +323,10 @@ def resident_anonymous_bytes(pid):
 
 def watch_context_growth(meminfo, supervisor, state, growth_file, context, model, placement,
                          *, backplane_pid=None, slots=1):
-    # A split placement may recover to the same window on CUDA. Do not
+    # A fallback placement may recover to the same window on CUDA. Do not
     # count its file mappings twice or grow its context at the same time.
-    restoring = placement.startswith("hybrid-")
-    if placement == "cpu-mmap" or (restoring and (not backplane_pid or not model.mapped_input_bytes)):
+    restoring = placement == "cpu-mmap" or placement.startswith("hybrid-")
+    if restoring and (not backplane_pid or not model.mapped_input_bytes):
         return
     target = context * slots if restoring else next_context_tier(context, model.training_context)
     stable_since = None
@@ -529,8 +529,10 @@ def prefer_resident_plan(meminfo, host_free, model, plans):
         time.sleep(1)
         available = available_host_bytes(meminfo)
         if available >= required:
-            return jetson_plans(available, model, prefer_mapped=True)
-    return plans
+            break
+    # Use the last sample even when mapped CUDA is still out of reach. A
+    # split plan sized before the wait may already exceed available memory.
+    return jetson_plans(available, model, prefer_mapped=True)
 
 
 def neural_sleep_seconds(host_free, model, tokens, placement):
