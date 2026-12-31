@@ -210,6 +210,39 @@ def test_live_first_sentence_can_stream_while_tool_openings_wait_for_validation(
         assert turn.text == answer and prepared == [first] and approved == [True]
 
 
+def test_native_preview_prepares_speech_without_starting_independent_recognition(monkeypatch):
+    from training_suite.sophon_runtime import ACOUSTIC_PREVIEW
+
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE", "native")
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION", "stream-private-evidence")
+    first = "That sounds like a good afternoon."
+    prepared = []
+
+    def recognize(*_):
+        pytest.fail("Only the final acoustic span starts independent recognition")
+
+    def generate(_prompt, *, content_callback, **_options):
+        content_callback(first + " ")
+        return {"content": first, "tool_calls": []}
+
+    reference = SimpleNamespace(recognize=recognize, close=lambda: None)
+    preview = ACOUSTIC_PREVIEW.set((object(), True))
+    try:
+        with OrnithBackplane("http://127.0.0.1", "phosphor", reference=reference) as model:
+            model.live_system_message = "Speak directly."
+            monkeypatch.setattr(model, "_chat", generate)
+            history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+            media = AudioTurn(bytes(3200))
+            turn = model.complete_direct_acoustic_turn(
+                history, media, [], 1, 160, Event(), on_speech_prefix=prepared.append,
+                on_speech_approved=lambda: pytest.fail("A preview must not approve public speech"),
+            )
+    finally:
+        ACOUSTIC_PREVIEW.reset(preview)
+    assert turn is None and media.reference_recognition is None
+    assert prepared == [first]
+
+
 @pytest.mark.parametrize("heard", ["", "Tell me about the river."])
 def test_hardware_echo_needs_acoustic_evidence_after_empty_recognition(monkeypatch, heard):
     from sophon_harness.ornith import NoIntelligibleSpeech

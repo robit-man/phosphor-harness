@@ -180,8 +180,8 @@ def install_acoustic_reference(profile):
         reference = AcousticReference(model, os.environ.get("PHOSPHOR_PRISM_REFERENCE_PYTHON", "/usr/bin/python3"), language)
         if not reference.start():
             print("Prism: CPU acoustic reference is not ready; will retry on later turns.", file=sys.stderr, flush=True)
-    # One recognizer owns the CPU worker. Queue a replacement turn behind a
-    # cancelled preview instead of dropping its words on lock contention.
+    # One recognizer owns the CPU worker. Queue replacement committed spans
+    # so an interrupted recognition cannot drop the next turn's evidence.
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prism-acoustic-reference") if reference else None
     original_load = sophon_native_server.load_acoustic_stack
 
@@ -189,8 +189,12 @@ def install_acoustic_reference(profile):
         backplane, embed, metadata = original_load(*args, **kwargs)
 
         def embed_with_reference(pcm, cancelled):
+            from training_suite.sophon_runtime import ACOUSTIC_PREVIEW
+
             started = time.monotonic()
-            future = executor.submit(reference.recognize, pcm, cancelled) if executor is not None else None
+            _, preparing = ACOUSTIC_PREVIEW.get()
+            future = (executor.submit(reference.recognize, pcm, cancelled)
+                      if executor is not None and not preparing else None)
             media = embed(pcm, cancelled)
             if media is None or cancelled.is_set():
                 if future is not None:

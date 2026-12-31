@@ -1914,12 +1914,16 @@ class OrnithBackplane:
         single_source = self.live_delegation and os.environ.get(
             "PHOSPHOR_SPECULATIVE_REPLY_ADMISSION"
         ) == "stream-private-evidence"
+        from training_suite.sophon_runtime import ACOUSTIC_PREVIEW
+
+        _, preparing = ACOUSTIC_PREVIEW.get()
+        preview_only = single_source and preparing
         parallel_admission = native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
             "stream-admission", "stream-incremental", "stream-private"}
-        # A resumed draft can arrive while the cancelled draft still owns the
-        # recognizer. Queue on its existing worker instead of losing evidence
-        # to the recognizer's non-blocking lock.
-        recognition = self.recognition_worker.submit(self.reference.recognize, _condition_recognition_pcm(pcm), cancelled)
+        # Only the final span can authorize public delivery. Queue recognition
+        # for replacement committed spans on the existing worker.
+        recognition = (None if preview_only else
+                       self.recognition_worker.submit(self.reference.recognize, _condition_recognition_pcm(pcm), cancelled))
         media.reference_recognition = recognition
 
         def record_reference(result):
@@ -1927,7 +1931,8 @@ class OrnithBackplane:
                     and media.reference_transcript is None):
                 media.reference_transcript = result.result()
 
-        recognition.add_done_callback(record_reference)
+        if recognition is not None:
+            recognition.add_done_callback(record_reference)
         admission = None
         executor = None
         if parallel_admission:
@@ -1946,7 +1951,8 @@ class OrnithBackplane:
         approved = False
 
         def evidence_accepts(text):
-            if not recognition.done() or admission is not None and (not admission.done() or admission.result() != "reply"):
+            if (recognition is None or not recognition.done()
+                    or admission is not None and (not admission.done() or admission.result() != "reply")):
                 return False
             reference = media.reference_transcript or recognition.result()
             return bool(reference and not copied_caller_reply(text, reference)
@@ -2033,7 +2039,7 @@ class OrnithBackplane:
                                  chat_template_kwargs={"enable_thinking": False},
                                  content_callback=prepare_prefix if on_speech_prefix is not None and version != "1" else None,
                                  **options)
-            if cancelled.is_set():
+            if cancelled.is_set() or preview_only:
                 return
             if single_source and not await_recognition():
                 return
