@@ -378,6 +378,76 @@ def test_addressee_evidence_requires_a_grounded_quote_and_established_side_excha
                                        room_context=True)
 
 
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+def test_short_answer_to_new_request_is_retried_before_speech(retry_succeeds):
+    from types import SimpleNamespace
+    from training_suite.models.native_turn import NativeAssistantTurn
+    from training_suite.sophon_runtime import NativeSpeechFrame, NativeTurnRuntime
+
+    earlier = "It does."
+    question = "Does the museum open on Sundays?"
+    heard = "What makes a rainbow?"
+    reply = "Sunlight refracts through water droplets."
+    reviewed = []
+    spoken = []
+
+    class Backplane:
+        live_public_delivery_review = True
+        direct_acoustic_streaming = True
+
+        def complete_direct_acoustic_turn(self, *_args, **_options):
+            return NativeAssistantTurn(earlier, ())
+
+        def review_live_address(self, _messages, **_options):
+            return "addressed"
+
+        def review_live_delivery(self, messages, **_options):
+            import json
+
+            reviewed.append(json.loads(messages[-1]["content"])["proposed_speech"])
+            return "speak"
+
+        def complete_turn(self, messages, *, media, **_options):
+            assert media is None
+            assert messages[-1] == {"role": "user", "content": heard}
+            return NativeAssistantTurn(reply if retry_succeeds else earlier, ())
+
+    class Speech:
+        def frames(self, text, _language, *, cancelled):
+            spoken.append(text)
+            yield bytes((1, 0))
+
+        def continuing_frames(self, *_args, **_kwargs):
+            pytest.fail("The short draft must stay private")
+
+    history = [{"role": "user", "content": question},
+               {"role": "assistant", "content": earlier},
+               {"role": "user", "content": ""}]
+    runtime = NativeTurnRuntime(Backplane(), Speech())
+    events = list(runtime.run_committed_turn(
+        history, media=SimpleNamespace(transcript_evidence=heard), conversation_disposition=True,
+    ))
+    if retry_succeeds:
+        assert events == [NativeAssistantTurn(reply, ()), NativeSpeechFrame(bytes((1, 0)))]
+        assert reviewed == spoken == [reply]
+    else:
+        assert events == []
+        assert reviewed == spoken == []
+
+
+def test_short_repeat_recognition_preserves_same_questions_and_single_word_acknowledgments():
+    from training_suite.sophon_public_delivery import copied_live_speech
+
+    question = "Does the museum open on Sundays?"
+    history = [{"role": "user", "content": question},
+               {"role": "assistant", "content": "It does."}]
+    assert not copied_live_speech(history, 2, question, "It does.")
+    assert copied_live_speech(history, 2, "What makes a rainbow?", "it does")
+    assert not copied_live_speech(history, 2, "What makes a rainbow?", "It does not.")
+    history[-1] = {"role": "assistant", "content": "Yes."}
+    assert not copied_live_speech(history, 2, "Is it free?", "Yes.")
+
+
 def test_repeated_passage_detection_is_language_content_independent():
     from sophon_harness.conversation_recovery import repeated_reply_span
 

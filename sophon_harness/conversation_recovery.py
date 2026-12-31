@@ -80,7 +80,7 @@ def copied_previous_reply(reply, previous):
     draft = _words(reply)
     earlier = _words(previous)
     if len(draft) < 4 or len(earlier) < 4:
-        return False
+        return len(draft) >= 2 and draft == earlier
     return SequenceMatcher(None, earlier, draft, autojunk=False).ratio() >= 0.88
 
 
