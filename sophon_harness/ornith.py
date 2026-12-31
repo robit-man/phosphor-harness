@@ -1871,23 +1871,32 @@ class OrnithBackplane:
             media.speculative_response = media.speculative_native_turn = None
         return turn
 
-    def complete_live_text(self, history, reference, tools, audio_index, max_new_tokens, cancelled):
+    def complete_admitted_live_text(self, history, reference, tools, audio_index, max_new_tokens, cancelled):
+        """Recover an addressed turn without asking the model to decide the addressee again."""
+        return self.complete_live_text(history, reference, tools, audio_index, max_new_tokens, cancelled,
+                                       admitted=True)
+
+    def complete_live_text(self, history, reference, tools, audio_index, max_new_tokens, cancelled, *, admitted=False):
         menu = self._speculative_tools(tools, history, audio_index)
         prompt = self._speculative_prompt(history, audio_index, "native")
         prompt[-1]["content"] = reference
+        if admitted:
+            menu = [item for item in menu if item["function"]["name"] != CONTROL_NAME]
         prompt = _system_instruction(prompt, (
             "The latest user message contains the person's words. Give your own direct answer about the subject asked "
             "about. One sentence is enough for a brief question. For an actual task, use available tools and a brief "
-            "acknowledgment. Use conversation disposition for speech addressed elsewhere or an explicit request to repeat."
+            "acknowledgment. " + ("The latest speaker addressed you. Give a relevant answer or ask for clarification."
+                                 if admitted else "Use conversation disposition for speech addressed elsewhere or an explicit request to repeat.")
         ))
         try:
             message = self._chat(prompt, tools=menu, tool_choice="auto", max_tokens=max_new_tokens,
-                                 chat_template_kwargs={"enable_thinking": False}, timing_stage="native_opening_retry")
+                                 chat_template_kwargs={"enable_thinking": False}, timing_stage="native_opening_retry",
+                                 review_timeout=5 if admitted else None)
             if cancelled.is_set():
                 return None
             turn = validate_visible_turn(self._decode(message, menu))
             if any(call.name == CONTROL_NAME for call in turn.calls):
-                if len(turn.calls) != 1:
+                if admitted or len(turn.calls) != 1:
                     return None
                 control = next(item for item in menu if item["function"]["name"] == CONTROL_NAME)
                 Draft202012Validator(control["function"]["parameters"]).validate(turn.calls[0].arguments)

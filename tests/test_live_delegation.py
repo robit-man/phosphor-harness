@@ -323,6 +323,28 @@ def test_unusable_native_proposal_retries_with_the_same_tools_and_recognition(mo
     assert turn.calls[0].name == "get_current_time" and turn.calls[0].arguments == {}
 
 
+def test_admitted_recovery_uses_the_single_recognized_turn_and_normal_tools(monkeypatch):
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE", "native")
+    monkeypatch.setenv("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION", "stream-private-evidence")
+    monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
+    heard = "Is the local clock available?"
+    requests = []
+
+    def model(request):
+        requests.append(json.loads(request.content))
+        return response("I will check the clock.", "get_current_time")
+
+    with OrnithBackplane("http://127.0.0.1", "phosphor", transport=httpx.MockTransport(model)) as backplane:
+        backplane.live_system_message = "Speak directly."
+        history = [{"role": "system", "content": "Speak directly."}, {"role": "user", "content": ""}]
+        turn = backplane.complete_admitted_live_text(history, heard, [schema("get_current_time")], 1, 160, Event())
+    assert len(requests) == 1
+    assert requests[0]["messages"][-1] == {"role": "user", "content": heard}
+    assert [item["function"]["name"] for item in requests[0]["tools"]] == ["get_current_time"]
+    assert not requests[0]["cache_prompt"]
+    assert turn.calls[0].name == "get_current_time"
+
+
 def test_recovery_keeps_compact_talker_without_graph_capture(monkeypatch):
     from sophon_harness import talker
 
