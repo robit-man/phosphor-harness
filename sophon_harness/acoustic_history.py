@@ -19,12 +19,12 @@ def with_recognition_text(content, reference):
     return (content + '\n' + reference).strip()
 
 
-def with_acoustic_history(conversation_type):
+def with_acoustic_history(conversation_type, *, attach_current=True):
     """Extend the pinned native history without replacing its projected audio."""
     class AcousticReferenceConversation(conversation_type):
         def __call__(self, messages, *, media, **options):
             reference = recognition_text(media)
-            if reference:
+            if attach_current and reference:
                 *history, user = messages
                 content = with_recognition_text(user['content'], reference)
                 messages = [*history, {**user, 'content': content}]

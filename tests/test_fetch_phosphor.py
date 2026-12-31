@@ -167,6 +167,33 @@ def test_legacy_install_downloads_only_the_missing_speech_base(existing_bundle, 
     assert (unchanged.stat().st_ino, voice.stat().st_ino) == (backplane_inode, voice_inode)
 
 
+@pytest.mark.parametrize("repo", [fetch_phosphor.REPO, fetch_phosphor.SPEECH_BASE_REPO])
+def test_public_speech_readouts_are_installed_as_one_verified_revision(tmp_path, repo):
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    assert fetch_phosphor.managed_public_speech(weights, repo) is None
+    prefix = f"voice-components/{repo.rsplit('/', 1)[1]}"
+    state = {}
+    for name in fetch_phosphor.PUBLIC_SPEECH_FILES:
+        path = weights / prefix / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode())
+        digest = content_hash(name.encode())
+        state[f"{prefix}/{name}"] = {"repo": repo, "revision": "a" * 40, "filename": name,
+                                    "algorithm": "sha256", "digest": digest, "manifest_sha256": digest}
+    fetch_phosphor.write_state(weights / fetch_phosphor.MANAGED, state)
+    assert fetch_phosphor.managed_public_speech(weights, repo) == weights / prefix / "speech/public-speech"
+    state[f"{prefix}/{name}"]["revision"] = "b" * 40
+    fetch_phosphor.write_state(weights / fetch_phosphor.MANAGED, state)
+    with pytest.raises(ValueError, match="one Hub revision"):
+        fetch_phosphor.managed_public_speech(weights, repo)
+    state[f"{prefix}/{name}"]["revision"] = "a" * 40
+    fetch_phosphor.write_state(weights / fetch_phosphor.MANAGED, state)
+    path.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Invalid managed public speech"):
+        fetch_phosphor.managed_public_speech(weights, repo)
+
+
 def test_checkpoint_and_prism_voice_updates_have_separate_verified_paths(existing_bundle, monkeypatch):
     weights, voice, backplane, expected = existing_bundle
     voice_name = voice.relative_to(weights).as_posix()

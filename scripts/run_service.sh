@@ -27,6 +27,13 @@ if [[ "$weights" == "$root/weights" && -f "$weights/.hub-components.json" ]]; th
         if [[ "$selected" == phosphor ]]; then
             export PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE=native PHOSPHOR_SPECULATIVE_REPLY_ADMISSION=stream-private-evidence
             export PHOSPHOR_TEST_THINKER_SLOTS=2
+            speech_models=$("$tools_python" "$code/scripts/fetch_phosphor.py" "$weights" --public-speech phosphor)
+            if [[ -n "$speech_models" ]]; then
+                export PHOSPHOR_ADDRESSEE_MODEL_DIR="$speech_models/address"
+                export PHOSPHOR_ADDRESSEE_CHECK_DIR="$speech_models/check"
+                export PHOSPHOR_ADDRESSEE_DELIVERY_DIR="$speech_models/delivery"
+                export PHOSPHOR_QUOTATION_MODEL_DIR="$speech_models/quotation"
+            fi
         fi
         printf 'Phosphor native duplex graft active for %s\n' "$selected"
     fi

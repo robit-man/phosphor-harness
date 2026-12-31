@@ -40,6 +40,25 @@ def test_reference_retained_alongside_raw_audio_with_interrupted_note():
     assert '_phosphor_recognition_reference' not in prior
 
 
+def test_native_draft_uses_current_audio_once_even_when_recognition_finishes_early():
+    histories = []
+
+    def run(messages, **options):
+        histories.append(messages)
+        yield NativeAssistantTurn("I remember that.", ())
+
+    conversation = with_acoustic_history(PhosphorConversation, attach_current=False)(run)
+    messages = [{"role": "system", "content": "Talk naturally."}, {"role": "user", "content": ""}]
+    media = SimpleNamespace(embeddings=torch.ones(1, 2, 3), attention_mask=torch.ones(1, 2, dtype=torch.bool),
+                            transcript_evidence="This is the first turn.")
+    list(conversation(messages, media=media, cancelled=Event()))
+    media.transcript_evidence = "This is the second turn."
+    list(conversation(messages, media=media, cancelled=Event()))
+    assert histories[0][-1]["content"] == histories[1][-1]["content"] == ""
+    assert histories[1][1]["content"] == "This is the first turn."
+    assert "_projected_audio" in histories[1][1]
+
+
 def test_progress_marks_only_repeated_identical_observations():
     import json
     from sophon_harness.tool_workflows import receipt_progress

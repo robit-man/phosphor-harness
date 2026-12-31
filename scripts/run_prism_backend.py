@@ -33,9 +33,9 @@ def apply_managed_graft(profile_path, profile, native_args):
     if not (root / "state/managed-prism-backend.json").is_file():
         return
     if __package__:
-        from .fetch_phosphor import PRISM_PREFIX, SPEECH_BASE_REPO, file_digest, managed_graft
+        from .fetch_phosphor import PRISM_PREFIX, SPEECH_BASE_REPO, file_digest, managed_graft, managed_public_speech
     else:
-        from fetch_phosphor import PRISM_PREFIX, SPEECH_BASE_REPO, file_digest, managed_graft
+        from fetch_phosphor import PRISM_PREFIX, SPEECH_BASE_REPO, file_digest, managed_graft, managed_public_speech
 
     weights = root / "weights"
     graft = managed_graft(weights, SPEECH_BASE_REPO)
@@ -66,6 +66,12 @@ def apply_managed_graft(profile_path, profile, native_args):
                       int8_expert_layers=list(range(29, 40)), fused_int8_decode=True, fused_int8_prefill=True,
                       fused_bf16_decode=True, fused_bf16_prefill=True, reference_recurrent_kernels=True)
     os.environ.update(PHOSPHOR_TEST_MODEL_FLOOR="prism", PHOSPHOR_NATIVE_DUPLEX_TIMING="1")
+    speech_models = managed_public_speech(weights, SPEECH_BASE_REPO)
+    if speech_models is not None:
+        os.environ.update(PHOSPHOR_ADDRESSEE_MODEL_DIR=str(speech_models / "address"),
+                          PHOSPHOR_ADDRESSEE_CHECK_DIR=str(speech_models / "check"),
+                          PHOSPHOR_ADDRESSEE_DELIVERY_DIR=str(speech_models / "delivery"),
+                          PHOSPHOR_QUOTATION_MODEL_DIR=str(speech_models / "quotation"))
     print("Prism native duplex graft", graft["files"][adapter], flush=True)
     return True
 
@@ -364,7 +370,10 @@ def install_compact_voice_context(profile=None):
     sophon_harness_session.phosphor_round_prompt = partial(compact_round_prompt, personality_root=root,
                                                            affect_available=bool((profile or {}).get("speech_affect")),
                                                            stable_native_prefix=bool((profile or {}).get("qwen4", {}).get("stable_native_prefix")))
-    sophon_harness_session.PhosphorConversation = with_acoustic_history(sophon_harness_session.PhosphorConversation)
+    native_stream = bool((profile or {}).get("qwen4", {}).get("native_direct_stream"))
+    sophon_harness_session.PhosphorConversation = with_acoustic_history(
+        sophon_harness_session.PhosphorConversation, attach_current=not native_stream,
+    )
 
 
 def main():

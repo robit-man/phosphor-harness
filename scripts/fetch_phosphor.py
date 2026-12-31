@@ -20,6 +20,10 @@ RESTART_PENDING = ".restart-pending"
 PRISM_RESTART_PENDING = ".prism-restart-pending"
 VOICE_COMPONENTS = "voice-components"
 GRAFT = "duplex-graft.json"
+PUBLIC_SPEECH = "speech/public-speech"
+PUBLIC_SPEECH_MODELS = ("address", "check", "delivery", "quotation")
+PUBLIC_SPEECH_FILES = tuple(f"{PUBLIC_SPEECH}/{model}/{name}" for model in PUBLIC_SPEECH_MODELS
+                            for name in ("addressee.json", "model.onnx", "tokenizer.json"))
 PRISM_PREFIX = VOICE_COMPONENTS + "/Phosphor-Prism/"
 GRAFT_PATHS = {
     REPO: ("backplane/mmproj-bf16.gguf",),
@@ -119,6 +123,10 @@ def published_checkpoints(repo, revision, siblings):
         if files.get(name, {}).get("sha256") != entry["sha256"]:
             raise ValueError(f"Phosphor voice component inventory disagrees for {repo}/{name}.")
         names.add(name)
+        if name == f"{PUBLIC_SPEECH}/address/addressee.json":
+            if not set(PUBLIC_SPEECH_FILES) <= files.keys():
+                raise ValueError(f"Incomplete public speech bundle: {repo}")
+            names.update(PUBLIC_SPEECH_FILES)
         if name.startswith("speech/checkpoints/") and name.endswith("/checkpoint.json"):
             prefix = name.removesuffix("checkpoint.json")
             names.update(other for other in files if other.startswith(prefix) and speech_file(other))
@@ -270,7 +278,9 @@ def refresh(directory, expected):
             prism_changed = any(name.startswith(prism_prefix) and
                                 not name.startswith(prism_prefix + "checkpoints/") for name in changed)
             replace_components(directory, staging, changed,
-                               remember_restart=any(name in expected or name == GRAFT for name in changed),
+                               remember_restart=any(name in expected or name == GRAFT
+                                                    or name.startswith(f"{VOICE_COMPONENTS}/Phosphor/{PUBLIC_SPEECH}/")
+                                                    for name in changed),
                                remember_prism_restart=prism_changed or bool(prism_graft.intersection(changed)))
     write_state(directory / MANAGED, {
         name: {**item, "fingerprint": fingerprint(directory / name)} for name, item in published.items()
@@ -363,6 +373,28 @@ def managed_graft(directory, repo):
     return graft
 
 
+def managed_public_speech(directory, repo):
+    """Resolve the complete speech readouts from one verified model revision."""
+    state = read_state(directory)
+    prefix = f"{VOICE_COMPONENTS}/{repo.rsplit('/', 1)[1]}/"
+    names = [prefix + name for name in PUBLIC_SPEECH_FILES]
+    if not any(name in state for name in names):
+        return None
+    revisions = set()
+    for name in names:
+        item = state.get(name, {})
+        path = directory / name
+        if (item.get("repo") != repo or item.get("filename") != name.removeprefix(prefix)
+                or not item.get("revision") or not item.get("manifest_sha256")
+                or saved_digest(path, item, item) != item.get("digest")
+                or file_digest(path) != item["manifest_sha256"]):
+            raise ValueError(f"Invalid managed public speech component: {name}")
+        revisions.add(item["revision"])
+    if len(revisions) != 1:
+        raise ValueError("Public speech readouts must share one Hub revision")
+    return directory / prefix / PUBLIC_SPEECH
+
+
 def verify_prism_speech(directory, expected):
     """Resolve the verified active Prism voice replica for a managed local backend."""
     state = read_state(directory)
@@ -395,8 +427,14 @@ def main():
     mode.add_argument("--refresh", action="store_true")
     mode.add_argument("--verify-prism-speech", action="store_true")
     mode.add_argument("--native-graft", choices=("phosphor", "prism"))
+    mode.add_argument("--public-speech", choices=("phosphor", "prism"))
     args = parser.parse_args()
     expected = bundle_files()
+    if args.public_speech:
+        root = managed_public_speech(args.directory, REPO if args.public_speech == "phosphor" else SPEECH_BASE_REPO)
+        if root is not None:
+            print(root)
+        return
     if args.native_graft:
         graft = managed_graft(args.directory, REPO if args.native_graft == "phosphor" else SPEECH_BASE_REPO)
         print("native" if graft else "legacy")
