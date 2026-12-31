@@ -1630,6 +1630,20 @@ class OrnithBackplane:
         return self._review_live_decision(messages, media, heard, cancelled,
                                           PUBLIC_ADDRESS_DECISIONS, "live_public_address_review")
 
+    def extract_live_repetition(self, messages, *, cancelled):
+        if cancelled.is_set():
+            return None
+        schema = {"type": "object", "additionalProperties": False, "properties": {
+            "text": {"type": "string"}
+        }, "required": ["text"]}
+        try:
+            result = self._chat(messages, max_tokens=112, timing_stage="live_repetition",
+                                response_format={"type": "json_schema", "json_schema": {
+                                    "name": "live_repetition", "strict": True, "schema": schema}})
+        except httpx.HTTPError as error:
+            raise RuntimeError("Live repetition review unavailable") from error
+        return _arguments(result.get("content")).get("text")
+
     def _review_live_decision(self, messages, media, heard, cancelled, decisions, stage):
         if cancelled.is_set():
             return None
@@ -1844,12 +1858,21 @@ class OrnithBackplane:
         return NativeAssistantTurn(text, ())
 
     def _retry_live_opening(self, history, media, tools, audio_index, max_new_tokens, cancelled):
+        turn = self.complete_live_text(history, media.reference_transcript, tools, audio_index,
+                                       max_new_tokens, cancelled)
+        if turn is not None and turn.disposition != "ignored":
+            media.user_text = media.reference_transcript
+            media.admission_pcm = media.admission_pcm or media.pcm
+            media.speculative_response = media.speculative_native_turn = None
+        return turn
+
+    def complete_live_text(self, history, reference, tools, audio_index, max_new_tokens, cancelled):
         menu = self._speculative_tools(tools, history, audio_index)
         prompt = self._speculative_prompt(history, audio_index, "native")
-        prompt[-1]["content"] = media.reference_transcript
+        prompt[-1]["content"] = reference
         prompt = _system_instruction(prompt, (
-            "The first proposal could not be delivered. Give your own answer to the latest question, from your "
-            "perspective and about the subject asked about. For an actual task, use the available tools and a brief "
+            "The latest user message contains the person's words. Give your own direct answer about the subject asked "
+            "about. One sentence is enough for a brief question. For an actual task, use available tools and a brief "
             "acknowledgment. Use conversation disposition for speech addressed elsewhere or an explicit request to repeat."
         ))
         try:
@@ -1867,13 +1890,10 @@ class OrnithBackplane:
                 if action["action"] == "ignore":
                     return NativeAssistantTurn("", (), disposition="ignored")
                 return None
-            turn = _spoken_turn(self._unwrap_opening(turn, media.reference_transcript))
-            if not turn.calls and (not turn.text.strip() or copied_caller_reply(turn.text, media.reference_transcript)
-                                   or prefixed_caller_reply(turn.text, media.reference_transcript)):
+            turn = _spoken_turn(self._unwrap_opening(turn, reference))
+            if not turn.calls and (not turn.text.strip() or copied_caller_reply(turn.text, reference)
+                                   or prefixed_caller_reply(turn.text, reference)):
                 return None
-            media.user_text = media.reference_transcript
-            media.admission_pcm = media.admission_pcm or media.pcm
-            media.speculative_response = media.speculative_native_turn = None
             return turn
         except (ValueError, RuntimeError, ValidationError, httpx.HTTPError):
             return None
@@ -1891,6 +1911,9 @@ class OrnithBackplane:
         native = version == "native"
         schema = DIRECT_AUDIO_RESPONSE_SCHEMA if version == "1" else DIRECT_AUDIO_RESPONSE_V2_SCHEMA
         prompt = self._speculative_prompt(history, audio_index, version, pcm)
+        single_source = self.live_delegation and os.environ.get(
+            "PHOSPHOR_SPECULATIVE_REPLY_ADMISSION"
+        ) == "stream-private-evidence"
         parallel_admission = native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
             "stream-admission", "stream-incremental", "stream-private"}
         # A resumed draft can arrive while the cancelled draft still owns the
@@ -1929,6 +1952,22 @@ class OrnithBackplane:
             return bool(reference and not copied_caller_reply(text, reference)
                         and not prefixed_caller_reply(text, reference)
                         and not (self.incremental_acoustic_speech and partial_caller_reply(text, reference)))
+
+        def await_recognition():
+            started = time.monotonic()
+            reference = recognition.result(timeout=8)
+            if self._timing.get() is not None:
+                self._timing.get()(phase="end", stage="independent_recognition", elapsed_s=round(time.monotonic()-started,3),
+                                   character_count=len(reference or ""), thinking_enabled=False)
+            if not reference and not cancelled.is_set() and (media.hardware_reference or self.live_delegation):
+                try:
+                    reference = self._recognize(pcm, retry_empty=True)["speech_transcript"]
+                except NoIntelligibleSpeech:
+                    media.speculative_response = {"decision": "elsewhere", "speech": ""}
+                    return None
+            if not cancelled.is_set():
+                media.reference_transcript = reference
+                return reference
 
         def prepare_prefix(content, *, tool_opening=False):
             nonlocal prefix_sent, published_text, approved
@@ -1975,27 +2014,11 @@ class OrnithBackplane:
                 pass
 
         try:
-            if native and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
+            if native and not single_source and os.environ.get("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION") in {
                     "stream-evidence", "stream-private-evidence", "stream-private"}:
-                start_recognition = time.monotonic()
-                recognized = recognition.result(timeout=8)
-                if self._timing.get() is not None:
-                    self._timing.get()(phase="end", stage="independent_recognition", elapsed_s=round(time.monotonic()-start_recognition,3),
-                                       character_count=len(recognized or ""), thinking_enabled=False)
-                if cancelled.is_set():
+                recognized = await_recognition()
+                if cancelled.is_set() or media.speculative_response is not None:
                     return
-                media.reference_transcript = recognized
-                if not recognized and (media.hardware_reference or self.live_delegation):
-                    # Check the original audio before releasing a reply or
-                    # tool call on a turn without independent words.
-                    try:
-                        recognized = self._recognize(pcm, retry_empty=True)["speech_transcript"]
-                    except NoIntelligibleSpeech:
-                        media.speculative_response = {"decision": "elsewhere", "speech": ""}
-                        return
-                    if cancelled.is_set():
-                        return
-                    media.reference_transcript = recognized
                 # An independent observation can disambiguate lexical content
                 # while the model retains the original acoustic input and tools.
                 if recognized:
@@ -2011,6 +2034,8 @@ class OrnithBackplane:
                                  content_callback=prepare_prefix if on_speech_prefix is not None and version != "1" else None,
                                  **options)
             if cancelled.is_set():
+                return
+            if single_source and not await_recognition():
                 return
             native_turn = None
             schema_issues = []
@@ -2044,7 +2069,7 @@ class OrnithBackplane:
             else:
                 candidate = _arguments(message.get("content"))
                 Draft202012Validator(schema).validate(candidate)
-            if native and os.environ.get("PHOSPHOR_TEST_MODEL_FLOOR") == "phosphor":
+            if single_source or native and os.environ.get("PHOSPHOR_TEST_MODEL_FLOOR") == "phosphor":
                 # The native proposal is complete. Recognition is supporting
                 # evidence for dialogue history and task verification only.
                 reference = media.reference_transcript

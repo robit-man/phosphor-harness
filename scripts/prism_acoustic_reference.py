@@ -144,6 +144,7 @@ def worker(model, language):
 
     recognizer = WhisperModel(str(model), device="cpu", compute_type="int8", cpu_threads=4,
                               local_files_only=True)
+    vocabulary = os.environ.get("PHOSPHOR_ASR_HOTWORDS", "").strip() or None
     print(json.dumps({"ready": True}), flush=True)
     for line in sys.stdin:
         try:
@@ -154,7 +155,8 @@ def worker(model, language):
                 raise ValueError("invalid acoustic input")
             audio = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
             segments, _ = recognizer.transcribe(audio, language=language, beam_size=1,
-                                                vad_filter=False, condition_on_previous_text=False)
+                                                vad_filter=False, condition_on_previous_text=False,
+                                                **({"hotwords": vocabulary} if vocabulary else {}))
             segments = list(segments)
             # Do not promote an uncertain or speech-free hypothesis into evidence.
             words = [segment.text.strip() for segment in segments

@@ -446,7 +446,8 @@ class OrnithTests(unittest.TestCase):
                     with patch.object(model, "_chat") as chat:
                         turn = model.complete_direct_acoustic_turn(history, AudioTurn(pcm), [], 1, 256, Event())
                 recognize.assert_called_once_with(pcm, retry_empty=True)
-                chat.assert_not_called()
+                self.assertEqual(chat.call_count, 1)
+                self.assertEqual([part["type"] for part in chat.call_args.args[0][-1]["content"]], ["input_audio"])
         self.assertEqual(turn.disposition, "ignored")
 
     def test_unconfirmed_repeat_goes_to_conversation_review(self):
@@ -468,7 +469,7 @@ class OrnithTests(unittest.TestCase):
                 self.assertEqual(chat.call_count, 2)
                 prompt = chat.call_args_list[0].args[0]
                 self.assertIn("In your reply, speak for yourself", prompt[0]["content"])
-                self.assertEqual(prompt[-1]["content"][-1]["text"], spoken)
+                self.assertEqual([part["type"] for part in prompt[-1]["content"]], ["input_audio"])
                 self.assertEqual(chat.call_args_list[1].args[0][-1]["content"], spoken)
         self.assertEqual(media.reference_transcript, spoken)
         self.assertIsNone(media.speculative_response)

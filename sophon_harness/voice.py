@@ -384,6 +384,8 @@ class ManagedSpeech(SophonSpeech):
 
 
 def run_voice(args, profile, backplane, embed, metadata):
+    from training_suite.sophon_addressee import configured_addressee
+
     root = getattr(args, "preferences_root", None)
     native = os.environ.get("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE") == "native"
     profile = voice_profile(root, profile, native=native)
@@ -393,7 +395,7 @@ def run_voice(args, profile, backplane, embed, metadata):
               if root is not None else SophonSpeech(profile["speech_worker_url"], voice=profile.get("voice"),
                                                  allow_affect=os.environ.get("PHOSPHOR_AFFECT_AVAILABLE") == "1",
                                                  refresh_on_pcm=True, exclude_consumer_wait=True, max_audio_seconds=None))
-    runtime = NativeTurnRuntime(backplane, speech)
+    runtime = NativeTurnRuntime(backplane, speech, addressee=configured_addressee())
     replay_history = deque(maxlen=6)
     with PortalTools(args.tools_url, args.token_file, tool_timeout_s=profile.get("tool_timeout_s", 20)) as tools:
         log(event="voice_ready", catalog_size=len(tools.definitions), **metadata)

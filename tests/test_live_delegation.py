@@ -142,9 +142,9 @@ def test_empty_reference_checks_native_audio_before_speech(monkeypatch):
     def model(request):
         requests.append(json.loads(request.content))
         if len(requests) == 1:
-            return response("<speech_transcript>We visited the coast.</speech_transcript>"
-                            "<audio_observation>Clear speech.</audio_observation>")
-        return response("That sounds lovely.")
+            return response("That sounds lovely.")
+        return response("<speech_transcript>We visited the coast.</speech_transcript>"
+                        "<audio_observation>Clear speech.</audio_observation>")
 
     with OrnithBackplane("http://127.0.0.1", "phosphor", reference=reference,
                          transport=httpx.MockTransport(model)) as backplane:
@@ -154,9 +154,9 @@ def test_empty_reference_checks_native_audio_before_speech(monkeypatch):
         turn = backplane.complete_direct_acoustic_turn(history, media, [], 1, 160, Event())
     assert turn.text == "That sounds lovely."
     assert len(requests) == 2
-    assert backplane.live_system_message in requests[1]["messages"][0]["content"]
-    assert requests[1]["messages"][-1]["content"][0]["type"] == "input_audio"
-    assert "We visited the coast." in requests[1]["messages"][-1]["content"][-1]["text"]
+    assert backplane.live_system_message in requests[0]["messages"][0]["content"]
+    assert [part["type"] for part in requests[0]["messages"][-1]["content"]] == ["input_audio"]
+    assert media.reference_transcript == "We visited the coast."
 
 
 def test_opening_only_prepares_complete_spoken_text():
@@ -174,18 +174,27 @@ def test_live_first_sentence_can_stream_while_tool_openings_wait_for_validation(
     monkeypatch.setenv("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE", "native")
     monkeypatch.setenv("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION", "stream-private-evidence")
     monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
-    reference = SimpleNamespace(recognize=lambda *_: "What is the weather like?", close=lambda: None)
+    draft_started = Event()
+
+    def recognize(*_):
+        assert draft_started.wait(timeout=2)
+        return "What is the weather like?"
+
+    reference = SimpleNamespace(recognize=recognize, close=lambda: None)
     approved, prepared = [], []
     first = "The clouds have been gathering all morning."
     answer = first + " It may rain later."
 
     def generate(prompt, *, content_callback, **options):
+        assert [part["type"] for part in prompt[-1]["content"]] == ["input_audio"]
         if tool:
             content_callback("I'll check the local forecast.", tool_opening=True)
             assert not approved
+            draft_started.set()
             return response("", "web_search", {"acknowledgment": "I'll check the local forecast."}).json()["choices"][0]["message"]
         content_callback(first + " ")
-        assert approved == [True]
+        assert not approved
+        draft_started.set()
         return {"content": answer, "tool_calls": []}
 
     with OrnithBackplane("http://127.0.0.1", "phosphor", reference=reference) as model:
@@ -198,7 +207,7 @@ def test_live_first_sentence_can_stream_while_tool_openings_wait_for_validation(
     if tool:
         assert turn.calls[0].name == "web_search" and not approved
     else:
-        assert turn.text == answer and prepared == [first]
+        assert turn.text == answer and prepared == [first] and approved == [True]
 
 
 @pytest.mark.parametrize("heard", ["", "Tell me about the river."])
@@ -233,7 +242,7 @@ def test_hardware_echo_needs_acoustic_evidence_after_empty_recognition(monkeypat
         assert len(requests) == 1
         assert media.user_text == heard and turn.text == "It flows toward the coast."
     else:
-        assert not requests and turn.disposition == "ignored" and not turn.calls
+        assert len(requests) == 1 and turn.disposition == "ignored" and not turn.calls and not turn.text
 
 
 def test_unusable_native_proposal_retries_with_the_same_tools_and_recognition(monkeypatch):
