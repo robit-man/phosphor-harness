@@ -210,6 +210,24 @@ def test_live_first_sentence_can_stream_while_tool_openings_wait_for_validation(
         assert turn.text == answer and prepared == [first] and approved == [True]
 
 
+def test_live_public_reviews_have_separate_bounded_uncached_requests(monkeypatch):
+    monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
+    requests = []
+
+    def review(request):
+        payload = json.loads(request.content)
+        requests.append((payload["id_slot"], payload["cache_prompt"], request.extensions["timeout"]["read"]))
+        return response('{"decision":"quiet"}')
+
+    with OrnithBackplane("http://127.0.0.1", "phosphor", transport=httpx.MockTransport(review)) as model:
+        messages = [{"role": "system", "content": "Assess this utterance."},
+                    {"role": "user", "content": "The two people are talking."}]
+        decision = model.review_live_address(messages, media=AudioTurn(bytes(3200)), heard="Room speech",
+                                             cancelled=Event())
+    assert decision == "quiet"
+    assert requests == [(1, False, 5)]
+
+
 def test_native_preview_prepares_speech_without_starting_independent_recognition(monkeypatch):
     from training_suite.sophon_runtime import ACOUSTIC_PREVIEW
 

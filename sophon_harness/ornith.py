@@ -850,7 +850,7 @@ class OrnithBackplane:
             return None
 
     def _chat(self, messages, *, max_tokens, narrate_progress=False, workflow=(), preferred_tools=(),
-              content_callback=None, timing_stage=None, **options):
+              content_callback=None, timing_stage=None, review_timeout=None, **options):
         progress = self._progress.get() if narrate_progress else None
         diagnostics = self._diagnostics.get() if narrate_progress else None
         if progress is not None:
@@ -944,6 +944,10 @@ class OrnithBackplane:
                     payload["id_slot"] = 0 if timing_stage in {
                         "speculative_native_turn", "native_acoustic_prefix_warmup",
                     } else 1
+                    if review_timeout is not None:
+                        # These short reviews have different schemas and
+                        # evidence from the previous use of the auxiliary slot.
+                        payload["cache_prompt"] = False
                 if diagnostics is not None:
                     diagnostics(tools=[tool["function"]["name"] for tool in payload.get("tools", ())],
                                 tool_choice=payload.get("tool_choice"), streaming=progress is not None,
@@ -969,8 +973,9 @@ class OrnithBackplane:
                 response = None
                 failure = None
                 try:
+                    request_options = {} if review_timeout is None else {"timeout": review_timeout}
                     response = (self._stream_chat(payload, progress, content_callback) if progress is not None or content_callback is not None else
-                                self._post("/v1/chat/completions", json=payload))
+                                self._post("/v1/chat/completions", json=payload, **request_options))
                 except (httpx.HTTPError, OrnithTurnInterrupted) as error:
                     failure = error
                     raise
@@ -1637,7 +1642,7 @@ class OrnithBackplane:
             "text": {"type": "string"}
         }, "required": ["text"]}
         try:
-            result = self._chat(messages, max_tokens=112, timing_stage="live_repetition",
+            result = self._chat(messages, max_tokens=112, timing_stage="live_repetition", review_timeout=8,
                                 response_format={"type": "json_schema", "json_schema": {
                                     "name": "live_repetition", "strict": True, "schema": schema}})
         except httpx.HTTPError as error:
@@ -1664,7 +1669,7 @@ class OrnithBackplane:
         prompt = [{**system, "content": system["content"] + " Put the decision word in the JSON decision field."},
                   *evidence]
         try:
-            result = self._chat(prompt, max_tokens=36, timing_stage=stage,
+            result = self._chat(prompt, max_tokens=36, timing_stage=stage, review_timeout=5,
                                 response_format={"type": "json_schema", "json_schema": {
                                     "name": "live_public_delivery", "strict": True, "schema": schema}})
         except httpx.HTTPError as error:
@@ -2484,7 +2489,8 @@ class OrnithBackplane:
         )
         answer = self._chat([{"role": "system", "content": instructions}, {"role": "user", "content": [
             _audio_part(media.admission_pcm), {"type": "text", "text": user["content"]}]}],
-            max_tokens=160, chat_template_kwargs={"enable_thinking": True}, reasoning_budget_tokens=48,
+            max_tokens=160, timing_stage="live_address_evidence", review_timeout=8,
+            chat_template_kwargs={"enable_thinking": True}, reasoning_budget_tokens=48,
             response_format={"type": "json_schema", "json_schema": {"name": "address_evidence", "strict": True, "schema": schema}})
         decision = _arguments(answer.get("content"))
         if (not cancelled.is_set() and decision.get("decision") == "elsewhere"
