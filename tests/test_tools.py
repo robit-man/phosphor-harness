@@ -346,3 +346,15 @@ def test_compact_prism_menu_keeps_native_discovery_and_revealed_capabilities():
         "allowlisted_only": True, "available_tools": ["workspace_file"]}})}
     assert active_tools(catalog, [{"role": "user", "content": "Task"}, receipt], None,
                         initial_core=PRISM_CORE_TOOLS) == catalog
+
+
+def test_failed_fetch_keeps_source_discovery_available():
+    tools = object.__new__(PortalTools)
+    tools._definitions = {"web_search": definition("web_search"), "web_fetch": definition("web_fetch")}
+    failure = tools.failure_receipt("web_fetch", {
+        "ok": False, "error": "ToolInputError", "message": "The requested resource returned HTTP 404.",
+    })
+    assert failure["retry_mode"] == "change_capability"
+    assert failure["alternative_tools"] == ["web_search"]
+    assert failure["message"].startswith("The requested resource returned HTTP 404.")
+    assert "use a returned URL" in failure["message"]

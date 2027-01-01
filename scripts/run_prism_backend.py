@@ -308,6 +308,8 @@ def compact_live_prompt(instructions):
         "Earlier assistant claims may be mistaken. Answer in one or two short sentences when sufficient. "
         "Answer ordinary factual questions, creative requests and conversational remarks directly when your knowledge is sufficient. "
         "Use exposed tools for requested actions, current or local information, or unknown facts that require evidence. "
+        "When a deliverable needs external facts, discover public sources and use URLs from actual results. "
+        "Verify the created output through an appropriate tool, including its contents and any requested availability. "
         "Use Bash directly for local work. "
         "Discover further interfaces only when necessary. Keep local inspections within the requested scope. Inspect real results and adapt the approach on failure. "
         "Once the requested outcome is known or verified, speak the result immediately. Extra checks must resolve "

@@ -972,6 +972,13 @@ class PortalTools:
         alternatives = result.get("alternative_tools")
         if not isinstance(alternatives, list):
             alternatives = []
+        if name == "web_fetch" and error == "ToolInputError" and "web_search" in self._definitions:
+            alternatives = ["web_search", *alternatives]
+            result["disposition"] = "change_capability"
+            result["message"] = (
+                f"{result['message']} If the destination is unavailable, discover an alternative with "
+                "web_search and use a returned URL."
+            ) if result.get("message") else "Discover a reachable alternative with web_search and use a returned URL."
         if name in _FOREGROUND_TOOLS and error == _FOREGROUND_UNAVAILABLE:
             alternatives = [*_DESKTOP_FALLBACK, *alternatives]
             result["disposition"] = "change_capability"
