@@ -208,6 +208,9 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
                                  ("subject", "predicate", "object", "relation_type", "authority", "epistemic_status"))
                 facts.setdefault(identity, fact)
             result["facts"] = list(facts.values())
+            rank_recalled_facts = getattr(memory, "rank_recalled_facts", None)
+            if owner and hmac.compare_digest(session_id, owner) and callable(rank_recalled_facts):
+                result["facts"] = rank_recalled_facts(query, result["facts"])
             scope = memory._scope(memory._key(session_id), create=False)
             if scope is None or not query.strip():
                 return result
@@ -330,13 +333,16 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         history = getattr(memory, "consolidation_history", None)
         recent = history() if callable(history) else []
         activity = [event for event in read_events(dreaming_root or state.parent, seconds=86400)
-                    if event.get("event", "").startswith(("memory_consolidation_", "memory_encoding_", "memory_personality_", "neural_learning_"))][-12:]
+                    if event.get("event", "").startswith(("memory_consolidation_", "memory_encoding_", "memory_personality_",
+                                                          "memory_dmn_", "neural_learning_"))][-12:]
         from .neural_memory import NeuralMemory
         try:
             learned_status = NeuralMemory(dreaming_root or state.parent).status()
         except (OSError, ValueError, RuntimeError):
             learned_status = {"available": False}
+        dmn_status = getattr(memory, "dmn_status", None)
         return jsonify({"enabled": True, "cpu_embeddings": episodic_embeddings_cpu, "learned_memory": learned_status,
+                        "self_directed": dmn_status() if callable(dmn_status) else None,
                         "encoding_active": report["encoding_active"], "idle_power": report["idle_power"],
                         "last_encoding_error": report["last_encoding_error"], "recent_consolidations": recent[:6],
                         "activity": activity, **{

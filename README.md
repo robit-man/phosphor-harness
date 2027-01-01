@@ -69,6 +69,10 @@ The CPU assets are revision-pinned YuNet and SFace face models, the original Sop
 
 Dreaming defaults to **Plugged in only** after the selected idle interval. **Battery-aware** reduces inference duty as charge falls and holds work below a 50% reserve. The worker pauses for active voice turns and when a known battery reading is unavailable. Choose **Pause dreaming** to keep recall and capture available while suspending background consolidation.
 
+After consolidation, the local Phosphor backplane can revisit the device owner's explicit, source-backed memories. It records potential associations and learning questions in a bounded private archive, scores them for novelty and relevance, and tracks progress on its active goal. Associated facts can move up in later recall if the normal search already returned them. Generated reflections stay in the archive as hypotheses.
+
+Idle reflection shares the existing power policy and yields to foreground input. An owner text turn beginning with `UNLEASHED:` requests exploration in the next eligible idle window. The authenticated memory status endpoint reports completed cycles, archive size, and the current mode.
+
 In **Personality…**, see the style learned from explicit feedback and its source quotation. Choose a manual tone, level of detail, or formality to override the learned value. The response style is applied separately from the base system prompt. Local Phosphor manages its own memory and style. Prism connects to a separately operated acoustic server, which owns its conversation state.
 
 Use **Models → Phosphor (local)** for the bundled backplane, or **Configure Prism…** to connect the same microphone and speaker to a running Prism backplane. Enter its authenticated `/acoustic` endpoint through a loopback connection and the path to a local token file with permissions `0600`. For a Prism server on another machine, use an SSH local forward to its acoustic port and enter the forwarded loopback address. Once the connection is configured, select **Phosphor Prism** in the tray. Prism mode uses the server's weights and tools. The local Phosphor mode uses the downloaded bundle and local tools.
