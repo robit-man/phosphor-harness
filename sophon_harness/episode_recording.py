@@ -149,3 +149,56 @@ class EpisodeRecorder:
             else:
                 self.log(event="episodic_memory_write_completed", activity_id=episode["id"], phase="end",
                          status="ok", elapsed_s=time.monotonic()-started)
+
+
+def managed_prism_tools(base, root):
+    """Record settled local Prism turns through the existing episode API."""
+    from .preferences import memory_preferences
+    from .runtime_observatory import publish_runtime_event
+
+    class RecordingTools(base):
+        recorder = None
+
+        def __exit__(self, *args):
+            try:
+                if self.recorder is not None:
+                    self.recorder.__exit__(*args)
+            finally:
+                super().__exit__(*args)
+
+        def run_committed_turn(self, runtime, messages, **options):
+            from training_suite.models.native_turn import NativeAssistantTurn
+            from training_suite.sophon_runtime import NativeSpeechFailure, NativeToolResult
+
+            retain = memory_preferences(root)["memory"]
+            receipts = []
+            reply = None
+            for event in super().run_committed_turn(runtime, messages, **options):
+                if retain:
+                    if isinstance(event, NativeToolResult) and len(receipts) < 32:
+                        receipts.append(event.as_message())
+                    elif (isinstance(event, NativeAssistantTurn) and event.text and not event.calls
+                          and event.disposition not in {"progress", "ignored"}):
+                        reply = event.as_message()
+                    elif isinstance(event, NativeSpeechFailure):
+                        reply = None
+                yield event
+            cancelled = options.get("cancelled")
+            if reply is None or (cancelled is not None and cancelled.is_set()) or not memory_preferences(root)["memory"]:
+                return
+            transcript = getattr(options.get("media"), "transcript_evidence", None)
+            if not transcript and messages[-1].get("role") == "user":
+                transcript = messages[-1].get("content")
+            if not isinstance(transcript, str) or not transcript.strip():
+                return
+            if self.recorder is None:
+                def log(**event):
+                    publish_runtime_event(root, event)
+                try:
+                    self.recorder = EpisodeRecorder(self, log).__enter__()
+                except (httpx.HTTPError, OSError, RuntimeError, ValueError) as error:
+                    log(event="episodic_memory_write_failed", error_type=type(error).__name__)
+                    return
+            self.recorder.record([{"role": "user", "content": transcript}, *receipts, reply])
+
+    return RecordingTools

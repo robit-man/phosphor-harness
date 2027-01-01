@@ -14,7 +14,7 @@ export PHOSPHOR_RESERVE_MIB="$reserve_mib" PHOSPHOR_MICROBATCH="$microbatch"
 [[ ${user_preferences[0]} == - ]] || microphone=${user_preferences[0]}
 [[ ${user_preferences[1]} == - ]] || speaker=${user_preferences[1]}
 if [[ ${user_preferences[2]} != - && -n ${user_preferences[2]} ]]; then gpu=${user_preferences[2]}; fi
-memory_args=()
+memory_args=(--no-episodic-memory)
 if [[ ${user_preferences[3]} == yes ]]; then memory_args=(--episodic-memory --dreaming-root "$root"); fi
 unlink "$state/voice-activity.json" 2>/dev/null || :
 unlink "$state/dreaming.active" 2>/dev/null || :
@@ -291,8 +291,8 @@ for plan in "${plans[@]}"; do
     printf 'Phosphor memory plan: %s tokens, placement %s\n' "$context" "$placement"
     sleep_args=()
     export PHOSPHOR_NEURAL_IDLE_SLEEP_SECONDS=0
-    if [[ "$interactive_gpu" == no ]] && (( ${#jetson_args[@]} && ${#memory_args[@]} )) && [[ -f "$root/neural-commits-runtime.json" ]] &&
-            "$voice_python" -c 'import sys; from pathlib import Path; from sophon_harness.preferences import read_preferences; p=read_preferences(Path(sys.argv[1])); sys.exit(0 if p.get("neural_memory", p.get("memory", False)) else 1)' "$root"; then
+    if [[ "$interactive_gpu" == no && ${user_preferences[3]} == yes ]] && (( ${#jetson_args[@]} )) && [[ -f "$root/neural-commits-runtime.json" ]] &&
+            "$voice_python" -c 'import sys; from pathlib import Path; from sophon_harness.preferences import memory_preferences; sys.exit(not memory_preferences(Path(sys.argv[1]))["neural_memory"])' "$root"; then
         if sleep_seconds=$("$voice_python" "$memory_tool" "${model_args[@]}" \
                 --context "$context" --neural-sleep-placement "$placement") &&
                 [[ "$sleep_seconds" =~ ^[0-9]+$ ]] && (( sleep_seconds > 0 )); then

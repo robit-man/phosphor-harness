@@ -317,10 +317,21 @@ def compact_live_prompt(instructions):
 
 
 def compact_round_prompt(messages, visible_tools, audio_index, *, personality_root=None, affect_available=False,
-                         stable_native_prefix=False):
+                         stable_native_prefix=False, managed_system_message=None):
     """Let the native model choose when its actual receipts satisfy the request."""
     from sophon_harness.tools import current_turn
     from sophon_harness.tool_workflows import receipt_progress
+
+    if managed_system_message is not None:
+        from sophon_harness.preferences import read_preferences
+        system, *history = messages
+        default, language = managed_system_message
+        base = compact_live_prompt(default)
+        override = read_preferences(personality_root).get("prism_system_prompt")
+        if isinstance(override, str) and override and system["content"].startswith(base):
+            profile = {"system_prompt": override, "language": language}
+            prompt = speech_language_profile(profile)["system_prompt"] if language else override
+            messages = [{**system, "content": compact_live_prompt(prompt) + system["content"][len(base):]}, *history]
 
     if personality_root is not None:
         from sophon_harness.personality import prompt_suffix
@@ -351,7 +362,29 @@ def compact_round_prompt(messages, visible_tools, audio_index, *, personality_ro
     return [{**system, "content": f"{system['content']}\n\n{guidance}"}, *history]
 
 
-def install_compact_voice_context(profile=None):
+def advertised_prism_system_message(root, profile, port, token_file):
+    from sophon_harness.control import read_json, write_file
+    managed = read_json(root / "state/managed-prism-backend.json", {})
+    if managed.get("runtime_managed") is not True or port is None or token_file is None:
+        return None
+    default = profile.get("system_prompt")
+    if not isinstance(default, str):
+        return None
+    language = profile.get("language", "en")
+    # An already staged speech-language suffix is a native delivery control.
+    # Carry it forward when the operator edits the customizable instructions.
+    uses_guidance = speech_language_profile({"system_prompt": "", "language": language})["system_prompt"].strip()
+    editable = default.removesuffix("\n\n" + uses_guidance) if uses_guidance else default
+    try:
+        write_file(root / "state/prism-system-message.json", json.dumps({
+            "port": port, "token_file": str(Path(token_file).resolve()), "default": editable,
+        }) + "\n")
+    except OSError:
+        return None
+    return default, language if editable != default else None
+
+
+def install_compact_voice_context(profile=None, *, port=None, token_file=None):
     from functools import partial
     try:
         from sophon_harness import tools
@@ -367,9 +400,14 @@ def install_compact_voice_context(profile=None):
     root = (Path(configured_root) if configured_root else package.parent.parent
             if package.parent.name == "releases" else
             Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "phosphor-harness")
+    managed = advertised_prism_system_message(root, profile or {}, port, token_file)
+    if managed is not None:
+        from sophon_harness.episode_recording import managed_prism_tools
+        tools.PortalTools = managed_prism_tools(tools.PortalTools, root)
     sophon_harness_session.phosphor_round_prompt = partial(compact_round_prompt, personality_root=root,
                                                            affect_available=bool((profile or {}).get("speech_affect")),
-                                                           stable_native_prefix=bool((profile or {}).get("qwen4", {}).get("stable_native_prefix")))
+                                                           stable_native_prefix=bool((profile or {}).get("qwen4", {}).get("stable_native_prefix")),
+                                                           managed_system_message=managed)
     native_stream = bool((profile or {}).get("qwen4", {}).get("native_direct_stream"))
     sophon_harness_session.PhosphorConversation = with_acoustic_history(
         sophon_harness_session.PhosphorConversation, attach_current=not native_stream,
@@ -393,7 +431,11 @@ def main():
         profile = json.loads(Path(native.profile).read_text(encoding="utf-8"))
         grafted = apply_managed_graft(Path(native.profile).resolve(), profile, sys.argv[2:])
         if profile.get("phosphor_harness"):
-            install_compact_voice_context(profile)
+            token_path = profile["phosphor_harness"].get("token_file")
+            install_compact_voice_context(
+                profile, port=native.port,
+                token_file=Path(native.profile).parent / token_path if token_path else None,
+            )
             if __package__:
                 from .prism_acoustic_reference import install_acoustic_reference
             else:

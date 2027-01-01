@@ -11,7 +11,7 @@ import sqlite3
 import time
 
 from .control import read_json
-from .preferences import read_preferences
+from .preferences import memory_preferences
 from .runtime_observatory import publish_runtime_event
 
 LOGGER = logging.getLogger(__name__)
@@ -181,9 +181,8 @@ class NeuralMemory:
 
     def available(self):
         from .control import settings
-        preferences = read_preferences(self.root)
         return bool(self.config and settings(self.root).get("model", "phosphor") == "phosphor"
-                    and preferences.get("neural_memory", preferences.get("memory", False))
+                    and memory_preferences(self.root)["neural_memory"]
                     and Path(self.config["library"]).is_file())
 
     @contextmanager

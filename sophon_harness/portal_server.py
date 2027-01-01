@@ -79,7 +79,7 @@ class _BackplaneChatTransport(httpx.BaseTransport):
 
 def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: bool,
              camera_devices: tuple[str, ...] = (), helper_url: str | None = None,
-             episodic_memory: bool = False, episodic_root: Path | None = None,
+             episodic_memory: bool = True, episodic_root: Path | None = None,
              episodic_embeddings_cpu: bool = False, host_cameras=None, backplane_url: str | None = None,
              dreaming_root: Path | None = None, backplane_context: int = 8192, voice_enrollment=None):
     sys.path.insert(0, str(checkout))
@@ -184,6 +184,22 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         def make_memory(_runtime, _state, _queue, **_options):
             return create_local_memory(dreaming_root, state, backplane_url, backplane_context, owner,
                                        legacy_archive=_options.get("legacy_archive"))
+
+        memory_factory = patch("portal.app.create_memory_service", side_effect=make_memory)
+    elif episodic_memory and helper_url is None:
+        # A standalone tool portal can retain and search source events without
+        # starting an encoder against a placeholder inference endpoint.
+        import atexit
+        from portal.episodic_memory import EpisodicMemoryService
+
+        def make_memory(_runtime, _state, _queue, **options):
+            memory = EpisodicMemoryService(
+                episodic_root or state / "episodic-memory", owner_session=owner,
+                generate=lambda *_: None, embed=lambda _: None, admit=lambda: False,
+                legacy_archive=options.get("legacy_archive"), start_worker=False,
+            )
+            atexit.register(memory.close)
+            return memory
 
         memory_factory = patch("portal.app.create_memory_service", side_effect=make_memory)
     with (
@@ -510,7 +526,8 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=18214)
     parser.add_argument("--camera", action="store_true", help="Enable on-demand local camera stills")
     parser.add_argument("--camera-device", action="append", default=[], help="Restrict capture to the given device")
-    parser.add_argument("--episodic-memory", action="store_true", help="Enable the adapter's configured memory service")
+    parser.add_argument("--episodic-memory", action=argparse.BooleanOptionalAction,
+                        help="Enable or disable the configured memory service (enabled by default)")
     parser.add_argument("--episodic-memory-root", type=Path, help="Reuse the local adapter's episodic memory store")
     parser.add_argument("--episodic-embeddings-cpu", action="store_true", help="Use the local Ollama CPU embedding worker for recall")
     parser.add_argument("--helper-url", help="Optional operator-configured Ollama-style text endpoint")
@@ -520,6 +537,9 @@ def main() -> None:
     for field in ("voice-python", "voice-suite", "voice-upstream", "voice-model"):
         parser.add_argument(f"--{field}", type=Path)
     args = parser.parse_args()
+    if args.episodic_memory is None:
+        from .preferences import installed_runtime_root, memory_preferences
+        args.episodic_memory = memory_preferences(args.dreaming_root or installed_runtime_root())["memory"]
     enrollment = {"python": args.voice_python, "suite": args.voice_suite,
                   "upstream": args.voice_upstream, "model": args.voice_model}
     if any(enrollment.values()) and not all(enrollment.values()):

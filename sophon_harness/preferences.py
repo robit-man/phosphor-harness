@@ -5,13 +5,14 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+from urllib.parse import urlsplit
 
 if __package__:
-    from .control import SERVICE, read_json, systemctl, write_file
+    from .control import SERVICE, read_json, settings, systemctl, write_file
     from .resource_limits import resource_limits, shared_memory
     from .runtime_observatory import publish_runtime_event
 else:
-    from control import SERVICE, read_json, systemctl, write_file
+    from control import SERVICE, read_json, settings, systemctl, write_file
     from resource_limits import resource_limits, shared_memory
     from runtime_observatory import publish_runtime_event
 
@@ -54,18 +55,53 @@ def default_system_message(profile):
     return f"{LIVE_SYSTEM_MESSAGE}\n\n{profile['system_prompt']}"
 
 
-def installed_system_message(root):
-    """Read the same profile the service uses, including custom installations."""
+def installed_profile(root):
+    """Read the same profile the listening service uses."""
     profile = root / "current/ornith-profile.example.json"
-    for line in (root / "service.env").read_text().splitlines():
-        if line.startswith("profile="):
-            profile = Path(shlex.split(line.partition("=")[2])[0])
-            break
-    return default_system_message(read_json(profile))
+    service = root / "service.env"
+    if service.is_file():
+        for line in service.read_text().splitlines():
+            if line.startswith("profile="):
+                profile = Path(shlex.split(line.partition("=")[2])[0])
+                break
+    return read_json(profile, {})
+
+
+def installed_system_message(root):
+    return default_system_message(installed_profile(root))
 
 
 def read_preferences(root):
     return read_json(root / "preferences.json", {})
+
+
+def memory_preferences(root, profile=None):
+    settings = read_preferences(root) if root is not None else {}
+    if profile is None:
+        profile = installed_profile(root) if root is not None and "memory" not in settings else {}
+    memory = settings.get("memory", profile.get("episodic_memory", True))
+    return {"memory": memory, "perception_memory": True, "neural_memory": memory, **settings}
+
+
+def installed_runtime_root():
+    release = Path(__file__).resolve().parents[1]
+    return release.parent.parent if release.parent.name == "releases" else None
+
+
+def prism_system_message(root):
+    selection = settings(root)
+    if selection.get("model") != "prism":
+        return None
+    backend = read_json(root / "state/managed-prism-backend.json", {})
+    if backend.get("runtime_managed") is not True:
+        return None
+    actual = read_json(root / "state/prism-system-message.json", {})
+    prism = selection.get("prism", {})
+    token = prism.get("token_file")
+    if (token and actual.get("token_file") == str(Path(token).resolve())
+            and actual.get("port") == urlsplit(prism.get("url", "")).port):
+        return actual.get("default")
+    return None
 
 
 def save_preferences(root, changes, *, restart=True):
@@ -85,7 +121,7 @@ def save_preferences(root, changes, *, restart=True):
                 raise ValueError("Select a GPU from the list.")
         elif key == "resources":
             resource_limits(value, shared_memory(root))
-        elif key == "system_prompt":
+        elif key in {"system_prompt", "prism_system_prompt"}:
             if value is not None and (not isinstance(value, str) or not value.strip()
                                       or len(value) > 4096 or "\0" in value):
                 raise ValueError("Enter a system message of 1–4,096 characters or restore the default.")
@@ -96,15 +132,21 @@ def save_preferences(root, changes, *, restart=True):
             raise ValueError(f"Unknown preference {key}.")
     previous = read_preferences(root)
     updated = previous | changes
-    if updated.get("system_prompt") is None:
-        updated.pop("system_prompt", None)
+    for key in ("system_prompt", "prism_system_prompt"):
+        if updated.get(key) is None:
+            updated.pop(key, None)
     if updated == previous:
         return
     path = root / "preferences.json"
     write_file(path, json.dumps(updated) + "\n")
     if restart:
         try:
-            systemctl("try-restart", SERVICE)
+            unit = SERVICE
+            if "memory" in changes and prism_system_message(root) is not None:
+                backend = read_json(root / "state/managed-prism-backend.json", {})
+                if backend.get("portal_service") == "phosphor-prism-portal.service":
+                    unit = backend["portal_service"]
+            systemctl("try-restart", unit)
         except (OSError, RuntimeError, subprocess.SubprocessError):
             write_file(path, json.dumps(previous) + "\n")
             raise
@@ -114,7 +156,7 @@ def save_preferences(root, changes, *, restart=True):
 def voice_profile(root, profile, *, native=False):
     if root is None:
         return profile
-    settings = read_preferences(root)
+    settings = memory_preferences(root, profile)
     if native:
         default = default_system_message(profile)
         profile = {**profile, "system_prompt": default, "default_system_message": default}
@@ -129,10 +171,9 @@ if __name__ == "__main__":
     import sys
 
     root = Path(sys.argv[1])
-    preferences = read_preferences(root)
+    preferences = memory_preferences(root, read_json(Path(sys.argv[2]), {}))
     for field in ("microphone", "speaker", "gpu"):
         print(preferences.get(field, "-"))
-    profile_memory = read_json(Path(sys.argv[2]), {}).get("episodic_memory", False)
-    print("yes" if preferences.get("memory", profile_memory) else "no")
+    print("yes" if preferences["memory"] else "no")
     limits = resource_limits(preferences.get("resources", {"mode": "auto"}), shared_memory(root))
     print(limits.mode, limits.reserve_mib, limits.cpu_threads, limits.cache_mib, limits.microbatch)

@@ -13,7 +13,9 @@ from personality import (
     MOOD, SPECTRUM, STYLE, TRAITS, demeanor_anchor, effective_mood, effective_personality, learned_profile, manual_profile,
     mood_anchor, save_personality, spectrum_traits,
 )
-from preferences import POWER_MODES, installed_system_message, read_preferences, save_preferences
+from preferences import (
+    POWER_MODES, installed_system_message, memory_preferences, prism_system_message, read_preferences, save_preferences,
+)
 from resource_limits import resource_limits, shared_memory
 from speak_thinking import read_setting, write_setting
 
@@ -265,13 +267,20 @@ class DesktopDialogs:
 
     def system_message(self):
         try:
-            default = installed_system_message(self.root)
-            current = read_preferences(self.root).get("system_prompt", default)
+            prism_default = prism_system_message(self.root)
+            key = "prism_system_prompt" if prism_default is not None else "system_prompt"
+            default = prism_default if prism_default is not None else installed_system_message(self.root)
+            current = read_preferences(self.root).get(key, default)
         except (OSError, ValueError, KeyError, IndexError) as error:
             self.show_text("System message unavailable", str(error))
             return
         handle = SettingsDialog("Phosphor system message")
-        handle.add("Local Phosphor · Personality and live device context are added during conversation.")
+        if prism_default is not None:
+            handle.add("Managed local Prism · Personality and live device context are added during conversation.")
+        elif settings(self.root).get("model") == "prism":
+            handle.add("Editing local Phosphor’s message. The connected Prism server manages its own message.")
+        else:
+            handle.add("Local Phosphor · Personality and live device context are added during conversation.")
         editor = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=10, right_margin=10,
                               top_margin=10, bottom_margin=10)
         editor.get_buffer().set_text(current)
@@ -287,7 +296,7 @@ class DesktopDialogs:
         def save():
             buffer = editor.get_buffer()
             text = buffer.get_text(*buffer.get_bounds(), True)
-            self.apply(save_preferences, self.root, {"system_prompt": None if text == default else text}, restart=False)
+            self.apply(save_preferences, self.root, {key: None if text == default else text}, restart=False)
 
         handle.show(save)
 
@@ -389,31 +398,33 @@ class DesktopDialogs:
         self.background(gpu_devices, show)
 
     def memory_settings(self):
-        prefs = read_preferences(self.root)
+        prefs = memory_preferences(self.root)
+        prism = settings(self.root).get("model") == "prism"
+        local_memory = not prism or prism_system_message(self.root) is not None
         handle = SettingsDialog("Memory and dreaming", active=self.running)
         handle.add("Local Phosphor can save conversation text and build a source-linked memory during idle periods.")
-        enabled = toggle(prefs.get("memory", False))
+        enabled = toggle(prefs["memory"])
         policy = dropdown(POWER_MODES.items(), prefs.get("dream_power", "plugged_in"))
         minutes = number(prefs.get("idle_seconds", 60), (15, 3600), 15)
         handle.add("Remember conversations", enabled)
-        perception = toggle(prefs.get("perception_memory", False))
+        perception = toggle(prefs["perception_memory"])
         handle.add("Remember enrolled people and observed scenes", perception)
         automatic_camera = toggle(prefs.get("automatic_camera_identity", False))
         handle.add("Use the camera during speech to recognize enrolled people", automatic_camera)
-        neural = toggle(prefs.get("neural_memory", prefs.get("memory", False)))
+        neural = toggle(prefs["neural_memory"])
         handle.add("Learn compact model-bound memories during idle time", neural)
         handle.add("Dreaming power policy", policy)
         handle.add("Idle time before dreaming (seconds)", minutes)
         handle.add("Battery-aware mode pauses below 50% charge and resumes as charge recovers.")
 
         def describe_apply(_widget=None):
-            restart = self.running and enabled.get_active() != prefs.get("memory", False)
-            handle.save_button.set_label("Apply and restart voice" if restart else "Save")
+            restart = self.running and enabled.get_active() != prefs["memory"]
+            handle.save_button.set_label("Apply" if restart and prism else "Apply and restart voice" if restart else "Save")
 
         describe_apply()
         enabled.connect("toggled", describe_apply)
         status = handle.add("")
-        if self.running and settings(self.root).get("model") != "prism":
+        if self.running and local_memory:
             pending = False
 
             def refresh():
@@ -445,7 +456,7 @@ class DesktopDialogs:
             status.set_text("Resume local Phosphor to see the live memory status.")
         query = Gtk.SearchEntry(placeholder_text="Search saved conversations")
         handle.add("Recall", query)
-        query.set_sensitive(self.running and settings(self.root).get("model") != "prism")
+        query.set_sensitive(self.running and local_memory)
 
         def search(_entry):
             terms = query.get_text().strip()[:500]
@@ -462,7 +473,7 @@ class DesktopDialogs:
         query.connect("activate", search)
 
         def save():
-            changed = enabled.get_active() != prefs.get("memory", False)
+            changed = enabled.get_active() != prefs["memory"]
             self.apply(save_preferences, self.root, {
                 "memory": enabled.get_active(), "perception_memory": perception.get_active(),
                 "automatic_camera_identity": automatic_camera.get_active(),

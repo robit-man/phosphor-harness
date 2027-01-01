@@ -383,8 +383,9 @@ class PortalTools:
                 or origin.path not in {"", "/"}):
             raise ValueError("connect the tool API through a local address")
         self.token = read_token(token_file)
+        from .preferences import installed_runtime_root
         self.perception_root = next((parent for parent in token_file.parents if (parent / "perception-models").is_dir()),
-                                    token_file.parent.parent)
+                                    installed_runtime_root() or token_file.parent.parent)
         self.perception = None
         if not 0 < tool_timeout_s <= 295:
             raise ValueError("tool_timeout_s must be between 0 and 295 seconds")
@@ -484,17 +485,20 @@ class PortalTools:
         return definitions
 
     def _perception_memory(self):
-        from .preferences import read_preferences
+        from .preferences import memory_preferences
 
-        if not read_preferences(self.perception_root).get("perception_memory", False):
+        if not memory_preferences(self.perception_root)["perception_memory"]:
             if self.perception is not None:
                 self.perception.close()
                 self.perception = None
             return None
         if self.perception is None:
             from .perception_memory import PerceptionMemory
+            assets = self.perception_root / "perception-models"
+            if not assets.is_dir():
+                return None
             try:
-                self.perception = PerceptionMemory(self.perception_root / "state", self.perception_root / "perception-models")
+                self.perception = PerceptionMemory(self.perception_root / "state", assets)
             except (OSError, ValueError, RuntimeError):
                 return None
         return self.perception
