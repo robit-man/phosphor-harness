@@ -50,6 +50,22 @@ def test_durable_task_prompt_carries_the_actual_device_date(monkeypatch):
     assert actual.astimezone().isoformat(timespec="seconds") in prompt[0]["content"]
 
 
+def test_durable_worker_rejects_control_markup_in_native_parameter_names():
+    import pytest
+    from sophon_harness.prism_tasks import _task_message
+    from training_suite.models.native_turn import NativeAssistantFormatError, NativeAssistantTurn, NativeToolCall
+
+    malformed = NativeAssistantTurn("", (
+        NativeToolCall("one", "terminal_session", {"action>create\n</parameter": "<parameter=command>"}),
+    ))
+    with pytest.raises(NativeAssistantFormatError):
+        _task_message(malformed)
+
+    text = "Example syntax: <parameter=action>."
+    valid = NativeAssistantTurn("", (NativeToolCall("two", "workspace_file", {"content": text}),))
+    assert _task_message(valid) == valid.as_message()
+
+
 def test_live_speech_preempts_a_task_decode_and_allows_it_to_continue():
     admission = TaskInference()
     stop = Event()

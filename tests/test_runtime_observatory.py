@@ -40,6 +40,15 @@ def test_new_runtime_activity_is_retained_without_private_payload():
     assert event_packet({"event": None}) is None
 
 
+def test_background_decode_keeps_its_task_identity():
+    packet = event_packet({"event": "background_task_decode", "task_id": "task-abc",
+                           "stop_reason": "eos", "prompt_tokens": 800, "text": "private"})
+    assert packet["task_id"] == "task-abc"
+    assert packet["stop_reason"] == "eos"
+    assert packet["prompt_tokens"] == 800
+    assert "text" not in packet
+
+
 def test_conversation_activity_context_uses_completed_and_open_observations(tmp_path):
     from sophon_harness.runtime_observatory import activity_context
     from sophon_harness.voice_activity import publish_activity

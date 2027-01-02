@@ -128,7 +128,7 @@ def event_packet(fields, timestamp=None):
             packet[key] = value
     for key in ("stage", "action", "name", "status", "error_type", "error_code", "phase", "request_id", "call_id",
                 "activity_id", "decision", "reason", "unit", "version", "origin", "policy", "model",
-                "cause", "failed_action", "retry_mode", "failure_id", "fact_id"):
+                "cause", "failed_action", "retry_mode", "failure_id", "fact_id", "task_id", "stop_reason"):
         value = fields.get(key)
         if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value):
             packet[key] = value

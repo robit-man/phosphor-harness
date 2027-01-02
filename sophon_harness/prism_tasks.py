@@ -45,6 +45,15 @@ def _task_prompt(messages, tools, *, tool_required):
     return _with_system_notice(messages, None, guidance)[0]
 
 
+def _task_message(turn):
+    from training_suite.models.native_turn import NativeAssistantFormatError
+    from training_suite.sophon_runtime import _ROLE_MARKUP
+
+    if any(_ROLE_MARKUP.search(key) for call in turn.calls for key in call.arguments):
+        raise NativeAssistantFormatError("Native control markup appeared in a tool parameter name.")
+    return turn.as_message()
+
+
 def _process_start(pid):
     return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
 
@@ -157,6 +166,7 @@ class PrismTaskService:
                                    if key in timing},
                             }),
                         )
+                        message = _task_message(turn) if turn is not None else None
                     except NativeAssistantFormatError as error:
                         raise worker_module._MalformedToolCall(str(error)) from error
                     except RuntimeError as error:
@@ -167,9 +177,9 @@ class PrismTaskService:
                         ) from error
                     finally:
                         TURN_REASONING.reset(reasoning)
-                    if cancelled.is_set() or turn is None:
+                    if cancelled.is_set() or message is None:
                         raise worker_module._ForegroundPreempted("Task decoder yielded to live speech")
-                return {"message": turn.as_message(), "done": True}
+                return {"message": message, "done": True}
 
         def announce(event, task):
             publish_runtime_event(self.root, {
