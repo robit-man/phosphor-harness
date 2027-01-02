@@ -7,10 +7,10 @@ import shutil
 
 if __package__:
     from .control import read_json, write_file
-    from .pulse_audio import AudioRouteChanged, _inventory, _pactl
+    from .pulse_audio import AudioRouteChanged, _inventory, _pactl, _usb_reconnect
 else:
     from control import read_json, write_file
-    from pulse_audio import AudioRouteChanged, _inventory, _pactl
+    from pulse_audio import AudioRouteChanged, _inventory, _pactl, _usb_reconnect
 
 
 def profile_record(root):
@@ -22,9 +22,11 @@ def installed_route(root, source, sink):
     saved = read_json(profile_record(root), {})
     if not saved or not (Path(root) / "state" / "voice.ready").is_file():
         return None
-    if source and source != saved["source"]:
-        return None
-    if sink and sink != saved["sink"] and sink.rsplit(".", 1)[0] != saved["sink"]:
+    # The reservation records the current endpoints. The installer arguments
+    # may still name the same card's earlier profile or instance.
+    requested = ((source, saved["source"]), (sink, saved["sink"]))
+    if any(configured and configured != active and _usb_reconnect(configured, [active]) is None
+           for configured, active in requested):
         return None
     if not any(item["name"] == saved["card"] and item["active_profile"] == "off" for item in _inventory("cards")):
         return None

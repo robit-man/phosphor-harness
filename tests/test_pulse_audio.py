@@ -329,6 +329,30 @@ def test_paired_usb_card_is_reserved_and_restored_on_capture_failure(tmp_path, m
     echo.close.assert_called_once()
 
 
+def test_upgrade_recovers_the_live_reserved_card_from_old_audio_arguments(tmp_path, monkeypatch):
+    import json
+    from sophon_harness import alsa_duplex
+
+    device = "usb-SEEED_ReSpeaker_4_Mic_Array__UAC1.0_-00"
+    card = {"name": f"alsa_card.{device}", "active_profile": "off"}
+    microphone = f"alsa_input.{device}.analog-surround-51"
+    speaker = f"alsa_output.{device}.iec958-stereo.2"
+    active_microphone = microphone + ".2"
+    active_speaker = f"alsa_output.{device}.analog-stereo.3"
+    record = alsa_duplex.profile_record(tmp_path)
+    record.parent.mkdir()
+    record.write_text(json.dumps({"card": card["name"], "source": active_microphone, "sink": active_speaker}))
+    ready = record.parent / "voice.ready"
+    ready.touch()
+    monkeypatch.setattr(alsa_duplex, "_inventory", lambda _: [card])
+
+    assert alsa_duplex.installed_route(tmp_path, microphone, speaker) == (active_microphone, active_speaker, 6)
+    assert alsa_duplex.installed_route(tmp_path, microphone, "alsa_output.usb-Other.analog-stereo") is None
+    assert alsa_duplex.installed_route(tmp_path, "alsa_input.usb-Other.analog-stereo", speaker) is None
+    card["active_profile"] = "duplex"
+    assert alsa_duplex.installed_route(tmp_path, microphone, speaker) is None
+
+
 def test_hardware_echo_keeps_the_selected_mic_during_silence():
     import numpy as np
     import pytest
