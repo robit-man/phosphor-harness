@@ -21,6 +21,25 @@ def definition(name):
     }
 
 
+def test_device_location_lookup_uses_coarse_fields_and_discarded_provider_metadata(monkeypatch):
+    from harness.location import BrowserLocationProvider
+    from sophon_harness import portal_server
+
+    def handler(request):
+        assert request.url.host == "ipwho.is"
+        requested = request.url.params["fields"].split(",")
+        assert {"city", "region", "country", "timezone"} <= set(requested)
+        assert "ip" not in requested
+        return httpx.Response(200, json={"success": True, "city": "Salem", "region": "Oregon",
+                                         "country": "United States", "ip": "192.0.2.1"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr(portal_server.httpx, "stream", client.stream)
+        location = BrowserLocationProvider(runner=portal_server.lookup_device_location).refresh_now()
+    assert location["city"] == "Salem" and location["region"] == "Oregon"
+    assert "192.0.2.1" not in json.dumps(location)
+
+
 class ToolTests(unittest.TestCase):
     def test_voice_turn_can_observe_current_non_speech_without_another_microphone_read(self):
         from training_suite.models.native_turn import NativeToolCall

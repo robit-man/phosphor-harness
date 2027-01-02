@@ -77,6 +77,18 @@ class _BackplaneChatTransport(httpx.BaseTransport):
             return httpx.Response(502, json={"error": "the local backplane could not complete the helper request"})
 
 
+def lookup_device_location(url, timeout):
+    fields = "success,city,region,region_code,country,country_code,continent,continent_code,latitude,longitude,timezone"
+    with httpx.stream("GET", url, params={"fields": fields}, timeout=timeout) as response:
+        response.raise_for_status()
+        body = bytearray()
+        for chunk in response.iter_bytes(chunk_size=4096):
+            body.extend(chunk)
+            if len(body) > 16_384:
+                raise ValueError("The network location response exceeded its size limit.")
+    return body.decode("utf-8")
+
+
 def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: bool,
              camera_devices: tuple[str, ...] = (), helper_url: str | None = None,
              episodic_memory: bool = True, episodic_root: Path | None = None,
@@ -118,17 +130,17 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
     documents = SessionDocumentStore(ttl_s=profile.session_log_ttl_s)
     session_workspace = SessionWorkspaceStore(ttl_s=profile.session_log_ttl_s)
     terminals = terminal_with_spoken_input(TerminalStore, TerminalError)
-    browser_location = BrowserLocationProvider()
-    browser_locations = SessionLocationStore()
-    browser_location.start()
+    device_location = BrowserLocationProvider(runner=lookup_device_location)
+    device_locations = SessionLocationStore()
+    device_location.start()
 
     class ReportedLocations(SessionLocationStore):
         @staticmethod
         def describe(location):
             if not location["available"]:
                 return {
-                    **location, "reason": "No approximate location is available for this voice session.",
-                    "next_action": "Ask the user to supply their approximate current location.",
+                    **location, "reason": "The device and session have no verified location result yet.",
+                    "next_action": "Inspect other relevant location evidence. Ask for missing location information only when needed.",
                 }
             return {
                 **location, "source": "operator_supplied", "precision": "approximate",
@@ -144,9 +156,15 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         def get(self, session_id):
             manual = super().get(session_id)
             if not manual["available"] and session_id == owner:
-                automatic = browser_location.get()
+                automatic = device_location.get()
                 if automatic:
-                    return browser_locations.set(session_id, automatic)
+                    estimated = device_locations.set(session_id, automatic)
+                    return {
+                        **estimated, "source": "device_network_geolocation", "scope": "voice_device",
+                        "caveat": "This approximate location describes the network's public exit and may reflect a VPN or carrier gateway.",
+                        "provenance": {**estimated["provenance"], "source_type": "device_network_geolocation",
+                                       "authority": "network_location_estimate"},
+                    }
             return self.describe(manual)
 
     locations = ReportedLocations()

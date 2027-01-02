@@ -297,6 +297,7 @@ LEGACY_PRISM_DEFAULT = (
 
 def compact_live_prompt(instructions):
     from sophon_harness.conversation_recovery import NATURAL_CONVERSATION_GUIDANCE
+    from sophon_harness.preferences import TOOL_RESOLUTION_GUIDANCE
     # Migrate only the previously generated default, preserving custom instructions
     # and the separate voice-expression and language controls.
     if instructions.startswith(LEGACY_PRISM_DEFAULT):
@@ -307,8 +308,7 @@ def compact_live_prompt(instructions):
         "history. Resume an earlier task only when the latest caller asks to continue it. Use current task receipts as evidence. "
         "Earlier assistant claims may be mistaken. Answer in one or two short sentences when sufficient. "
         "Answer ordinary factual questions, creative requests and conversational remarks directly when your knowledge is sufficient. "
-        "Use exposed tools for requested actions, current or local information, or unknown facts that require evidence. "
-        "When a deliverable needs external facts, discover public sources and use URLs from actual results. "
+        + TOOL_RESOLUTION_GUIDANCE + " When a deliverable needs external facts, discover public sources and use URLs from actual results. "
         "Verify the created output through an appropriate tool, including its contents and any requested availability. "
         "Use Bash directly for local work. "
         "Discover further interfaces only when necessary. Keep local inspections within the requested scope. Inspect real results and adapt the approach on failure. "

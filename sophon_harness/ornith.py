@@ -1663,7 +1663,7 @@ class OrnithBackplane:
                 "that Phosphor received even when it could not answer. Use it to resolve follow-ups. "
                 "Use addressed for a direct request, correction, or question to Phosphor, with or without its name. "
                 "Use conversation for a complete invitation to converse when the listener is uncertain and "
-                "there is no evidence that it belongs to a side exchange. That permits a brief speech-only reply. "
+                "there is no evidence that it belongs to a side exchange. That permits a reply and read-only observations. "
                 "Use repeat for a directed request to render supplied words. Use quiet for clear self-talk, "
                 "narration, or an overheard quotation that contains no invitation. A short or underspecified "
                 "question can still be conversational. Use conversation when its intent or listener is uncertain. "
@@ -1937,13 +1937,13 @@ class OrnithBackplane:
         return self.complete_live_text(history, reference, tools, audio_index, max_new_tokens, cancelled,
                                        admitted=True)
 
-    def complete_live_conversation(self, history, reference, _tools, audio_index, max_new_tokens, cancelled):
-        return self.complete_live_text(history, reference, [], audio_index, max_new_tokens, cancelled,
+    def complete_live_conversation(self, history, reference, tools, audio_index, max_new_tokens, cancelled):
+        return self.complete_live_text(history, reference, tools, audio_index, max_new_tokens, cancelled,
                                        admitted=True, conversation_only=True)
 
     def complete_live_text(self, history, reference, tools, audio_index, max_new_tokens, cancelled, *, admitted=False,
                            conversation_only=False):
-        menu = [] if conversation_only else self._speculative_tools(tools, history, audio_index)
+        menu = self._speculative_tools(tools, history, audio_index)
         prompt = self._speculative_prompt(history, audio_index, "native")
         prompt[-1]["content"] = reference
         if admitted:
@@ -1957,8 +1957,9 @@ class OrnithBackplane:
         if conversation_only:
             instruction = (
                 "The latest user message contains recognized speech that may be addressed to you. Give a brief, "
-                "natural conversational response. If it asks you to do something, confirm who the request is for "
-                "or ask for needed clarification. Report only things you have actually done."
+                "natural response. Use the observation tools provided for current or device-specific facts before "
+                "answering. Base your answer on their results and continue with another relevant observation if "
+                "needed. Clarify the request before a change or action that falls outside the available observations."
             )
         prompt = _system_instruction(prompt, instruction)
         try:
