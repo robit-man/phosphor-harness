@@ -5,7 +5,7 @@ import pytest
 from sophon_harness.native_recovery import install_native_recovery, repetition_period
 
 
-def test_native_task_progress_drains_before_tool_result_and_context_tracks_wait():
+def test_native_task_progress_drains_before_tool_results_return_to_context():
     from types import SimpleNamespace
     from training_suite.models.native_turn import NativeAssistantTurn, NativeToolCall
     from training_suite.sophon_runtime import NativeSpeechFrame, NativeSpeechSegmentDone, NativeToolResult, NativeTurnRuntime
@@ -23,7 +23,7 @@ def test_native_task_progress_drains_before_tool_result_and_context_tracks_wait(
             return 'respond' if 'respond' in choices else 'accept'
 
         def complete_turn(self, messages, **options):
-            prompts.append(messages[0]['content'])
+            prompts.append(messages)
             return next(self.drafts)
 
     class Speech:
@@ -45,8 +45,9 @@ def test_native_task_progress_drains_before_tool_result_and_context_tracks_wait(
     released.set()
     rest = list(stream)
     assert not any(isinstance(event, NativeSpeechSegmentDone) for event in rest)
-    assert '1 tool receipts since the last public speech' in prompts[1]
-    assert '2 tool receipts since the last public speech' in prompts[2]
+    assert [message['tool_call_id'] for message in prompts[1] if message['role'] == 'tool'] == [first.id]
+    assert [message['tool_call_id'] for message in prompts[2] if message['role'] == 'tool'] == [first.id, second.id]
+    assert all('share one short sentence' not in prompt[0]['content'] for prompt in prompts)
     assert [event.text for event in rest if isinstance(event, NativeAssistantTurn)] == ['', 'Both files have been inspected.']
 
 
