@@ -38,13 +38,6 @@ class TaskInference:
                 return operation(*args, **kwargs)
         return invoke
 
-    def foreground_stream(self, operation):
-        @wraps(operation)
-        def invoke(*args, **kwargs):
-            with self._foreground():
-                yield from operation(*args, **kwargs)
-        return invoke
-
     @contextmanager
     def background(self, stop):
         with self._condition:

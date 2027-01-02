@@ -51,10 +51,15 @@ def _task_modules(installed_root):
 class PrismTaskService:
     def __init__(self, root, backplane, settings, *, workers=2):
         self.root = root
-        self.backplane = backplane
         self.settings = settings
         self.workers = workers
         self.admission = TaskInference()
+        self._task_complete = backplane.complete_turn
+        for name in ("complete_turn", "_conversation_assessment", "prepare_conversation_media",
+                     "observe_camera", "locate_screen_control", "conversation_visual"):
+            method = getattr(backplane, name, None)
+            if callable(method):
+                setattr(backplane, name, self.admission.foreground(method))
 
     @contextmanager
     def running(self):
@@ -90,7 +95,7 @@ class PrismTaskService:
                         raise worker_module._ForegroundPreempted("Task decoder is stopping")
                     reasoning = TURN_REASONING.set("low" if payload.get("think") else "off")
                     try:
-                        turn = service.backplane.complete_turn(
+                        turn = service._task_complete(
                             messages, media=None, tools=tools, audio_index=None,
                             max_new_tokens=payload["options"]["num_predict"], cancelled=cancelled,
                         )
