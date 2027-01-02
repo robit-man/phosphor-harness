@@ -14,7 +14,7 @@ from training_suite.sophon_live_client import INPUT_FRAME_BYTES, SAMPLE_RATE, ru
 from training_suite.sophon_acoustic_websocket import PROTOCOL, read_acoustic_token
 from training_suite.sophon_vad import SileroSpeechProbability
 
-from .control import settings, validated_prism
+from .control import manage_prism_backend, settings, validated_prism
 from .preferences import read_preferences
 from .reasoning import read_reasoning
 from .pulse_audio import AudioRouteChanged, echo_cancel, playback_latency_ms, prefer_high_fidelity_output, prepare_wireless_output, select_devices
@@ -213,7 +213,15 @@ async def listen(args, config, token):
                                                 prefer_default=prefs.get("microphone") == "")
                 route = await asyncio.to_thread(prefer_high_fidelity_output, *route)
                 await listen_route(args, config, token, prefs, route)
-                return
+                # A managed backend can close the acoustic stream normally
+                # during a restart. The listening service still owns it.
+                args.ready.unlink(missing_ok=True)
+                log_event(args.root, "microphone_reconnecting", reason="Prism closed the acoustic session.")
+                try:
+                    await asyncio.to_thread(manage_prism_backend, args.root, "start")
+                except RuntimeError as error:
+                    log_event(args.root, "prism_unavailable", reason=str(error)[:200])
+                await asyncio.sleep(3)
             except AudioRouteChanged as error:
                 log_event(args.root, "microphone_reconnecting", reason=str(error))
                 await asyncio.sleep(0.5)

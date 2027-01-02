@@ -243,6 +243,43 @@ def test_stable_native_prefix_keeps_progress_in_the_current_tool_message():
     assert "runtime_guidance" not in messages[-1]["content"]
 
 
+def test_prism_listener_reconnects_after_an_orderly_backend_close(monkeypatch, tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+
+    from sophon_harness import prism
+
+    ready = tmp_path / "voice.ready"
+    args = SimpleNamespace(root=tmp_path, ready=ready, source=None, sink=None)
+    routes, starts, waits = [], [], []
+
+    async def route_session(_args, _config, _token, _prefs, route):
+        assert not ready.exists()
+        routes.append(route)
+        if len(routes) == 2:
+            raise asyncio.CancelledError
+        ready.touch()
+
+    async def sleep(seconds):
+        assert not ready.exists()
+        waits.append(seconds)
+
+    monkeypatch.setattr(prism, "read_preferences", lambda _: {})
+    monkeypatch.setattr(prism, "select_devices", lambda *_args, **_kwargs: ("mic", "speaker"))
+    monkeypatch.setattr(prism, "prefer_high_fidelity_output", lambda *devices: devices)
+    monkeypatch.setattr(prism, "listen_route", route_session)
+    monkeypatch.setattr(prism, "manage_prism_backend", lambda *args: starts.append(args))
+    monkeypatch.setattr(prism, "log_event", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(prism.asyncio, "sleep", sleep)
+
+    asyncio.run(prism.listen(args, {}, "fixture-token"))
+
+    assert routes == [("mic", "speaker"), ("mic", "speaker")]
+    assert starts == [(tmp_path, "start")]
+    assert waits == [3]
+    assert not ready.exists()
+
+
 def test_device_clock_is_observed_in_the_current_acoustic_prompt():
     from scripts.run_prism_backend import compact_round_prompt
 
