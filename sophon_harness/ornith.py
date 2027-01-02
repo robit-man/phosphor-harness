@@ -181,6 +181,7 @@ class AudioTurn:
     recognition_review: dict | None = None
     reference_transcript: str | None = None
     reference_recognition: Future | None = None
+    live_address_decision: str | None = None
     camera_frame: dict | None = None
     conversational: bool = False
     admitted_public_reply: str | None = None
@@ -1633,14 +1634,42 @@ class OrnithBackplane:
     def review_live_delivery(self, messages, *, media, heard, cancelled):
         from training_suite.sophon_public_delivery import PUBLIC_DELIVERY_DECISIONS
 
+        if getattr(media, "live_address_decision", None) == "addressed":
+            messages = _system_instruction(messages, (
+                "This turn was admitted as directly addressed to Phosphor. Evaluate the proposal against the "
+                "current request and tool receipts. If the draft needs a different answer, choose revise."
+            ))
         return self._review_live_decision(messages, media, heard, cancelled,
                                           PUBLIC_DELIVERY_DECISIONS, "live_public_delivery_review")
 
     def review_live_address(self, messages, *, media, heard, cancelled):
-        from training_suite.sophon_public_delivery import PUBLIC_ADDRESS_DECISIONS
+        from training_suite.sophon_public_delivery import PUBLIC_ADDRESS_DECISIONS, live_delivery_heard
 
-        return self._review_live_decision(messages, media, heard, cancelled,
-                                          PUBLIC_ADDRESS_DECISIONS, "live_public_address_review")
+        decision = self._review_live_decision(messages, media, heard, cancelled,
+                                              PUBLIC_ADDRESS_DECISIONS, "live_public_address_review")
+        if decision == "quiet" and not cancelled.is_set() and (recognized := heard or live_delivery_heard(media)):
+            decision = self._recheck_live_address(messages, recognized, cancelled) or decision
+        if not cancelled.is_set():
+            media.live_address_decision = decision
+            return decision
+        return None
+
+    def _recheck_live_address(self, messages, heard, cancelled):
+        from .conversation_recovery import intent_messages
+
+        try:
+            evidence = json.loads(messages[-1]["content"])
+            history = [{"role": row["role"], "content": row["text"]} for row in evidence["recent_dialogue"]]
+            room_speech = evidence["recent_unaddressed_room_speech"]
+            prompt, choices = intent_messages(history, len(history), heard, recent_room_speech=room_speech,
+                                              structured=True)
+            result = self.classify_conversation(prompt, choices, cancelled=cancelled,
+                                                room_context=bool(room_speech), live_address_review=True)
+        except (httpx.HTTPError, RuntimeError, ValueError, TypeError, KeyError):
+            return None
+        if not cancelled.is_set():
+            return {"respond": "addressed", "repeat": "repeat"}.get(result)
+        return None
 
     def extract_live_repetition(self, messages, *, cancelled):
         if cancelled.is_set():
@@ -1989,6 +2018,9 @@ class OrnithBackplane:
             if self._timing.get() is not None:
                 self._timing.get()(phase="end", stage="independent_recognition", elapsed_s=round(time.monotonic()-started,3),
                                    character_count=len(reference or ""), thinking_enabled=False)
+            if not reference and media.live_address_decision == "quiet":
+                media.speculative_response = {"decision": "elsewhere", "speech": ""}
+                return None
             if not reference and not cancelled.is_set() and (media.hardware_reference or self.live_delegation):
                 try:
                     reference = self._recognize(pcm, retry_empty=True)["speech_transcript"]
@@ -2305,7 +2337,8 @@ class OrnithBackplane:
             return result["decision"], result["speech"]
         return "accept_verified" if result["decision"] == "accept" else result["decision"]
 
-    def classify_conversation(self, messages, choices, *, cancelled, deliberate=False, room_context=False, action_review=False, engaged_context=False, media=None):
+    def classify_conversation(self, messages, choices, *, cancelled, deliberate=False, room_context=False,
+                              action_review=False, engaged_context=False, media=None, live_address_review=False):
         # Identify the addressee before deciding whether the speaker's request
         # or the proposed response calls for this model's participation.
         if cancelled.is_set():
@@ -2398,6 +2431,8 @@ class OrnithBackplane:
         generation = {"chat_template_kwargs": {"enable_thinking": not review}}
         if not review:
             generation["reasoning_budget_tokens"] = 64
+        if live_address_review:
+            generation.update(timing_stage="live_address_recheck", review_timeout=LIVE_TEXT_REVIEW_READ_SECONDS)
         message = self._chat(messages, max_tokens=384 if review or media is not None else 224,
                              **generation,
                              response_format={"type": "json_schema", "json_schema": {
@@ -2457,7 +2492,7 @@ class OrnithBackplane:
                 decision["intent"] = "conversation"
         if task_speech and decision["intent"] == "conversation":
             self._admitted_conversation.set(data["latest_room_speech"])
-        if decision["addressee"] != "phosphor":
+        if decision["addressee"] != "phosphor" or (live_address_review and decision["invitation"] != "invited"):
             return "uncertain"
         if task_speech and decision["intent"] == "task":
             return "task", decision.get("acknowledgment", "")
