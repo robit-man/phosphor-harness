@@ -41,7 +41,7 @@ from training_suite.sophon_speculative_response import (
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
 from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, contains_prompt_echo, copied_caller_reply, control_present, grounded_addressee_evidence, partial_caller_reply, prefixed_caller_reply, prior_turn_outcomes, CONTROL_NAME
-from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, VOICE_CORE, compact_active_turn, compact_voice_tools, estimated_prompt_tokens,
+from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, VOICE_CORE, backend_chat_tokens, compact_active_turn, compact_voice_tools, estimated_prompt_tokens,
                                  fit_tool_menu, operator_request, recent_tool_names)
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
 from .learned_skills import FOLLOW_LINK
@@ -846,12 +846,7 @@ class OrnithBackplane:
             for key in ("tools", "tool_choice"):
                 if key in options:
                     body[key] = options[key]
-            rendered = self._post("/apply-template", json=body)
-            rendered.raise_for_status()
-            prompt = rendered.json()["prompt"]
-            tokenized = self._post("/tokenize", json={"content": prompt, "add_special": False})
-            tokenized.raise_for_status()
-            return len(tokenized.json()["tokens"])
+            return backend_chat_tokens(self._post, body)
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
             return None
 

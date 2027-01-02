@@ -161,3 +161,58 @@ def test_compact_encoding_schema_bounds_derived_records_without_mutating_adapter
     fact = compact["facts"]["items"]["properties"]
     assert fact["object"]["maxLength"] == 180
     assert fact["support"]["items"]["properties"]["quote"]["maxLength"] == 320
+
+
+def test_memory_consolidates_with_the_backend_token_budget_on_a_small_context(tmp_path, monkeypatch):
+    import json
+    import httpx
+    from portal.episodic_memory import ENCODING_POLICY, EpisodicMemoryService
+    from sophon_harness import dreaming, neural_memory
+    from sophon_harness.runtime_observatory import read_events
+
+    assert len(ENCODING_POLICY.encode()) > 2048
+    sync_client, async_client = httpx.Client, httpx.AsyncClient
+    source = "I keep the notebooks on the top shelf."
+    fact = {"subject": "notebooks", "predicate": "stored on", "object": "the top shelf",
+            "relation_type": "semantic", "epistemic_status": "explicit", "supersedes": [],
+            "support": [{"event_id": 1, "quote": source}]}
+    generated = []
+
+    def backend(request):
+        body = json.loads(request.content)
+        if request.url.path == "/tokenize":
+            count = 2500 if body["content"] == "rendered memory chat" else len(body["content"].encode()) // 4
+            return httpx.Response(200, json={"tokens": [0] * count})
+        if request.url.path == "/apply-template":
+            assert json.loads(body["messages"][-1]["content"])["current"]["text"] == source
+            return httpx.Response(200, json={"prompt": "rendered memory chat"})
+        assert request.url.path == "/v1/chat/completions"
+        generated.append(body["max_tokens"])
+        encoding = {"summary": "", "summary_support": [], "entities": [], "facts": [fact]}
+        chunk = {"choices": [{"delta": {"content": json.dumps(encoding)}}]}
+        return httpx.Response(200, text="data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n")
+
+    transport = httpx.MockTransport(backend)
+    monkeypatch.setattr(httpx, "Client", lambda **opts: sync_client(transport=transport, **opts))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **opts: async_client(transport=transport, **opts))
+    monkeypatch.setattr(EpisodicMemoryService, "_work", lambda _self: None)
+    monkeypatch.setattr(neural_memory, "start_idle_learning", lambda *_args, **_opts: None)
+    monkeypatch.setattr(dreaming, "power_facts", lambda: {"available": True, "external": True})
+    monkeypatch.setattr(dreaming, "gpu_thermal_slowdown", lambda _gpu: False)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "voice.ready").touch()
+    (state / "voice-activity.json").write_text('{"phase":"listening","since":-1000}')
+    memory = dreaming.create_local_memory(tmp_path, state, "http://127.0.0.1:1", 4096, "owner")
+    try:
+        current = memory._scope("device-owner")
+        event_id = current.store.append(event_key="storage", episode="one", modality="text",
+                                        authority="user_statement", actor="user", text=source)
+        assert memory._encode_one("device-owner", current)
+        assert current.store.events([event_id])[0]["encoded"]
+        assert generated == [4096 - 2500 - dreaming.IDLE_CONTEXT_MARGIN]
+        finished = [packet for packet in read_events(tmp_path, include_details=True)
+                    if packet["event"] == "memory_consolidation_finished"]
+        assert finished[0]["detail"] == "notebooks stored on the top shelf"
+    finally:
+        memory.close()

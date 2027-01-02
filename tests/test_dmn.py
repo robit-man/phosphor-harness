@@ -115,7 +115,7 @@ def test_owner_memory_worker_consolidates_reflects_and_yields(monkeypatch, tmp_p
     interrupted = Event()
     seen = []
 
-    def publish(_root, event):
+    def publish(_root, event, *, detail=None):
         if event["event"] == "memory_dmn_finished" and event["status"] == "ok":
             finished.set()
         if event["event"] == "memory_dmn_finished" and event["status"] == "interrupted":
@@ -143,8 +143,18 @@ def test_owner_memory_worker_consolidates_reflects_and_yields(monkeypatch, tmp_p
         delta = json.dumps({"choices": [{"delta": {"content": json.dumps(response)}}]})
         return httpx.Response(200, text=f"data: {delta}\n\ndata: [DONE]\n\n")
 
+    def tokenize(request):
+        payload = json.loads(request.content)
+        if request.url.path == "/apply-template":
+            return httpx.Response(200, json={"prompt": "\n".join(row["content"] for row in payload["messages"])})
+        assert request.url.path == "/tokenize"
+        return httpx.Response(200, json={"tokens": [0] * (len(payload["content"].encode()) // 4)})
+
     client = httpx.AsyncClient
+    tokenizer = httpx.Client
     monkeypatch.setattr(dreaming, "publish_runtime_event", publish)
+    monkeypatch.setattr(dreaming.httpx, "Client", lambda **kwargs: tokenizer(
+        transport=httpx.MockTransport(tokenize), **kwargs))
     monkeypatch.setattr(dreaming.httpx, "AsyncClient", lambda **kwargs: client(
         transport=httpx.MockTransport(request), **kwargs))
     monkeypatch.setattr(dreaming, "update_from_facts", lambda *args: None)

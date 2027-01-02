@@ -13,6 +13,21 @@ CHECKPOINT_GRAPH = "_phosphor_context_graph"
 SCREEN_OBSERVATION = "_phosphor_screen_observation"
 
 
+def backend_text_tokens(post, text):
+    response = post("/tokenize", json={"content": text, "add_special": False})
+    response.raise_for_status()
+    tokens = response.json()["tokens"]
+    if not isinstance(tokens, list):
+        raise ValueError("The backend returned an invalid token count.")
+    return len(tokens)
+
+
+def backend_chat_tokens(post, body):
+    rendered = post("/apply-template", json=body)
+    rendered.raise_for_status()
+    return backend_text_tokens(post, rendered.json()["prompt"])
+
+
 def operator_request(message):
     return message.get("role") == "user" and not (message.get(SCREEN_OBSERVATION) or message.get(CHECKPOINT))
 

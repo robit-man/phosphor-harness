@@ -15,6 +15,7 @@ import time
 
 import httpx
 
+from .context_compaction import backend_chat_tokens, backend_text_tokens
 from .control import read_json, write_file
 from .dmn import DefaultModeNetwork, POLICY as DMN_POLICY, SCHEMA as DMN_SCHEMA, memory_sources
 from .preferences import read_preferences
@@ -24,6 +25,7 @@ from .runtime_observatory import publish_runtime_event
 
 SUPPLIES = Path("/sys/class/power_supply")
 RESERVE = 50
+IDLE_CONTEXT_MARGIN = 16
 
 
 def compact_encoding_schema(schema):
@@ -48,6 +50,14 @@ def compact_encoding_schema(schema):
         support["maxItems"] = 2
         support["items"]["properties"]["quote"]["maxLength"] = 320
     return compact
+
+
+def idle_generation_limit(post, payload, context_tokens, output_tokens):
+    body = {key: payload[key] for key in ("messages", "chat_template_kwargs")}
+    available = context_tokens - backend_chat_tokens(post, body) - IDLE_CONTEXT_MARGIN
+    if available <= 0:
+        raise ValueError("Idle memory input consumes the context available for generation.")
+    return min(output_tokens, available)
 
 
 def power_facts(supplies=SUPPLIES):
@@ -191,6 +201,7 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
 
     budget = DreamPower(root, facts, IdlePowerBudget)
     dmn = DefaultModeNetwork(state / "dmn.json")
+    tokenizer = httpx.Client(base_url=backplane_url, timeout=3, trust_env=False)
 
     def emit(event, *, detail=None, **fields):
         if detail is None:
@@ -199,6 +210,12 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
             publish_runtime_event(root, {"event": event, **fields}, detail=detail)
 
     class LocalMemory(EpisodicMemoryService):
+        def close(self):
+            try:
+                super().close()
+            finally:
+                tokenizer.close()
+
         def cancel_encoding(self):
             with self._lock:
                 dmn.foreground()
@@ -392,7 +409,7 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
     def generate_idle(policy, packet, schema_name, schema, max_tokens, cancellation, admitted, *, event=None):
         payload = {"messages": [{"role": "system", "content": policy},
                                 {"role": "user", "content": packet}],
-                   "stream": True, "max_tokens": max_tokens, "temperature": 0,
+                   "stream": True, "temperature": 0,
                    "chat_template_kwargs": {"enable_thinking": False},
                    "response_format": {"type": "json_schema", "json_schema": {
                        "name": schema_name, "strict": True, "schema": schema}}}
@@ -444,10 +461,15 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
         started = time.monotonic()
         status = "interrupted"
         detail = {}
+        marked = False
         if event:
             emit(event + "_started", activity_id=activity_id, phase="start")
         try:
+            if cancellation.is_set() or not admitted() or budget.should_suspend():
+                return None
+            payload["max_tokens"] = idle_generation_limit(tokenizer.post, payload, physical_tokens, max_tokens)
             write_file(marker, "encoding\n" if event else "reflection\n")
+            marked = True
             result = asyncio.run(run())
             status = "ok" if result is not None else "interrupted"
             return result
@@ -456,14 +478,16 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
             detail["error_type"] = type(error).__name__
             raise
         finally:
-            marker.unlink(missing_ok=True)
+            if marked:
+                marker.unlink(missing_ok=True)
             if event:
                 emit(event + "_finished", activity_id=activity_id, phase="end",
                      status=status, elapsed_s=time.monotonic() - started, **detail)
 
     memory = LocalMemory(
         state / "episodic-memory", owner_session=owner, generate=encode, embed=term_vector,
-        admit=encoding_idle, physical_tokens=physical_tokens, power_budget=budget,
+        admit=encoding_idle, token_counter=lambda text: backend_text_tokens(tokenizer.post, text),
+        physical_tokens=physical_tokens, power_budget=budget,
         legacy_archive=legacy_archive,
     )
     from .neural_memory import start_idle_learning
