@@ -1982,6 +1982,23 @@ class OrnithBackplane:
         except (ValueError, RuntimeError, ValidationError, httpx.HTTPError):
             return None
 
+    def begin_live_recognition(self, media, cancelled):
+        if (self.recognition_worker is None or not media.pcm or media.image is not None or cancelled.is_set()):
+            return None
+        if media.reference_recognition is not None:
+            return media.reference_recognition
+        recognition = self.recognition_worker.submit(self.reference.recognize,
+                                                     _condition_recognition_pcm(media.pcm), cancelled)
+        media.reference_recognition = recognition
+
+        def record_reference(result):
+            if (not cancelled.is_set() and not result.cancelled() and result.exception() is None
+                    and media.reference_transcript is None):
+                media.reference_transcript = result.result()
+
+        recognition.add_done_callback(record_reference)
+        return recognition
+
     def prepare_speculative_conversation_media(self, history, audio_index, media, cancelled, *, on_speech_prefix=None,
                                                tools=(), max_new_tokens=768, on_speech_approved=None):
         """Start the trained direct response while independent recognition runs on the CPU."""
@@ -2006,17 +2023,9 @@ class OrnithBackplane:
             "stream-admission", "stream-incremental", "stream-private"}
         # Only the final span can authorize public delivery. Queue recognition
         # for replacement committed spans on the existing worker.
-        recognition = (None if preview_only else
-                       self.recognition_worker.submit(self.reference.recognize, _condition_recognition_pcm(pcm), cancelled))
-        media.reference_recognition = recognition
-
-        def record_reference(result):
-            if (not cancelled.is_set() and not result.cancelled() and result.exception() is None
-                    and media.reference_transcript is None):
-                media.reference_transcript = result.result()
-
-        if recognition is not None:
-            recognition.add_done_callback(record_reference)
+        recognition = None if preview_only else self.begin_live_recognition(media, cancelled)
+        if recognition is None and not preview_only:
+            return
         admission = None
         executor = None
         if parallel_admission:
