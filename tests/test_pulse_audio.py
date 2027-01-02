@@ -43,6 +43,25 @@ class PulseAudioTests(unittest.TestCase):
                 with self.assertRaises(AudioRouteChanged):
                     select_devices("alsa_input.usb-disconnected", None, sources, prefer_default=True)
 
+    def test_usb_reconnect_accepts_unique_same_card_playback_profile_and_renumbered_input(self):
+        card = "usb-SEEED_ReSpeaker_4_Mic_Array__UAC1.0_-00"
+        microphone = f"alsa_input.{card}.analog-surround-51"
+        digital = f"alsa_output.{card}.iec958-stereo.2"
+        analog = f"alsa_output.{card}.analog-stereo.3"
+        unrelated = "alsa_output.usb-Other-00.analog-stereo"
+        sources = [{"name": microphone + ".2"}, {"name": analog + ".monitor"}]
+        defaults = '{"default_source_name": "other", "default_sink_name": "%s"}' % analog
+        with patch("sophon_harness.pulse_audio._pactl", return_value=defaults), \
+                patch("sophon_harness.pulse_audio._inventory") as inventory:
+            inventory.return_value = [{"name": analog}, {"name": unrelated}]
+            self.assertEqual(select_devices(microphone, digital, sources), (microphone + ".2", analog))
+            inventory.return_value.append({"name": f"alsa_output.{card}.analog-surround-51.4"})
+            with self.assertRaises(AudioRouteChanged):
+                select_devices(microphone, digital, sources)
+            inventory.return_value = [{"name": unrelated}]
+            with self.assertRaises(AudioRouteChanged):
+                select_devices(microphone, digital, sources)
+
     def test_only_the_harness_capture_is_moved_back(self):
         sources = [{"index": 9, "name": "phosphor_input"}]
         streams = [

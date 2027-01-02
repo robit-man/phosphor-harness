@@ -104,6 +104,18 @@ def _new_route_name():
     return f'phosphor_duplex_{pid}_{birth}_{time.monotonic_ns()}' if birth is not None else f'phosphor_duplex_{pid}'
 
 
+def _usb_reconnect(configured, names):
+    profile = re.sub(r"\.\d+$", "", configured)
+    card, separator, _ = profile.rpartition(".")
+    if not separator:
+        return None
+    endpoints = [(name, re.sub(r"\.\d+$", "", name)) for name in names if not name.endswith(".monitor")]
+    candidates = [(name, endpoint) for name, endpoint in endpoints if endpoint.rpartition(".")[0] == card]
+    same_profile = [name for name, endpoint in candidates if endpoint == profile]
+    matches = same_profile or [name for name, _ in candidates]
+    return matches[0] if len(matches) == 1 else None
+
+
 def select_input(sources, configured, default):
     names = [source["name"] for source in sources]
     if configured is not None:
@@ -111,13 +123,7 @@ def select_input(sources, configured, default):
             return configured
         # PipeWire can change a USB input's profile when the device reconnects.
         # Only follow an unambiguous profile change on the same physical card.
-        if configured.startswith("alsa_input.usb-") and "." in configured:
-            card = configured.rsplit(".", 1)[0]
-            matches = [name for name in names if name.rsplit(".", 1)[0] == card
-                       and not name.endswith(".monitor")]
-            if len(matches) == 1:
-                return matches[0]
-        return None
+        return _usb_reconnect(configured, names) if configured.startswith("alsa_input.usb-") else None
     physical = [name for name in names if not name.endswith(".monitor") and (
         name.startswith(("alsa_input.", "bluez_input."))
     )]
@@ -143,14 +149,12 @@ def select_devices(source, sink, sources=None, *, prefer_default=False):
     microphone = select_input(sources, source, default_source)
     speaker = sink or defaults["default_sink_name"]
     if sink and sink.startswith("alsa_output.usb-"):
-        # A reconnected USB output may gain or lose a numeric instance suffix.
+        # PipeWire may renumber the endpoint or change its active profile.
         names = [item["name"] for item in _inventory("sinks")]
         if sink not in names:
-            base = re.sub(r"\.\d+$", "", sink)
-            matches = [name for name in names if re.sub(r"\.\d+$", "", name) == base]
-            if len(matches) != 1:
+            speaker = _usb_reconnect(sink, names)
+            if speaker is None:
                 raise AudioRouteChanged("waiting for the configured USB speaker")
-            speaker = matches[0]
     if sink and sink.startswith("bluez_output.") and sink != defaults["default_sink_name"]:
         # Bluetooth profile switches may change the sink's numeric suffix.
         prefix = sink.rsplit(".", 1)[0] + "."
