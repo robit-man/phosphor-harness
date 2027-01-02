@@ -243,6 +243,36 @@ def test_stable_native_prefix_keeps_progress_in_the_current_tool_message():
     assert "runtime_guidance" not in messages[-1]["content"]
 
 
+def test_prism_bounds_receipt_bodies_without_moving_the_active_audio(monkeypatch, tmp_path):
+    from scripts.run_prism_backend import compact_round_prompt
+
+    monkeypatch.setenv("PHOSPHOR_TOOL_OUTPUT_DIR", str(tmp_path))
+    request = {"role": "user", "content": "Inspect the earlier and current reports."}
+    large = {"role": "tool", "name": "read", "tool_call_id": "old", "content": json.dumps({
+        "status": "ok", "data": {"content": "Observed detail. " * 500},
+    })}
+    latest = {"role": "tool", "name": "read", "tool_call_id": "current", "content": json.dumps({
+        "status": "ok", "data": {"content": "Current result"},
+    })}
+    def call(identifier):
+        return {"role": "assistant", "content": "", "tool_calls": [
+            {"id": identifier, "type": "function", "function": {"name": "read", "arguments": {"id": identifier}}},
+        ]}
+
+    messages = [{"role": "system", "content": "Speak naturally."}, request,
+                call("old"), large, call("current"), latest]
+    prompt = compact_round_prompt(messages, [], 1, stable_native_prefix=True, receipt_prompt_budget=1_600)
+    assert prompt[1:3] == messages[1:3]
+    assert prompt[3]["tool_call_id"] == large["tool_call_id"]
+    preview = json.loads(prompt[3]["content"])
+    assert preview["status"] == "ok"
+    assert json.loads(Path(preview["data"]["full_receipt"]).read_text()) == [large]
+    assert json.loads(prompt[5]["content"])["data"] == {"content": "Current result"}
+    assert "full_receipt" not in large["content"]
+    compact_round_prompt(messages, [], 1, stable_native_prefix=True, receipt_prompt_budget=1_600)
+    assert len(list(tmp_path.glob("context-receipt-*.json"))) == 1
+
+
 def test_managed_prism_reloads_personality_on_each_native_round(tmp_path):
     from sophon_harness.personality import save_personality
     from scripts.run_prism_backend import compact_round_prompt

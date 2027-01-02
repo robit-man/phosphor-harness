@@ -267,6 +267,33 @@ def estimated_prompt_tokens(messages, tools):
     return size(messages) + size(tools) + 12 * len(messages)
 
 
+def compact_receipt_bodies(messages, tools, budget):
+    """Keep native call pairing and the current audio index while bounding receipt text."""
+    estimate = estimated_prompt_tokens(messages, tools)
+    if estimate <= budget:
+        return messages
+    previews = {entry["id"]: entry for entry in receipt_previews(messages, full_result_limit=500)}
+    prompt = list(messages)
+    for index, message in enumerate(messages):
+        if estimate <= budget:
+            break
+        if message.get("role") != "tool" or len(message.get("content", "")) <= 1000:
+            continue
+        preview = previews.get(message.get("tool_call_id"))
+        if preview is None or not (archive := _store([message], "context-receipt")):
+            continue
+        summary = {
+            "status": preview["status"],
+            "data": {"receipt_preview": preview["result"], "full_receipt": archive},
+            "runtime_guidance": "Read the full receipt when its details are needed.",
+        }
+        content = json.dumps(summary, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
+        if len(content) < len(message["content"]):
+            prompt[index] = {**message, "content": content}
+            estimate -= (len(message["content"]) - len(content)) // 3
+    return prompt
+
+
 def recent_tool_names(messages):
     recent = []
     current = max((index for index, message in enumerate(messages) if operator_request(message)), default=-1)

@@ -319,8 +319,9 @@ def compact_live_prompt(instructions):
 
 
 def compact_round_prompt(messages, visible_tools, audio_index, *, personality_root=None, affect_available=False,
-                         stable_native_prefix=False, managed_system_message=None):
+                         stable_native_prefix=False, managed_system_message=None, receipt_prompt_budget=12_000):
     """Let the native model choose when its actual receipts satisfy the request."""
+    from sophon_harness.context_compaction import compact_receipt_bodies
     from sophon_harness.tools import current_turn
     from sophon_harness.tool_workflows import receipt_progress
 
@@ -342,6 +343,8 @@ def compact_round_prompt(messages, visible_tools, audio_index, *, personality_ro
             system, *history = messages
             messages = [{**system, "content": system["content"] + suffix}, *history]
     turn = current_turn(messages, audio_index)
+    if receipt_prompt_budget is not None:
+        messages = compact_receipt_bodies(messages, visible_tools, receipt_prompt_budget)
     if not any(message.get("role") == "tool" for message in turn):
         return messages
     system, *history = messages
