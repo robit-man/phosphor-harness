@@ -86,7 +86,7 @@ def receipt_previews(messages, *, full_result_limit=0, call_limit=260, result_li
             envelope = {"data": message.get("content")}
         if not isinstance(envelope, dict):
             envelope = {"data": envelope}
-        result = envelope.get("data")
+        result = envelope.get("data", envelope)
         step = {"id": message.get("tool_call_id"), "tool": name, "call": _preview(arguments, call_limit),
                 "status": envelope.get("status")}
         if full_result_limit and len(json.dumps(result, ensure_ascii=False)) <= full_result_limit:
@@ -94,7 +94,7 @@ def receipt_previews(messages, *, full_result_limit=0, call_limit=260, result_li
         elif isinstance(result, dict):
             important = ("path", "destination", "cwd", "exit_code", "error", "message", "cause", "retry_mode",
                          "effect_verified", "filesystem_change_verified", "full_output", "output_artifacts",
-                "title", "final_url", "playback_status", "available_tools", "stdout", "stderr", "content")
+                "title", "final_url", "playback_status", "available_tools", "entries", "stdout", "stderr", "content")
             step["result"] = {key: _preview(result[key], 220) for key in important if key in result}
             if not step["result"]:
                 step["result"] = _preview(result, result_limit)
@@ -267,6 +267,25 @@ def estimated_prompt_tokens(messages, tools):
     return size(messages) + size(tools) + 12 * len(messages)
 
 
+def _bounded_workspace_page(content):
+    """Keep a read reopenable through the same path and character offset."""
+    try:
+        result = json.loads(content)
+    except ValueError:
+        return None
+    if not isinstance(result, dict) or result.get("action") != "read":
+        return None
+    text = result.get("content")
+    offset, total = result.get("offset_chars"), result.get("total_chars")
+    if not isinstance(text, str) or type(offset) is not int or type(total) is not int:
+        return None
+    if len(text) <= 2400:
+        return content
+    page = text[:2400]
+    result.update(content=page, next_offset_chars=offset + len(page), truncated=offset + len(page) < total)
+    return json.dumps(result, ensure_ascii=False)
+
+
 def compact_receipt_bodies(messages, tools, budget):
     """Keep native call pairing and the current audio index while bounding receipt text."""
     estimate = estimated_prompt_tokens(messages, tools)
@@ -280,14 +299,19 @@ def compact_receipt_bodies(messages, tools, budget):
         if message.get("role") != "tool" or len(message.get("content", "")) <= 1000:
             continue
         preview = previews.get(message.get("tool_call_id"))
-        if preview is None or not (archive := _store([message], "context-receipt")):
+        if preview is None:
             continue
-        summary = {
-            "status": preview["status"],
-            "data": {"receipt_preview": preview["result"], "full_receipt": archive},
-            "runtime_guidance": "Read the full receipt when its details are needed.",
-        }
-        content = json.dumps(summary, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
+        content = _bounded_workspace_page(message["content"]) if preview["tool"] == "workspace_file" else None
+        if content is None:
+            if not (archive := _store([message], "context-receipt")):
+                continue
+            summary = {
+                "status": preview["status"],
+                "data": {"receipt_preview": preview["result"], "full_receipt": archive},
+                "runtime_guidance": "Read the full receipt when its details are needed.",
+            }
+            content = json.dumps(summary, ensure_ascii=False)
+        content = content.replace("<", r"\u003c").replace(">", r"\u003e")
         if len(content) < len(message["content"]):
             prompt[index] = {**message, "content": content}
             estimate -= (len(message["content"]) - len(content)) // 3
