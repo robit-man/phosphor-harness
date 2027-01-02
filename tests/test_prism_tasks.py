@@ -101,7 +101,8 @@ def test_live_task_controls_and_task_local_leases_share_durable_state(tmp_path, 
     }
 
 
-def test_installed_prism_dependencies_start_and_stop_the_resident_workers(tmp_path):
+def test_installed_prism_workers_share_an_owner_but_keep_task_local_sessions(tmp_path, monkeypatch):
+    from harness.background_agent import BackgroundAgent, _background_portal_session
     from portal import app as adapter_app
     from sophon_harness.portal_server import read_token
     from sophon_harness.prism_tasks import PrismTaskService, prism_task_worker_ready
@@ -109,7 +110,16 @@ def test_installed_prism_dependencies_start_and_stop_the_resident_workers(tmp_pa
     adapter = Path(adapter_app.__file__).resolve().parent.parent
     (tmp_path / "installed.json").write_text(json.dumps({"sources": str(adapter.parent)}))
     token_file = tmp_path / "portal.token"
-    read_token(token_file, create=True)
+    token = read_token(token_file, create=True)
+    expected = sha256(b"omni-voice-session\0" + token.encode()).hexdigest()
+    sessions = []
+    initialize = BackgroundAgent.__init__
+
+    def record_session(agent, **options):
+        initialize(agent, **options)
+        sessions.append(agent._portal_session_seed)
+
+    monkeypatch.setattr(BackgroundAgent, "__init__", record_session)
 
     class IdleBackplane:
         def complete_turn(self, *_args, **_options):
@@ -120,4 +130,7 @@ def test_installed_prism_dependencies_start_and_stop_the_resident_workers(tmp_pa
     })
     with service.running():
         assert prism_task_worker_ready(tmp_path)
+        assert sessions == [expected, expected]
+        assert _background_portal_session(sessions[0], "task-a") == _background_portal_session(sessions[1], "task-a")
+        assert _background_portal_session(sessions[0], "task-a") != _background_portal_session(sessions[1], "task-b")
     assert not prism_task_worker_ready(tmp_path)

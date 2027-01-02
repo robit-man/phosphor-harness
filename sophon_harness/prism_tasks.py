@@ -1,6 +1,7 @@
 """Run the portal's durable workers on the resident Prism text backplane."""
 
 from contextlib import contextmanager
+from hashlib import sha256
 import importlib
 import json
 import os
@@ -64,6 +65,8 @@ class PrismTaskService:
 
         worker_module, store_type = _task_modules(self.root)
         token_file = Path(self.settings["token_file"])
+        token = read_acoustic_token(token_file)
+        owner_session = sha256(b"omni-voice-session\0" + token.encode()).hexdigest()
         task_state = token_file.parent
         store = store_type(task_state / TASK_STORE)
         marker = task_state / TASK_READINESS
@@ -109,7 +112,7 @@ class PrismTaskService:
         try:
             for _ in range(self.workers):
                 agent = ResidentWorker(
-                    store=store, portal_url=self.settings["url"], token=read_acoustic_token(token_file),
+                    store=store, portal_url=self.settings["url"], token=token, portal_session_id=owner_session,
                     model="prism-native", foreground_active=self.admission.live, stop=Event(),
                     on_complete=lambda task: announce("background_task_finished", task),
                     on_progress=lambda task: announce("background_task_progress", task),
