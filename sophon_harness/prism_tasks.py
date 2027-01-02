@@ -1,0 +1,130 @@
+"""Run the portal's durable workers on the resident Prism text backplane."""
+
+from contextlib import contextmanager
+import importlib
+import json
+import os
+from pathlib import Path
+import sys
+from threading import Event
+
+from .context_compaction import compact_receipt_bodies
+from .control import read_json, write_file
+from .runtime_observatory import publish_runtime_event
+from .task_inference import TaskInference
+
+
+TASK_STORE = "native-voice-tasks.json"
+TASK_READINESS = "native-voice-tasks.ready.json"
+
+
+def _process_start(pid):
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+
+
+def prism_task_worker_ready(state):
+    try:
+        marker = read_json(state / TASK_READINESS, {})
+        pid = marker.get("pid") if isinstance(marker, dict) else None
+        if type(pid) is not int or pid <= 0:
+            return False
+        return marker.get("start") == _process_start(pid)
+    except (OSError, IndexError, ValueError):
+        return False
+
+
+def _task_modules(installed_root):
+    installed = read_json(installed_root / "installed.json", {})
+    checkout = Path(installed["sources"]) / "qwen_omni_adapters"
+    sys.path.insert(0, str(checkout))
+    try:
+        worker = importlib.import_module("harness.background_agent")
+        store = importlib.import_module("portal.background_tasks")
+    finally:
+        sys.path.remove(str(checkout))
+    if any(not Path(module.__file__).resolve().is_relative_to(checkout.resolve()) for module in (worker, store)):
+        raise ImportError("Prism durable tasks require the pinned portal and worker sources")
+    return worker, store.BackgroundTaskStore
+
+
+class PrismTaskService:
+    def __init__(self, root, backplane, settings, *, workers=2):
+        self.root = root
+        self.backplane = backplane
+        self.settings = settings
+        self.workers = workers
+        self.admission = TaskInference()
+
+    @contextmanager
+    def running(self):
+        from training_suite.models.qwen4_audio_backplane import TURN_REASONING
+        from training_suite.models.native_turn import NativeAssistantFormatError
+        from training_suite.sophon_acoustic_websocket import read_acoustic_token
+        from training_suite.sophon_runtime import _with_system_notice
+
+        worker_module, store_type = _task_modules(self.root)
+        token_file = Path(self.settings["token_file"])
+        task_state = token_file.parent
+        store = store_type(task_state / TASK_STORE)
+        marker = task_state / TASK_READINESS
+        service = self
+
+        class ResidentWorker(worker_module.BackgroundAgent):
+            def _chat(self, payload):
+                messages = payload["messages"]
+                if any(message.get("images") for message in messages):
+                    raise worker_module._MalformedToolCall(
+                        "Use structured observations from the desktop or browser tool for this text task."
+                    )
+                tools = payload.get("tools") or []
+                messages = compact_receipt_bodies(messages, tools, 12_000)
+                if tools and payload.get("tool_choice") == "required":
+                    messages, _ = _with_system_notice(
+                        messages, None, "Use a listed native tool for the next step in the current task."
+                    )
+                with service.admission.background(self.stop) as cancelled:
+                    if cancelled.is_set():
+                        raise worker_module._ForegroundPreempted("Task decoder is stopping")
+                    reasoning = TURN_REASONING.set("low" if payload.get("think") else "off")
+                    try:
+                        turn = service.backplane.complete_turn(
+                            messages, media=None, tools=tools, audio_index=None,
+                            max_new_tokens=payload["options"]["num_predict"], cancelled=cancelled,
+                        )
+                    except NativeAssistantFormatError as error:
+                        raise worker_module._MalformedToolCall(str(error)) from error
+                    finally:
+                        TURN_REASONING.reset(reasoning)
+                    if cancelled.is_set() or turn is None:
+                        raise worker_module._ForegroundPreempted("Task decoder yielded to live speech")
+                return {"message": turn.as_message(), "done": True}
+
+        def announce(event, task):
+            publish_runtime_event(self.root, {
+                "event": event, "channel": "TASKS", "task_id": task.get("task_id"),
+                "status": task.get("status"), "stage": task.get("current_stage"),
+            })
+
+        workers = []
+        try:
+            for _ in range(self.workers):
+                agent = ResidentWorker(
+                    store=store, portal_url=self.settings["url"], token=read_acoustic_token(token_file),
+                    model="prism-native", foreground_active=self.admission.live, stop=Event(),
+                    on_complete=lambda task: announce("background_task_finished", task),
+                    on_progress=lambda task: announce("background_task_progress", task),
+                    manage_execute_audit=False,
+                )
+                agent.start()
+                workers.append(agent)
+            identity = {"pid": os.getpid(), "start": _process_start(os.getpid())}
+            write_file(marker, json.dumps(identity) + "\n")
+            yield
+        finally:
+            for agent in workers:
+                agent.stop.set()
+            self.admission.cancel_background()
+            for agent in workers:
+                agent.close()
+            if (status := read_json(marker, {})).get("pid") == os.getpid():
+                marker.unlink(missing_ok=True)

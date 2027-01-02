@@ -394,7 +394,7 @@ def install_compact_voice_context(profile=None, *, port=None, token_file=None):
     try:
         from sophon_harness import tools
         from sophon_harness.acoustic_history import with_acoustic_history
-        from training_suite import sophon_harness_session
+        from training_suite import sophon_harness_session, sophon_native_server
     except ImportError:
         return
 
@@ -408,7 +408,10 @@ def install_compact_voice_context(profile=None, *, port=None, token_file=None):
     managed = advertised_prism_system_message(root, profile or {}, port, token_file)
     if managed is not None:
         from sophon_harness.episode_recording import managed_prism_tools
+        from sophon_harness.prism_tasks import PrismTaskService
+
         tools.PortalTools = managed_prism_tools(tools.PortalTools, root)
+        sophon_native_server.managed_task_service = partial(PrismTaskService, root)
     sophon_harness_session.phosphor_round_prompt = partial(compact_round_prompt, personality_root=root,
                                                            affect_available=bool((profile or {}).get("speech_affect")),
                                                            stable_native_prefix=bool((profile or {}).get("qwen4", {}).get("stable_native_prefix")),

@@ -114,7 +114,7 @@ CORE_TOOLS = (
 # Native Prism has expensive audio-prefill and host expert decode. Keep the common
 # direct capabilities visible; the typed discovery gateway exposes the full catalog.
 PRISM_CORE_TOOLS = (
-    "shell", "tool_search", "get_current_time", "get_user_location", "safe_math_eval",
+    "shell", "tool_search", "background_task", "get_current_time", "get_user_location", "safe_math_eval",
     "web_search", "web_fetch", "browser_interact", "computer", "request_camera_view", "get_memory_activity", "get_runtime_activity", "get_identity_context", "remember_person", "recall_perception", "forget_person", "recall_learned_memory",
 )
 # None leaves native tool use unbounded: a turn ends when the model answers or is cancelled.
@@ -436,6 +436,7 @@ class PortalTools:
                 definition = {**definition, "function": {**function, "description": (
                     "Run a Bash command on this device. Compose installed commands and read their output. "
                     "A receipt includes the working directory, exit status, stdout, and stderr. "
+                    "For larger file content, pass a bounded section through stdin and verify the resulting file. "
                     "With mutate_filesystem, include mutation_paths for the files or directories you expect to change. "
                     "Use a concise read-only command for inspection or verification. Resolve existing paths with actual file listings; capitalization in a speech recognition hypothesis is tentative. For availability checks, "
                     "inspect existing executable or package metadata. Commands that download or install packages "
@@ -697,7 +698,7 @@ class PortalTools:
 
     @staticmethod
     def _voice_resource_context(resources, directory, observations, names, media=None, *, stable_prefix=False):
-        changing = {"activity_state", "memory_state", "learned_procedure_catalog"}
+        changing = {"activity_state", "memory_state", "learned_procedure_catalog", "background_tasks"}
         persistent = ({key: value for key, value in observations.items() if key not in changing}
                       if stable_prefix else observations)
         context = resource_context(resources, visual_session="request_camera_view" in names,
@@ -708,6 +709,11 @@ class PortalTools:
                         "Use computer for screen input and verification. The camera sees physical surroundings.")
         current = resource_context({}, visual_session=False, observations={key: value for key, value in observations.items()
                                                                                  if key in changing}) if stable_prefix else ""
+        if "background_task" in names:
+            context += (" Hand sustained, multi-step work off with background_task. Give it the caller's full objective "
+                        "and concrete completion criteria. Acknowledge a queued task briefly and stay available for "
+                        "live conversation. Use its task ID to check verified progress or pass through an addressed "
+                        "correction. A task acceptance receipt establishes only that the request was queued.")
         if "get_runtime_activity" in names or "get_memory_activity" in names:
             context += (" Your local runtime exposes observable information flow, memory records and consolidation activity. "
                         "Use the relevant introspection or recall capabilities to ground claims about your own current state, "
@@ -1126,6 +1132,14 @@ class PortalTools:
 
         def invoke_dispatch(call, cancelled):
             request = getattr(media, "user_text", None) or messages[-1].get("content", "")
+            if call.name == "background_task" and call.arguments.get("action") == "update" and media is not None:
+                from dataclasses import replace
+                from training_suite.sophon_public_delivery import live_delivery_heard
+
+                if guidance := live_delivery_heard(media):
+                    arguments = {**call.arguments, "guidance": guidance[:4000]}
+                    result = self.dispatch(replace(call, arguments=arguments), cancelled)
+                    return replace(result, call=call)
             if call.name == "delegate":
                 if cancelled.is_set():
                     return NativeToolResult(call, "cancelled", None)

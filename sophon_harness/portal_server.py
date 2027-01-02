@@ -87,15 +87,19 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
     from flask import abort, jsonify, request
     from harness.location import BrowserLocationProvider
     from portal.app import PortalConfig, create_app
+    from portal.background_tasks import BackgroundTaskStore
     from portal.documents import DocumentError, MAX_DOCUMENT_BYTES, SessionDocumentStore
     from portal.episodic_memory import MemoryCapture
     from portal.terminals import TerminalError, TerminalStore
     from portal.tools import SessionLocationStore, SessionWorkspaceStore, ToolInputError, WebToolSuite, TOOL_FAMILIES
+    from .prism_tasks import TASK_STORE, prism_task_worker_ready
     from .resources import camera_nodes, host_resources
 
     token = read_token(state / "portal.token", create=True)
     owner = hashlib.sha256(b"omni-voice-session\0" + token.encode()).hexdigest()
     adapter_client = None
+    managed_prism = helper_url is None and backplane_url is None
+    task_store = BackgroundTaskStore(state / TASK_STORE) if managed_prism else None
     if helper_url is None and backplane_url is not None:
         helper_origin = "http://127.0.0.1:9"
         helper_url = helper_origin + "/api/chat"
@@ -105,7 +109,7 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         adapter_health_url="", comprehension_health_url="", tts_health_url="",
         ollama_health_url="", model="sophon-4b", access_token=token,
         remote_camera_enabled=enable_camera, remote_camera_devices=camera_devices,
-        background_task_path=state / "tasks.json",
+        background_task_path=state / (TASK_STORE if managed_prism else "tasks.json"),
         tool_workspace_root=workspace, file_delivery_roots=(workspace,),
         file_delivery_root=state / "deliveries", mcp_enabled=True, mcp_root=state / "mcp",
         session_log_dir=state / "diagnostics", episodic_memory_enabled=episodic_memory,
@@ -269,6 +273,36 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
             ("/api/tools/", "/api/mcp/servers", "/api/files/")
         ):
             abort(404)
+
+    if managed_prism:
+        def voice_task_owner():
+            return (hmac.compare_digest(request.headers.get("Authorization", ""), f"Bearer {token}")
+                    and hmac.compare_digest(request.cookies.get("omni_portal_session", ""), owner))
+
+        @app.before_request
+        def authorize_voice_task_controls():
+            if request.path == "/api/tools/background_task/call" and not voice_task_owner():
+                abort(403)
+
+        @app.after_request
+        def project_voice_task_state(response):
+            if request.path in {"/api/status", "/api/tools"} and response.is_json and not voice_task_owner():
+                data = response.get_json()
+                if isinstance(data, dict):
+                    if "tasks" in data:
+                        data["tasks"] = []
+                    if isinstance(data.get("tools"), list):
+                        data["tools"] = [tool for tool in data["tools"]
+                                         if tool.get("function", {}).get("name") != "background_task"]
+                    response.set_data(json.dumps(data))
+            if request.path == "/api/tools/background_task/call" and response.is_json:
+                data = response.get_json()
+                if isinstance(data, dict) and isinstance(data.get("result"), dict):
+                    result = data["result"]
+                    if result.get("accepted") is True:
+                        result["worker_ready"] = prism_task_worker_ready(state)
+                        response.set_data(json.dumps(data))
+            return response
 
     if voice_enrollment is not None:
         from .voice_source_api import register_voice_sources
@@ -447,6 +481,15 @@ def make_app(checkout: Path, state: Path, workspace: Path, *, enable_camera: boo
         resources = host_resources(camera_count=len(current_cameras()), observations=observations)
         resources["memory_status"] = 1
         resources["runtime_status"] = 1
+        if task_store is not None and voice_task_owner():
+            scope = hashlib.sha256(owner.encode()).hexdigest()
+            tasks = [task for task in task_store.list() if task.get("origin_scope") == scope]
+            observations["background_tasks"] = {
+                "worker_ready": prism_task_worker_ready(state),
+                "recent": [{"task_id": task["task_id"], "status": task["status"],
+                            "objective": task.get("objective", "")[:360], "current_stage": task.get("current_stage")}
+                           for task in sorted(tasks, key=lambda task: task.get("updated_at", 0), reverse=True)[:4]],
+            }
         if memory is not None:
             resources["episodic_memory"] = 1
             try:
