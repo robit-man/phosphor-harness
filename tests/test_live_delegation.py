@@ -236,35 +236,44 @@ def test_live_public_reviews_have_separate_bounded_uncached_requests(monkeypatch
     ]
 
 
-@pytest.mark.parametrize(("heard", "addressee", "invitation", "evidence_kind", "quote", "expected"), [
-    ("Could you set a reminder?", "phosphor", "invited", "engaged", "", "addressed"),
-    ("Morgan, could you reopen the window?", "elsewhere", "no_invitation", "other_address", "Morgan", "quiet"),
-    ("I wonder what time it is.", "phosphor", "uncertain", "uncertain", "", "quiet"),
+@pytest.mark.parametrize(("heard", "verdict", "expected"), [
+    ("Could you set a reminder?", "addressed", "addressed"),
+    ("Morgan, could you reopen the window?", "quiet", "quiet"),
+    ("I wonder what time it is.", "quiet", "quiet"),
+    ("Would you read this aloud? First, check the label.", "repeat", "repeat"),
+    ("Is anyone there?", None, "quiet"),
 ])
-def test_quiet_review_rechecks_recognized_speech_for_an_invitation(
-        monkeypatch, heard, addressee, invitation, evidence_kind, quote, expected):
+def test_quiet_review_rechecks_recognized_speech_for_an_invitation(monkeypatch, heard, verdict, expected):
     from training_suite.sophon_public_delivery import public_address_prompt
 
     monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
     requests = []
+    room_speech = ["I can put it away later."]
+    media = AudioTurn(bytes(3200))
 
     def review(request):
         payload = json.loads(request.content)
         requests.append(payload)
         if len(requests) == 1:
+            assert isinstance(payload["messages"][-1]["content"], list)
+            # The independent recognizer completes during the audio review.
+            media.reference_transcript = heard
             return response('{"decision":"quiet"}')
-        assert json.loads(payload["messages"][-1]["content"])["latest_room_speech"] == heard
+        evidence = json.loads(payload["messages"][-1]["content"])
+        assert evidence["latest_speech"] == heard
+        assert evidence["recent_unaddressed_room_speech"] == room_speech
         assert request.extensions["timeout"]["read"] == 15
         assert payload["id_slot"] == 1 and not payload["cache_prompt"]
-        return response(json.dumps({"addressee": addressee, "invitation": invitation, "evidence_kind": evidence_kind,
-                                    "addressee_evidence": quote, "intent": "conversation"}))
+        assert payload["max_tokens"] == requests[0]["max_tokens"]
+        assert payload["chat_template_kwargs"]["enable_thinking"] is False
+        assert "reasoning_budget_tokens" not in payload
+        if verdict is None:
+            raise httpx.ReadTimeout("address review timed out", request=request)
+        return response(json.dumps({"decision": verdict}))
 
-    media = AudioTurn(bytes(3200))
     with OrnithBackplane("http://127.0.0.1", "phosphor", transport=httpx.MockTransport(review)) as model:
-        # The independent recognizer completed while the audio review was in progress.
-        media.reference_transcript = heard
-        assert model.review_live_address(public_address_prompt([], 0, ""), media=media, heard="",
-                                         cancelled=Event()) == expected
+        prompt = public_address_prompt([], 0, "", room_speech)
+        assert model.review_live_address(prompt, media=media, heard="", cancelled=Event()) == expected
     assert media.live_address_decision == expected
     assert len(requests) == 2
 

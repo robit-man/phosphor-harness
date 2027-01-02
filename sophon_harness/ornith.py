@@ -1648,28 +1648,34 @@ class OrnithBackplane:
         decision = self._review_live_decision(messages, media, heard, cancelled,
                                               PUBLIC_ADDRESS_DECISIONS, "live_public_address_review")
         if decision == "quiet" and not cancelled.is_set() and (recognized := heard or live_delivery_heard(media)):
-            decision = self._recheck_live_address(messages, recognized, cancelled) or decision
+            decision = self._recheck_live_address(messages, media, recognized, cancelled) or decision
         if not cancelled.is_set():
             media.live_address_decision = decision
             return decision
         return None
 
-    def _recheck_live_address(self, messages, heard, cancelled):
-        from .conversation_recovery import intent_messages
+    def _recheck_live_address(self, messages, media, heard, cancelled):
+        from training_suite.sophon_public_delivery import PUBLIC_ADDRESS_DECISIONS
 
+        # Reconsider the invitation with the recognized words. Leave intent
+        # and the answer to the turn itself so this remains a short decision.
         try:
             evidence = json.loads(messages[-1]["content"])
-            history = [{"role": row["role"], "content": row["text"]} for row in evidence["recent_dialogue"]]
-            room_speech = evidence["recent_unaddressed_room_speech"]
-            prompt, choices = intent_messages(history, len(history), heard, recent_room_speech=room_speech,
-                                              structured=True)
-            result = self.classify_conversation(prompt, choices, cancelled=cancelled,
-                                                room_context=bool(room_speech), live_address_review=True)
-        except (httpx.HTTPError, RuntimeError, ValueError, TypeError, KeyError):
+            evidence["latest_speech"] = heard
+            encoded = json.dumps(evidence).replace("<", r"\u003c").replace(">", r"\u003e")
+            prompt = [{"role": "system", "content": (
+                "Review whether the latest recognized speech invites Phosphor to participate. "
+                "Use the words and recent dialogue as evidence, including any recent dialogue among other people. "
+                "Choose addressed only for a clear invitation, such as a directed question, greeting, request, "
+                "or follow-up in an active exchange. The speaker need not say the assistant's name. "
+                "Choose repeat for a directed request to render supplied words. Choose quiet for ambiguous speech, "
+                "speech addressed elsewhere, an overheard quotation, or talk without an invitation."
+            )}, {"role": "user", "content": encoded}]
+            result = self._review_live_decision(prompt, media, heard, cancelled,
+                                                PUBLIC_ADDRESS_DECISIONS, "live_address_recheck")
+        except (RuntimeError, ValueError, TypeError):
             return None
-        if not cancelled.is_set():
-            return {"respond": "addressed", "repeat": "repeat"}.get(result)
-        return None
+        return result if not cancelled.is_set() and result in PUBLIC_ADDRESS_DECISIONS else None
 
     def extract_live_repetition(self, messages, *, cancelled):
         if cancelled.is_set():
@@ -2338,7 +2344,7 @@ class OrnithBackplane:
         return "accept_verified" if result["decision"] == "accept" else result["decision"]
 
     def classify_conversation(self, messages, choices, *, cancelled, deliberate=False, room_context=False,
-                              action_review=False, engaged_context=False, media=None, live_address_review=False):
+                              action_review=False, engaged_context=False, media=None):
         # Identify the addressee before deciding whether the speaker's request
         # or the proposed response calls for this model's participation.
         if cancelled.is_set():
@@ -2431,8 +2437,6 @@ class OrnithBackplane:
         generation = {"chat_template_kwargs": {"enable_thinking": not review}}
         if not review:
             generation["reasoning_budget_tokens"] = 64
-        if live_address_review:
-            generation.update(timing_stage="live_address_recheck", review_timeout=LIVE_TEXT_REVIEW_READ_SECONDS)
         message = self._chat(messages, max_tokens=384 if review or media is not None else 224,
                              **generation,
                              response_format={"type": "json_schema", "json_schema": {
@@ -2492,7 +2496,7 @@ class OrnithBackplane:
                 decision["intent"] = "conversation"
         if task_speech and decision["intent"] == "conversation":
             self._admitted_conversation.set(data["latest_room_speech"])
-        if decision["addressee"] != "phosphor" or (live_address_review and decision["invitation"] != "invited"):
+        if decision["addressee"] != "phosphor":
             return "uncertain"
         if task_speech and decision["intent"] == "task":
             return "task", decision.get("acknowledgment", "")
