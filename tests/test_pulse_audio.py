@@ -353,6 +353,34 @@ def test_upgrade_recovers_the_live_reserved_card_from_old_audio_arguments(tmp_pa
     assert alsa_duplex.installed_route(tmp_path, microphone, speaker) is None
 
 
+def test_upgrade_preserves_reserved_card_after_desktop_loses_its_capture_profile(tmp_path, monkeypatch):
+    import json
+    from sophon_harness import alsa_duplex
+
+    source = "alsa_input.usb-Array.analog-surround-51"
+    sink = "alsa_output.usb-Array.analog-stereo"
+    card = {"name": "alsa_card.usb-Array", "active_profile": "output-only", "profiles": {"duplex": {}}}
+    devices = {"cards": [card], "sources": [], "sinks": [{"name": sink, "state": "SUSPENDED"}]}
+    record = alsa_duplex.profile_record(tmp_path)
+    record.parent.mkdir()
+    reservation = {"card": card["name"], "profile": "duplex", "source": source, "sink": sink}
+    record.write_text(json.dumps(reservation))
+    (record.parent / "voice.ready").touch()
+    monkeypatch.setattr(alsa_duplex, "_inventory", devices.get)
+    switch = unittest.mock.Mock()
+    monkeypatch.setattr(alsa_duplex, "_pactl", switch)
+
+    assert alsa_duplex.installed_route(tmp_path, source, sink) == (source, sink, 6)
+    alsa_duplex.restore_profile(tmp_path, source=source, sink=sink)
+    switch.assert_called_once_with("set-card-profile", card["name"], "duplex")
+
+    record.write_text(json.dumps(reservation))
+    devices["sinks"][0]["state"] = "RUNNING"
+    alsa_duplex.restore_profile(tmp_path, source=source, sink=sink)
+    switch.assert_called_once()
+    assert record.is_file()
+
+
 def test_hardware_echo_keeps_the_selected_mic_during_silence():
     import numpy as np
     import pytest

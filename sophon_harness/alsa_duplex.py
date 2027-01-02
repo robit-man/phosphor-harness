@@ -17,23 +17,32 @@ def profile_record(root):
     return Path(root) / "state" / "alsa-duplex.json"
 
 
+def _matches_reservation(saved, source, sink):
+    return all(not configured or configured == active or _usb_reconnect(configured, [active]) is not None
+               for configured, active in ((source, saved["source"]), (sink, saved["sink"])))
+
+
+def _desktop_capture_available(saved):
+    return any(_usb_reconnect(saved["source"], [item["name"]]) is not None for item in _inventory("sources"))
+
+
 def installed_route(root, source, sink):
-    """An in-place upgrade can inspect the active array while its desktop profile is off."""
+    """Keep the selected array available to upgrades while direct capture owns it."""
     saved = read_json(profile_record(root), {})
     if not saved or not (Path(root) / "state" / "voice.ready").is_file():
         return None
     # The reservation records the current endpoints. The installer arguments
     # may still name the same card's earlier profile or instance.
-    requested = ((source, saved["source"]), (sink, saved["sink"]))
-    if any(configured and configured != active and _usb_reconnect(configured, [active]) is None
-           for configured, active in requested):
+    if not _matches_reservation(saved, source, sink):
         return None
-    if not any(item["name"] == saved["card"] and item["active_profile"] == "off" for item in _inventory("cards")):
+    card = next((item for item in _inventory("cards") if item["name"] == saved["card"]), None)
+    if card is None or (card["active_profile"] != "off" and (
+            saved.get("profile") not in card.get("profiles", {}) or _desktop_capture_available(saved))):
         return None
     return saved["source"], saved["sink"], 6
 
 
-def restore_profile(root):
+def restore_profile(root, *, source=None, sink=None):
     """Recover after normal exit, service termination or an interrupted startup."""
     record = profile_record(root)
     saved = read_json(record, {})
@@ -42,7 +51,13 @@ def restore_profile(root):
     card = next((item for item in _inventory("cards") if item["name"] == saved["card"]), None)
     if card is None:
         return
-    if card["active_profile"] == "off":
+    restore = card["active_profile"] == "off"
+    if not restore and source and _matches_reservation(saved, source, sink) and not _desktop_capture_available(saved):
+        active_outputs = [item["name"] for item in _inventory("sinks") if item.get("state", "").upper() == "RUNNING"]
+        if any(_usb_reconnect(saved["sink"], [name]) is not None for name in active_outputs):
+            return
+        restore = True
+    if restore:
         if saved["profile"] not in card["profiles"]:
             raise AudioRouteChanged("Waiting for the selected USB card profile")
         _pactl("set-card-profile", card["name"], saved["profile"])
@@ -91,6 +106,6 @@ def reserve_card(root, card, source, sink, device):
             _pactl("set-card-profile", card["name"], "off")
             yield echo
         finally:
-            restore_profile(root)
+            restore_profile(root, source=source, sink=sink)
     finally:
         echo.close()

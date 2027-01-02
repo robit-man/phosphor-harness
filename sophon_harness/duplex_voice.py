@@ -1021,7 +1021,7 @@ def run_microphone(source, sink, channels, channel, vad, profile, runtime, embed
         while True:
             try:
                 if preferences_root is not None:
-                    restore_profile(preferences_root)
+                    restore_profile(preferences_root, source=source, sink=sink)
                 physical = prefer_high_fidelity_output(*select_devices(source, sink, prefer_default=prefer_default))
                 direct = None
                 if profile.get("direct_usb_playback") and physical[1].startswith("alsa_output.usb-"):
