@@ -1,6 +1,7 @@
 """Run the portal's durable workers on the resident Prism text backplane."""
 
 from contextlib import contextmanager
+from datetime import datetime
 from hashlib import sha256
 import importlib
 import json
@@ -32,6 +33,17 @@ def _renew_task_lease(store, task_id, owner):
         return False
 
     return store._mutate(renew)
+
+
+def _task_prompt(messages, tools, *, tool_required):
+    from training_suite.sophon_runtime import _with_system_notice
+
+    messages = compact_receipt_bodies(messages, tools, 12_000)
+    clock = datetime.now().astimezone().isoformat(timespec="seconds")
+    guidance = f"The device's current local time at this step is {clock}."
+    if tool_required:
+        guidance += " Use a listed native tool for the next step in the current task."
+    return _with_system_notice(messages, None, guidance)[0]
 
 
 def _process_start(pid):
@@ -81,7 +93,6 @@ class PrismTaskService:
         from training_suite.models.qwen4_audio_backplane import TURN_REASONING
         from training_suite.models.native_turn import NativeAssistantFormatError
         from training_suite.sophon_acoustic_websocket import read_acoustic_token
-        from training_suite.sophon_runtime import _with_system_notice
 
         worker_module, store_type = _task_modules(self.root)
         token_file = Path(self.settings["token_file"])
@@ -129,11 +140,9 @@ class PrismTaskService:
                         "Use structured observations from the desktop or browser tool for this text task."
                     )
                 tools = payload.get("tools") or []
-                messages = compact_receipt_bodies(messages, tools, 12_000)
-                if tools and payload.get("tool_choice") == "required":
-                    messages, _ = _with_system_notice(
-                        messages, None, "Use a listed native tool for the next step in the current task."
-                    )
+                messages = _task_prompt(
+                    messages, tools, tool_required=bool(tools and payload.get("tool_choice") == "required"),
+                )
                 with service.admission.background(self.stop) as cancelled:
                     if cancelled.is_set():
                         raise worker_module._ForegroundPreempted("Task decoder is stopping")

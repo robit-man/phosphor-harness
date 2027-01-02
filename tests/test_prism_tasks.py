@@ -1,10 +1,28 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
 from threading import Event
 
 from sophon_harness.task_inference import TaskInference
+
+
+def test_durable_task_prompt_carries_the_actual_device_date(monkeypatch):
+    from sophon_harness import prism_tasks
+
+    actual = datetime(2027, 1, 1, 17, 0, tzinfo=timezone(timedelta(hours=-8)))
+
+    class DeviceClock:
+        @staticmethod
+        def now():
+            return actual
+
+    monkeypatch.setattr(prism_tasks, "datetime", DeviceClock)
+    request = {"role": "user", "content": "Write today's date in the report."}
+    prompt = prism_tasks._task_prompt([request], [], tool_required=False)
+    assert prompt[-1] == request
+    assert actual.astimezone().isoformat(timespec="seconds") in prompt[0]["content"]
 
 
 def test_live_speech_preempts_a_task_decode_and_allows_it_to_continue():
