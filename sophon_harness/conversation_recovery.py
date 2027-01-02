@@ -92,13 +92,17 @@ def repeated_reply_span(reply):
                for start in range(len(words) - 2 * size + 1))
 
 
-def grounded_addressee_evidence(kind, quote, caller, *, room_context=False):
-    """Require a quoted current utterance and positive evidence of another addressee."""
-    if kind != "other_address" and not (kind == "side_exchange" and room_context):
+def grounded_speech_quote(quote, caller):
+    if not isinstance(quote, str):
         return False
     evidence, speech = _words(quote), _words(caller)
     return bool(evidence) and any(speech[start:start + len(evidence)] == evidence
                                   for start in range(len(speech) - len(evidence) + 1))
+
+
+def grounded_addressee_evidence(kind, quote, caller, *, room_context=False):
+    """Require a quoted current utterance and positive evidence of another addressee."""
+    return (kind == "other_address" or kind == "side_exchange" and room_context) and grounded_speech_quote(quote, caller)
 
 
 CONTROL_NAME = "conversation_disposition"

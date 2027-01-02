@@ -247,7 +247,7 @@ def test_live_public_reviews_have_separate_bounded_uncached_requests(monkeypatch
     def review(request):
         payload = json.loads(request.content)
         requests.append((payload["id_slot"], payload["cache_prompt"], request.extensions["timeout"]))
-        return response('{"decision":"quiet"}')
+        return response('{"decision":"quiet","evidence_kind":"narration","quote":"Room speech"}')
 
     with OrnithBackplane("http://127.0.0.1", "phosphor", transport=httpx.MockTransport(review)) as model:
         messages = public_address_prompt([], 0, "Room speech")
@@ -265,16 +265,18 @@ def test_live_public_reviews_have_separate_bounded_uncached_requests(monkeypatch
     ]
 
 
-@pytest.mark.parametrize(("heard", "verdict", "quote", "expected"), [
-    ("Could you set a reminder?", "addressed", "", "addressed"),
-    ("Are you still with me?", "conversation", "", "conversation"),
-    ("Morgan, could you reopen the window?", "elsewhere", "Morgan, could you", "elsewhere"),
-    ("Could you reopen the window?", "elsewhere", "Morgan, could you", "quiet"),
-    ("I wonder what time it is.", "quiet", "", "quiet"),
-    ("Would you read this aloud? First, check the label.", "repeat", "", "repeat"),
-    ("Is anyone there?", None, "", None),
+@pytest.mark.parametrize(("heard", "verdict", "kind", "quote", "expected"), [
+    ("Could you set a reminder?", "addressed", "", "", "addressed"),
+    ("Are you still with me?", "conversation", "", "", "conversation"),
+    ("Morgan, could you reopen the window?", "elsewhere", "other_address", "Morgan, could you", "elsewhere"),
+    ("Could you reopen the window?", "elsewhere", "other_address", "Morgan, could you", "conversation"),
+    ("I wonder what time it is.", "quiet", "self_talk", "I wonder what time it is", "quiet"),
+    ("Did you get my last question?", "quiet", "", "", "conversation"),
+    ("How do I reset it?", "quiet", "narration", "I went to the store", "conversation"),
+    ("Would you read this aloud? First, check the label.", "repeat", "", "", "repeat"),
+    ("Is anyone there?", None, "", "", None),
 ])
-def test_recognized_address_is_decided_once_from_the_recognized_words(monkeypatch, heard, verdict, quote, expected):
+def test_recognized_address_is_decided_once_from_the_recognized_words(monkeypatch, heard, verdict, kind, quote, expected):
     from training_suite.sophon_public_delivery import public_address_prompt
 
     monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
@@ -297,7 +299,7 @@ def test_recognized_address_is_decided_once_from_the_recognized_words(monkeypatc
         assert "reasoning_budget_tokens" not in payload
         if verdict is None:
             raise httpx.ReadTimeout("address review timed out", request=request)
-        return response(json.dumps({"decision": verdict, "evidence_kind": "other_address" if quote else "", "quote": quote}))
+        return response(json.dumps({"decision": verdict, "evidence_kind": kind, "quote": quote}))
 
     with OrnithBackplane("http://127.0.0.1", "phosphor", transport=httpx.MockTransport(review)) as model:
         prompt = public_address_prompt([], 0, heard, room_speech, last_addressed=last_addressed)

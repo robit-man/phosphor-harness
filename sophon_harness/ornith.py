@@ -40,7 +40,7 @@ from training_suite.sophon_speculative_response import (
 )
 
 from .computer import INPUT_ACTIONS, color_regions, newest_screenshot, screenshot_focus
-from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, contains_prompt_echo, copied_caller_reply, control_present, grounded_addressee_evidence, partial_caller_reply, prefixed_caller_reply, prior_turn_outcomes, CONTROL_NAME
+from .conversation_recovery import NATURAL_CONVERSATION_GUIDANCE, accumulated_reply, contains_prompt_echo, copied_caller_reply, control_present, grounded_addressee_evidence, grounded_speech_quote, partial_caller_reply, prefixed_caller_reply, prior_turn_outcomes, CONTROL_NAME
 from .context_compaction import (CHECKPOINT, CHECKPOINT_GRAPH, VOICE_CORE, backend_chat_tokens, compact_active_turn, compact_voice_tools, estimated_prompt_tokens,
                                  fit_tool_menu, operator_request, recent_tool_names)
 from .grounded_tasks import CLOCK, TASK_FORMAT, TASK_INSTRUCTIONS, GroundedTask
@@ -1664,15 +1664,17 @@ class OrnithBackplane:
                 "Use addressed for a direct request, correction, or question to Phosphor, with or without its name. "
                 "Use conversation for a complete invitation to converse when the listener is uncertain and "
                 "there is no evidence that it belongs to a side exchange. That permits a brief speech-only reply. "
-                "Use repeat for a directed request to render supplied words. Use quiet for an unintelligible "
-                "fragment, narration, self-talk, or speech that contains no invitation. "
+                "Use repeat for a directed request to render supplied words. Use quiet for clear self-talk, "
+                "narration, or an overheard quotation that contains no invitation. A short or underspecified "
+                "question can still be conversational. Use conversation when its intent or listener is uncertain. "
                 "Use elsewhere only if a short verbatim quote from latest_speech shows another addressee "
                 "(other_address) or continues the supplied unaddressed room dialogue (side_exchange). "
-                "Return decision, evidence_kind and quote. Use empty evidence fields for other decisions."
+                "For quiet, provide a short verbatim quote that establishes self_talk, narration, or quotation. "
+                "Return decision, evidence_kind and quote. Use empty evidence fields for addressed, repeat or conversation."
             )}, {"role": "user", "content": encoded}]
             schema = {"type": "object", "additionalProperties": False, "properties": {
                 "decision": {"type": "string", "enum": ["addressed", "conversation", "repeat", "quiet", "elsewhere"]},
-                "evidence_kind": {"type": "string", "enum": ["", "other_address", "side_exchange"]},
+                "evidence_kind": {"type": "string", "enum": ["", "other_address", "side_exchange", "self_talk", "narration", "quotation"]},
                 "quote": {"type": "string"},
             }, "required": ["decision", "evidence_kind", "quote"]}
             result = self._chat(prompt, max_tokens=72, timing_stage="live_recognized_address",
@@ -1684,11 +1686,12 @@ class OrnithBackplane:
         if cancelled.is_set():
             return None
         answer = decision.get("decision")
+        kind, quote = decision.get("evidence_kind"), decision.get("quote")
         if answer == "elsewhere":
-            quote = decision.get("quote")
-            return "elsewhere" if isinstance(quote, str) and grounded_addressee_evidence(
-                decision.get("evidence_kind"), quote, heard, room_context=room_context) else "quiet"
-        return answer if answer in {"addressed", "conversation", "repeat", "quiet"} else None
+            return "elsewhere" if grounded_addressee_evidence(kind, quote, heard, room_context=room_context) else "conversation"
+        if answer == "quiet":
+            return "quiet" if kind in ("self_talk", "narration", "quotation") and grounded_speech_quote(quote, heard) else "conversation"
+        return answer if answer in {"addressed", "conversation", "repeat"} else None
 
     def extract_live_repetition(self, messages, *, cancelled):
         if cancelled.is_set():
