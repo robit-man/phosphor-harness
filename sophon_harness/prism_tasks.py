@@ -7,7 +7,8 @@ import json
 import os
 from pathlib import Path
 import sys
-from threading import Event
+from threading import Event, Thread
+import time
 
 from .context_compaction import compact_receipt_bodies
 from .control import read_json, write_file
@@ -17,6 +18,19 @@ from .task_inference import TaskInference
 
 TASK_STORE = "native-voice-tasks.json"
 TASK_READINESS = "native-voice-tasks.ready.json"
+_LEASE_REFRESH_SECONDS = 15
+
+
+def _renew_task_lease(store, task_id, owner):
+    def renew(ledger):
+        for record in ledger["tasks"]:
+            if (record.get("task_id") == task_id and record.get("owner") == owner
+                    and record.get("status") == "running"):
+                record["lease_until"] = time.time() + 60
+                return True
+        return False
+
+    return store._mutate(renew)
 
 
 def _process_start(pid):
@@ -78,7 +92,36 @@ class PrismTaskService:
         service = self
 
         class ResidentWorker(worker_module.BackgroundAgent):
+            task_id = None
+
+            def _require_claim(self):
+                if self.stop.is_set() or (self.task_id and not _renew_task_lease(self.store, self.task_id, self.owner)):
+                    raise worker_module._ForegroundPreempted("The task no longer has this worker's lease")
+
+            def _execute(self, task):
+                finished = Event()
+                self.task_id = task["task_id"]
+
+                def refresh():
+                    while not finished.wait(_LEASE_REFRESH_SECONDS) and not self.stop.is_set():
+                        if not _renew_task_lease(self.store, task["task_id"], self.owner):
+                            return
+
+                heartbeat = Thread(target=refresh, name="prism-task-lease", daemon=True)
+                heartbeat.start()
+                try:
+                    return super()._execute(task)
+                finally:
+                    finished.set()
+                    heartbeat.join(timeout=1)
+                    self.task_id = None
+
+            def _post(self, path, payload):
+                self._require_claim()
+                return super()._post(path, payload)
+
             def _chat(self, payload):
+                self._require_claim()
                 messages = payload["messages"]
                 if any(message.get("images") for message in messages):
                     raise worker_module._MalformedToolCall(

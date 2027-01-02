@@ -134,3 +134,26 @@ def test_installed_prism_workers_share_an_owner_but_keep_task_local_sessions(tmp
         assert _background_portal_session(sessions[0], "task-a") == _background_portal_session(sessions[1], "task-a")
         assert _background_portal_session(sessions[0], "task-a") != _background_portal_session(sessions[1], "task-b")
     assert not prism_task_worker_ready(tmp_path)
+
+
+def test_task_lease_renewal_preserves_progress_and_respects_owner(tmp_path, monkeypatch):
+    from portal.background_tasks import BackgroundTaskStore
+    from sophon_harness import prism_tasks
+
+    store = BackgroundTaskStore(tmp_path / prism_tasks.TASK_STORE)
+    clock = [10.0]
+    monkeypatch.setattr(prism_tasks.time, "time", lambda: clock[0])
+    task_id = store.create("Run the slow build.")["task_id"]
+    first = store.claim_next("worker-a")
+    assert first["task_id"] == task_id
+    clock[0] = 55.0
+    assert not prism_tasks._renew_task_lease(store, task_id, "worker-b")
+    assert prism_tasks._renew_task_lease(store, task_id, "worker-a")
+    clock[0] = 80.0
+    assert store.claim_next("worker-b") is None
+    current = store.get(task_id)
+    assert current["round"] == first["round"]
+    assert current["progress"] == first["progress"]
+    assert store.release_owner("worker-a") == 1
+    assert not prism_tasks._renew_task_lease(store, task_id, "worker-a")
+    assert store.claim_next("worker-b")["task_id"] == task_id
