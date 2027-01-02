@@ -46,11 +46,16 @@ def response(text, name=None, arguments=None):
 
 @pytest.mark.parametrize("commit", [False, True])
 def test_delegated_tool_dispatch_and_delivery(tmp_path, monkeypatch, commit):
+    from scripts import context_size
+
     monkeypatch.setenv("PHOSPHOR_SPECULATIVE_AUDIO_RESPONSE", "native")
     monkeypatch.setenv("PHOSPHOR_SPECULATIVE_REPLY_ADMISSION", "stream-private-direct")
     monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
     monkeypatch.setenv("PHOSPHOR_TOOL_SCHEMA_BUDGET", "2048")
     monkeypatch.setenv("PHOSPHOR_CONTEXT_TOKENS", "4096")
+    monkeypatch.setattr(context_size, "memory_sample", lambda *_: SimpleNamespace(
+        available=8192 * context_size.MIB, swap_free=2048 * context_size.MIB,
+    ))
     token = tmp_path / "portal.token"
     token.write_text("t" * 40)
     token.chmod(0o600)
@@ -132,6 +137,27 @@ def test_delegated_tool_dispatch_and_delivery(tmp_path, monkeypatch, commit):
     assert spoken == (["I'll check.", "It has been running for two hours."] if commit else [])
     assert reviewed[0]["proposed_speech"] == "I'll check."
     assert len(reviewed) == (3 if commit else 1)
+
+
+def test_recognized_route_reflects_available_host_and_swap_capacity(monkeypatch):
+    from scripts import context_size
+
+    monkeypatch.setenv("PHOSPHOR_CONTEXT_TOKENS", "4096")
+    samples = iter([(8192, 2048), (8192, 0), (2200, 2048)])
+
+    def sample(*_args):
+        available, swap_free = next(samples)
+        return SimpleNamespace(available=available * context_size.MIB, swap_free=swap_free * context_size.MIB)
+
+    monkeypatch.setattr(context_size, "memory_sample", sample)
+    with OrnithBackplane("http://127.0.0.1", "phosphor", reference=SimpleNamespace(close=lambda: None)) as backplane:
+        media = AudioTurn(bytes(3200))
+        assert not backplane.prefer_recognized_live_turn(media)
+        assert backplane.prefer_recognized_live_turn(media)
+        backplane.context_window = None
+        assert backplane.prefer_recognized_live_turn(media)
+        media.image = {"type": "image_url"}
+        assert not backplane.prefer_recognized_live_turn(media)
 
 
 def test_empty_reference_checks_native_audio_before_speech(monkeypatch):

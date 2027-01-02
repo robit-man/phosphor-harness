@@ -1982,6 +1982,19 @@ class OrnithBackplane:
         except (ValueError, RuntimeError, ValidationError, httpx.HTTPError):
             return None
 
+    def prefer_recognized_live_turn(self, media):
+        if self.recognition_worker is None or media.image is not None:
+            return False
+        from scripts.context_size import EMERGENCY_MEMORY_RESERVE, UNIFIED_MINIMUM, memory_reserve, memory_sample
+
+        try:
+            sample = memory_sample(Path("/proc/meminfo"))
+        except (OSError, ValueError):
+            return False
+        return (sample.available < memory_reserve(UNIFIED_MINIMUM)
+                or self.context_window is not None and self.context_window <= 4096
+                and sample.swap_free < EMERGENCY_MEMORY_RESERVE)
+
     def begin_live_recognition(self, media, cancelled):
         if (self.recognition_worker is None or not media.pcm or media.image is not None or cancelled.is_set()):
             return None
