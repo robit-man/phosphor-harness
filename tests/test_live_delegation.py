@@ -72,6 +72,8 @@ def test_delegated_tool_dispatch_and_delivery(tmp_path, monkeypatch, commit):
     def model(request):
         body = json.loads(request.content)
         review = body.get("response_format", {}).get("json_schema", {})
+        if review.get("name") == "live_recognized_address":
+            return response('{"decision":"addressed","evidence_kind":"","quote":""}')
         if review.get("name") == "live_public_delivery":
             if "addressed" in review["schema"]["properties"]["decision"]["enum"]:
                 return response('{"decision":"addressed"}')
@@ -211,6 +213,8 @@ def test_live_first_sentence_can_stream_while_tool_openings_wait_for_validation(
 
 
 def test_live_public_reviews_have_separate_bounded_uncached_requests(monkeypatch):
+    from training_suite.sophon_public_delivery import public_address_prompt
+
     monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
     requests = []
 
@@ -220,8 +224,7 @@ def test_live_public_reviews_have_separate_bounded_uncached_requests(monkeypatch
         return response('{"decision":"quiet"}')
 
     with OrnithBackplane("http://127.0.0.1", "phosphor", transport=httpx.MockTransport(review)) as model:
-        messages = [{"role": "system", "content": "Assess this utterance."},
-                    {"role": "user", "content": "The two people are talking."}]
+        messages = public_address_prompt([], 0, "Room speech")
         decision = model.review_live_address(messages, media=AudioTurn(bytes(3200)), heard="Room speech",
                                              cancelled=Event())
         audio_decision = model.review_live_address(messages, media=AudioTurn(bytes(3200)), heard="",
@@ -238,31 +241,29 @@ def test_live_public_reviews_have_separate_bounded_uncached_requests(monkeypatch
 
 @pytest.mark.parametrize(("heard", "verdict", "quote", "expected"), [
     ("Could you set a reminder?", "addressed", "", "addressed"),
+    ("Are you still with me?", "conversation", "", "conversation"),
     ("Morgan, could you reopen the window?", "elsewhere", "Morgan, could you", "elsewhere"),
     ("Could you reopen the window?", "elsewhere", "Morgan, could you", "quiet"),
     ("I wonder what time it is.", "quiet", "", "quiet"),
     ("Would you read this aloud? First, check the label.", "repeat", "", "repeat"),
-    ("Is anyone there?", None, "", "quiet"),
+    ("Is anyone there?", None, "", None),
 ])
-def test_quiet_review_rechecks_recognized_speech_for_an_invitation(monkeypatch, heard, verdict, quote, expected):
+def test_recognized_address_is_decided_once_from_the_recognized_words(monkeypatch, heard, verdict, quote, expected):
     from training_suite.sophon_public_delivery import public_address_prompt
 
     monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
     requests = []
     room_speech = ["I can put it away later."]
     media = AudioTurn(bytes(3200))
+    last_addressed = "Can you describe your status?"
 
     def review(request):
         payload = json.loads(request.content)
         requests.append(payload)
-        if len(requests) == 1:
-            assert isinstance(payload["messages"][-1]["content"], list)
-            # The independent recognizer completes during the audio review.
-            media.reference_transcript = heard
-            return response('{"decision":"quiet"}')
         evidence = json.loads(payload["messages"][-1]["content"])
         assert evidence["latest_speech"] == heard
         assert evidence["recent_unaddressed_room_speech"] == room_speech
+        assert evidence["recent_addressed_input"] == last_addressed
         assert request.extensions["timeout"]["read"] == 15
         assert payload["id_slot"] == 1 and not payload["cache_prompt"]
         assert payload["max_tokens"] <= 72
@@ -273,10 +274,10 @@ def test_quiet_review_rechecks_recognized_speech_for_an_invitation(monkeypatch, 
         return response(json.dumps({"decision": verdict, "evidence_kind": "other_address" if quote else "", "quote": quote}))
 
     with OrnithBackplane("http://127.0.0.1", "phosphor", transport=httpx.MockTransport(review)) as model:
-        prompt = public_address_prompt([], 0, "", room_speech)
-        assert model.review_live_address(prompt, media=media, heard="", cancelled=Event()) == expected
+        prompt = public_address_prompt([], 0, heard, room_speech, last_addressed=last_addressed)
+        assert model.review_live_address(prompt, media=media, heard=heard, cancelled=Event()) == expected
     assert media.live_address_decision == expected
-    assert len(requests) == 2
+    assert len(requests) == 1
 
 
 def test_empty_reference_and_quiet_audio_review_skip_redecoding(monkeypatch):

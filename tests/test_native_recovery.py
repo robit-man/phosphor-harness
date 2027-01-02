@@ -432,8 +432,11 @@ def test_short_answer_to_new_request_is_retried_before_speech(retry_succeeds):
         assert events == [NativeAssistantTurn(reply, ()), NativeSpeechFrame(bytes((1, 0)))]
         assert reviewed == spoken == [reply]
     else:
-        assert events == []
-        assert reviewed == spoken == []
+        clarification, frame = events
+        assert clarification.disposition == "clarification" and clarification.calls == ()
+        assert clarification.text != earlier
+        assert frame == NativeSpeechFrame(bytes((1, 0)))
+        assert reviewed == [] and spoken == [clarification.text]
 
 
 def test_short_repeat_recognition_preserves_same_questions_and_single_word_acknowledgments():

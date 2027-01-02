@@ -1638,39 +1638,46 @@ class OrnithBackplane:
                                           PUBLIC_DELIVERY_DECISIONS, "live_public_delivery_review")
 
     def review_live_address(self, messages, *, media, heard, cancelled):
-        from training_suite.sophon_public_delivery import PUBLIC_ADDRESS_DECISIONS, live_delivery_heard
+        from training_suite.sophon_public_delivery import PUBLIC_ADDRESS_DECISIONS
 
-        decision = self._review_live_decision(messages, media, heard, cancelled,
-                                              PUBLIC_ADDRESS_DECISIONS, "live_public_address_review")
-        if decision == "quiet" and not cancelled.is_set() and (recognized := heard or live_delivery_heard(media)):
-            decision = self._recheck_live_address(messages, recognized, cancelled) or decision
+        if cancelled.is_set():
+            return None
+        if heard:
+            decision = self._review_recognized_address(messages, heard, cancelled)
+        else:
+            decision = self._review_live_decision(messages, media, heard, cancelled,
+                                                  PUBLIC_ADDRESS_DECISIONS, "live_public_address_review")
         if not cancelled.is_set():
             media.live_address_decision = decision
             return decision
         return None
 
-    def _recheck_live_address(self, messages, heard, cancelled):
+    def _review_recognized_address(self, messages, heard, cancelled):
         try:
             evidence = json.loads(messages[-1]["content"])
             evidence["latest_speech"] = heard
             room_context = bool(evidence.get("recent_unaddressed_room_speech"))
             encoded = json.dumps(evidence).replace("<", r"\u003c").replace(">", r"\u003e")
             prompt = [{"role": "system", "content": (
-                "Review whether the latest recognized speech invites Phosphor to participate. "
-                "A direct question, request, greeting, or follow-up to Phosphor can be addressed without its name. "
-                "Use repeat for a directed request to render supplied words. Use quiet for uncertainty. "
+                "Review the latest recognized speech. Recent addressed input includes questions or requests "
+                "that Phosphor received even when it could not answer. Use it to resolve follow-ups. "
+                "Use addressed for a direct request, correction, or question to Phosphor, with or without its name. "
+                "Use conversation for a complete invitation to converse when the listener is uncertain and "
+                "there is no evidence that it belongs to a side exchange. That permits a brief speech-only reply. "
+                "Use repeat for a directed request to render supplied words. Use quiet for an unintelligible "
+                "fragment, narration, self-talk, or speech that contains no invitation. "
                 "Use elsewhere only if a short verbatim quote from latest_speech shows another addressee "
                 "(other_address) or continues the supplied unaddressed room dialogue (side_exchange). "
                 "Return decision, evidence_kind and quote. Use empty evidence fields for other decisions."
             )}, {"role": "user", "content": encoded}]
             schema = {"type": "object", "additionalProperties": False, "properties": {
-                "decision": {"type": "string", "enum": ["addressed", "repeat", "quiet", "elsewhere"]},
+                "decision": {"type": "string", "enum": ["addressed", "conversation", "repeat", "quiet", "elsewhere"]},
                 "evidence_kind": {"type": "string", "enum": ["", "other_address", "side_exchange"]},
                 "quote": {"type": "string"},
             }, "required": ["decision", "evidence_kind", "quote"]}
-            result = self._chat(prompt, max_tokens=72, timing_stage="live_address_recheck",
+            result = self._chat(prompt, max_tokens=72, timing_stage="live_recognized_address",
                                 review_timeout=LIVE_TEXT_REVIEW_READ_SECONDS, response_format={"type": "json_schema",
-                                "json_schema": {"name": "live_address_recheck", "strict": True, "schema": schema}})
+                                "json_schema": {"name": "live_recognized_address", "strict": True, "schema": schema}})
             decision = _arguments(result.get("content"))
         except (httpx.HTTPError, RuntimeError, ValueError, TypeError):
             return None
@@ -1681,7 +1688,7 @@ class OrnithBackplane:
             quote = decision.get("quote")
             return "elsewhere" if isinstance(quote, str) and grounded_addressee_evidence(
                 decision.get("evidence_kind"), quote, heard, room_context=room_context) else "quiet"
-        return answer if answer in {"addressed", "repeat", "quiet"} else None
+        return answer if answer in {"addressed", "conversation", "repeat", "quiet"} else None
 
     def extract_live_repetition(self, messages, *, cancelled):
         if cancelled.is_set():
@@ -1927,18 +1934,30 @@ class OrnithBackplane:
         return self.complete_live_text(history, reference, tools, audio_index, max_new_tokens, cancelled,
                                        admitted=True)
 
-    def complete_live_text(self, history, reference, tools, audio_index, max_new_tokens, cancelled, *, admitted=False):
-        menu = self._speculative_tools(tools, history, audio_index)
+    def complete_live_conversation(self, history, reference, _tools, audio_index, max_new_tokens, cancelled):
+        return self.complete_live_text(history, reference, [], audio_index, max_new_tokens, cancelled,
+                                       admitted=True, conversation_only=True)
+
+    def complete_live_text(self, history, reference, tools, audio_index, max_new_tokens, cancelled, *, admitted=False,
+                           conversation_only=False):
+        menu = [] if conversation_only else self._speculative_tools(tools, history, audio_index)
         prompt = self._speculative_prompt(history, audio_index, "native")
         prompt[-1]["content"] = reference
         if admitted:
             menu = [item for item in menu if item["function"]["name"] != CONTROL_NAME]
-        prompt = _system_instruction(prompt, (
+        instruction = (
             "The latest user message contains the person's words. Give your own direct answer about the subject asked "
             "about. One sentence is enough for a brief question. For an actual task, use available tools and a brief "
             "acknowledgment. " + ("The latest speaker addressed you. Give a relevant answer or ask for clarification."
                                  if admitted else "Use conversation disposition for speech addressed elsewhere or an explicit request to repeat.")
-        ))
+        )
+        if conversation_only:
+            instruction = (
+                "The latest user message contains recognized speech that may be addressed to you. Give a brief, "
+                "natural conversational response. If it asks you to do something, confirm who the request is for "
+                "or ask for needed clarification. Report only things you have actually done."
+            )
+        prompt = _system_instruction(prompt, instruction)
         try:
             message = self._chat(prompt, tools=menu, tool_choice="auto", max_tokens=max_new_tokens,
                                  chat_template_kwargs={"enable_thinking": False}, timing_stage="native_opening_retry",
