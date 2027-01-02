@@ -1,11 +1,11 @@
 {
   "fine_tuning_suite": {
     "repository": "https://github.com/robit-man/fine_tuning_suite",
-    "commit": "837bc6eacf9ae0037fa78f0bbcd66b100c93aac6"
+    "commit": "a2e8839102e1a4a404d01ed37f7593934c20eff5"
   },
   "qwen_omni_adapters": {
     "repository": "https://github.com/robit-man/qwen-omni-adapters",
-    "commit": "e41cdfdefc1925073ce50ed4098290eb269d8cea"
+    "commit": "11a1d2666a948674fc777a2eb908acbcc8ab1573"
   },
   "sophon_realtime": {
     "repository": "https://github.com/adventists-ai/sophon-realtime",
