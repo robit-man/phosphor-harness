@@ -66,6 +66,19 @@ def test_durable_worker_rejects_control_markup_in_native_parameter_names():
     assert _task_message(valid) == valid.as_message()
 
 
+def test_task_prompt_keeps_browser_receipt_when_visual_pixels_are_unavailable():
+    from sophon_harness.prism_tasks import _task_prompt
+
+    receipt = {"role": "tool", "content": '{"url":"https://example.org/","title":"Example"}'}
+    frame = {"role": "user", "content": "Inspect the screenshot.", "images": [{"data": "pixels"}]}
+    prompt = _task_prompt([{"role": "system", "content": "Work on the task."}, receipt, frame],
+                          [], tool_required=False)
+    assert receipt in prompt
+    assert all("images" not in message for message in prompt)
+    assert "Screenshot pixels are unavailable" in prompt[-1]["content"]
+    assert frame["images"] == [{"data": "pixels"}]
+
+
 def test_live_speech_preempts_a_task_decode_and_allows_it_to_continue():
     admission = TaskInference()
     stop = Event()
@@ -161,22 +174,27 @@ def test_live_task_controls_and_task_local_leases_share_durable_state(tmp_path, 
 
 
 def test_installed_prism_workers_share_an_owner_but_keep_task_local_sessions(tmp_path, monkeypatch):
-    from harness.background_agent import BackgroundAgent, _background_portal_session
+    from harness.background_agent import BackgroundAgent, _background_portal_session, _background_step_token_limit
     from portal import app as adapter_app
     from sophon_harness.portal_server import read_token
     from sophon_harness.prism_tasks import PrismTaskService, prism_task_worker_ready
 
+    monkeypatch.delenv("OMNI_BACKGROUND_STEP_TOKENS", raising=False)
     adapter = Path(adapter_app.__file__).resolve().parent.parent
     (tmp_path / "installed.json").write_text(json.dumps({"sources": str(adapter.parent)}))
     token_file = tmp_path / "portal.token"
     token = read_token(token_file, create=True)
     expected = sha256(b"omni-voice-session\0" + token.encode()).hexdigest()
     sessions = []
+    output_budgets = []
     initialize = BackgroundAgent.__init__
 
     def record_session(agent, **options):
         initialize(agent, **options)
         sessions.append(agent._portal_session_seed)
+        output_budgets.append([_background_step_token_limit(
+            agent.step_token_limit, tools, 16_384, allow_expansion=not agent._step_token_limit_explicit,
+        ) for tools in (["tool_search"], ["workspace_file"])])
 
     monkeypatch.setattr(BackgroundAgent, "__init__", record_session)
 
@@ -190,6 +208,7 @@ def test_installed_prism_workers_share_an_owner_but_keep_task_local_sessions(tmp
     with service.running():
         assert prism_task_worker_ready(tmp_path)
         assert sessions == [expected, expected]
+        assert all(discovery < writing == 3_072 for discovery, writing in output_budgets)
         assert _background_portal_session(sessions[0], "task-a") == _background_portal_session(sessions[1], "task-a")
         assert _background_portal_session(sessions[0], "task-a") != _background_portal_session(sessions[1], "task-b")
     assert not prism_task_worker_ready(tmp_path)

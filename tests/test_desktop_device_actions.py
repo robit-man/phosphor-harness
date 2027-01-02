@@ -3,6 +3,20 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from sophon_harness import computer, desktop_applications, desktop_controls as controls, desktop_windows
+from sophon_harness import desktop_audio
+
+
+def test_gpu_picker_tolerates_unknown_jetson_memory_and_malformed_rows(monkeypatch):
+    rows = "\n".join([
+        "6e4e0d5f-22db-582d-b134-843ecdda5ef9, Orin (nvgpu), [N/A], 8.7",
+        "GPU-incomplete, missing capability, 16384",
+        "GPU-unknown, unknown capability, 24576, [N/A]",
+        "GPU-older, unsupported compute capability, 16384, 7.5",
+        "GPU-small, insufficient memory, 8192, 8.6",
+        "GPU-eligible, GeForce RTX 3090, 24576, 8.6",
+    ])
+    monkeypatch.setattr(desktop_audio.subprocess, "check_output", lambda *args, **kwargs: rows)
+    assert desktop_audio.gpu_devices() == [("GPU-eligible", "GeForce RTX 3090", 24576, "8.6")]
 
 
 def test_dbus_application_reports_activation_error():

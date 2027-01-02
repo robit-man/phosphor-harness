@@ -37,6 +37,15 @@ def _renew_task_lease(store, task_id, owner):
 def _task_prompt(messages, tools, *, tool_required):
     from training_suite.sophon_runtime import _with_system_notice
 
+    # The resident task decoder accepts structured observations. Browser
+    # receipts can also carry an optional visual frame in a separate message.
+    messages = [
+        {"role": message["role"], "content": (
+            "<computer_visual_evidence>Screenshot pixels are unavailable to this worker. "
+            "Use structured tool receipts for screen state and targets.</computer_visual_evidence>"
+        )} if message.get("images") else message
+        for message in messages
+    ]
     messages = compact_receipt_bodies(messages, tools, 12_000)
     clock = datetime.now().astimezone().isoformat(timespec="seconds")
     guidance = f"The device's current local time at this step is {clock}."
@@ -143,14 +152,9 @@ class PrismTaskService:
 
             def _chat(self, payload):
                 self._require_claim()
-                messages = payload["messages"]
-                if any(message.get("images") for message in messages):
-                    raise worker_module._MalformedToolCall(
-                        "Use structured observations from the desktop or browser tool for this text task."
-                    )
                 tools = payload.get("tools") or []
                 messages = _task_prompt(
-                    messages, tools, tool_required=bool(tools and payload.get("tool_choice") == "required"),
+                    payload["messages"], tools, tool_required=bool(tools and payload.get("tool_choice") == "required"),
                 )
                 with service.admission.background(self.stop) as cancelled:
                     if cancelled.is_set():
@@ -195,7 +199,7 @@ class PrismTaskService:
                     model="prism-native", foreground_active=self.admission.live, stop=Event(),
                     on_complete=lambda task: announce("background_task_finished", task),
                     on_progress=lambda task: announce("background_task_progress", task),
-                    step_token_limit=1152, manage_execute_audit=False,
+                    manage_execute_audit=False,
                 )
                 agent.start()
                 workers.append(agent)

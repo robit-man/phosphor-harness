@@ -153,6 +153,16 @@ def gpu_devices():
     devices = []
     for row in rows.splitlines():
         fields = [value.strip() for value in row.split(",")]
-        if len(fields) == 4 and int(fields[2]) >= 16000 and float(fields[3]) >= 8:
-            devices.append((fields[0], fields[1], int(fields[2]), fields[3]))
+        if len(fields) != 4:
+            continue
+        uuid, name, memory, capability = fields
+        try:
+            memory_mib = int(memory)
+            compute_capability = float(capability)
+        except ValueError:
+            # Integrated GPUs can report no dedicated memory. They use the
+            # automatic device selection instead of this discrete GPU list.
+            continue
+        if memory_mib >= 16000 and compute_capability >= 8:
+            devices.append((uuid, name, memory_mib, capability))
     return devices

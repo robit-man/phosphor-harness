@@ -59,6 +59,11 @@ LIVE_OPENING_TOOLS = {"get_current_time", "get_system_snapshot", "get_user_locat
                       "file_locations", "shell", "delegate"}
 DESKTOP_OPENING_ACTIONS = {"application_status", "application_open", "window_status", "window_focus"}
 COMPUTER_OPENING_ACTIONS = {"screenshot", "find_text", "open_file"}
+# The auxiliary slot can require a cold prefill. Audio also needs encoding
+# before the small decision decode, particularly on integrated GPUs.
+LIVE_TEXT_REVIEW_READ_SECONDS = 15
+LIVE_AUDIO_REVIEW_READ_SECONDS = 25
+LIVE_ADMITTED_REPLY_READ_SECONDS = 30
 
 FAILURE_INSTRUCTIONS = (
     "Use the tool receipt to diagnose failure. For correct_arguments, fix the evidenced problem. "
@@ -973,7 +978,9 @@ class OrnithBackplane:
                 response = None
                 failure = None
                 try:
-                    request_options = {} if review_timeout is None else {"timeout": review_timeout}
+                    request_options = ({} if review_timeout is None else {
+                        "timeout": httpx.Timeout(review_timeout, connect=self.client.timeout.connect),
+                    })
                     response = (self._stream_chat(payload, progress, content_callback) if progress is not None or content_callback is not None else
                                 self._post("/v1/chat/completions", json=payload, **request_options))
                 except (httpx.HTTPError, OrnithTurnInterrupted) as error:
@@ -1663,17 +1670,20 @@ class OrnithBackplane:
         schema = {"type": "object", "additionalProperties": False, "properties": {
             "decision": {"type": "string", "enum": list(decisions)}
         }, "required": ["decision"]}
-        # Keep the text-only review in the auxiliary slot. The native audio
+        # Keep the review in the auxiliary slot. The native audio
         # draft and its cached prefix stay in the speech slot.
         system, *evidence = messages
         prompt = [{**system, "content": system["content"] + " Put the decision word in the JSON decision field."},
                   *evidence]
         try:
-            result = self._chat(prompt, max_tokens=36, timing_stage=stage, review_timeout=5,
+            result = self._chat(prompt, max_tokens=36, timing_stage=stage,
+                                review_timeout=LIVE_TEXT_REVIEW_READ_SECONDS if heard else LIVE_AUDIO_REVIEW_READ_SECONDS,
                                 response_format={"type": "json_schema", "json_schema": {
                                     "name": "live_public_delivery", "strict": True, "schema": schema}})
         except httpx.HTTPError as error:
             raise RuntimeError("Live delivery review unavailable") from error
+        if cancelled.is_set():
+            return None
         return _arguments(result.get("content")).get("decision")
 
     def _speculative_tools(self, tools, history, audio_index):
@@ -1891,7 +1901,7 @@ class OrnithBackplane:
         try:
             message = self._chat(prompt, tools=menu, tool_choice="auto", max_tokens=max_new_tokens,
                                  chat_template_kwargs={"enable_thinking": False}, timing_stage="native_opening_retry",
-                                 review_timeout=5 if admitted else None)
+                                 review_timeout=LIVE_ADMITTED_REPLY_READ_SECONDS if admitted else None)
             if cancelled.is_set():
                 return None
             turn = validate_visible_turn(self._decode(message, menu))

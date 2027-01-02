@@ -216,7 +216,7 @@ def test_live_public_reviews_have_separate_bounded_uncached_requests(monkeypatch
 
     def review(request):
         payload = json.loads(request.content)
-        requests.append((payload["id_slot"], payload["cache_prompt"], request.extensions["timeout"]["read"]))
+        requests.append((payload["id_slot"], payload["cache_prompt"], request.extensions["timeout"]))
         return response('{"decision":"quiet"}')
 
     with OrnithBackplane("http://127.0.0.1", "phosphor", transport=httpx.MockTransport(review)) as model:
@@ -224,8 +224,16 @@ def test_live_public_reviews_have_separate_bounded_uncached_requests(monkeypatch
                     {"role": "user", "content": "The two people are talking."}]
         decision = model.review_live_address(messages, media=AudioTurn(bytes(3200)), heard="Room speech",
                                              cancelled=Event())
-    assert decision == "quiet"
-    assert requests == [(1, False, 5)]
+        audio_decision = model.review_live_address(messages, media=AudioTurn(bytes(3200)), heard="",
+                                                   cancelled=Event())
+        cancelled = Event()
+        cancelled.set()
+        assert model.review_live_address(messages, media=AudioTurn(bytes(3200)), heard="",
+                                         cancelled=cancelled) is None
+    assert decision == audio_decision == "quiet"
+    assert [(slot, cached, timeout["connect"], timeout["read"]) for slot, cached, timeout in requests] == [
+        (1, False, 5, 15), (1, False, 5, 25),
+    ]
 
 
 def test_native_preview_prepares_speech_without_starting_independent_recognition(monkeypatch):
@@ -329,9 +337,11 @@ def test_admitted_recovery_uses_the_single_recognized_turn_and_normal_tools(monk
     monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
     heard = "Is the local clock available?"
     requests = []
+    timeouts = []
 
     def model(request):
         requests.append(json.loads(request.content))
+        timeouts.append(request.extensions["timeout"])
         return response("I will check the clock.", "get_current_time")
 
     with OrnithBackplane("http://127.0.0.1", "phosphor", transport=httpx.MockTransport(model)) as backplane:
@@ -342,6 +352,7 @@ def test_admitted_recovery_uses_the_single_recognized_turn_and_normal_tools(monk
     assert requests[0]["messages"][-1] == {"role": "user", "content": heard}
     assert [item["function"]["name"] for item in requests[0]["tools"]] == ["get_current_time"]
     assert not requests[0]["cache_prompt"]
+    assert timeouts[0]["connect"] == 5 and timeouts[0]["read"] == 30
     assert turn.calls[0].name == "get_current_time"
 
 
