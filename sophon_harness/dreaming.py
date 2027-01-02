@@ -192,8 +192,11 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
     budget = DreamPower(root, facts, IdlePowerBudget)
     dmn = DefaultModeNetwork(state / "dmn.json")
 
-    def emit(event, **fields):
-        publish_runtime_event(root, {"event": event, **fields})
+    def emit(event, *, detail=None, **fields):
+        if detail is None:
+            publish_runtime_event(root, {"event": event, **fields})
+        else:
+            publish_runtime_event(root, {"event": event, **fields}, detail=detail)
 
     class LocalMemory(EpisodicMemoryService):
         def cancel_encoding(self):
@@ -295,6 +298,7 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
             emit("memory_consolidation_started", activity_id=activity_id, phase="start")
             status = "interrupted"
             details = {}
+            memory_detail = None
             try:
                 encoded = super()._encode_one(key, current)
                 status = "ok" if encoded else "interrupted"
@@ -311,6 +315,14 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
                             retained = current.store.events([source["event_id"]])
                             if retained and retained[0].get("encoded") and not source.get("encoded"):
                                 event = retained[0]
+                                supported = [fact for fact in facts if any(
+                                    item["event_id"] == event["event_id"] for item in fact["support"]
+                                )]
+                                details.update(event_id=event["event_id"], stage=event["modality"], facts=len(supported))
+                                memory_detail = " · ".join(
+                                    f'{fact["subject"]} {fact["predicate"].replace("_", " ")} {fact["object"]}'
+                                    for fact in supported[:3]
+                                )
                                 path = state / "consolidation-history.json"
                                 try:
                                     history = read_json(path, [])
@@ -325,7 +337,7 @@ def create_local_memory(root, state, backplane_url, physical_tokens, owner, *, l
                 details["error_type"] = type(error).__name__
                 raise
             finally:
-                emit("memory_consolidation_finished", activity_id=activity_id, phase="end",
+                emit("memory_consolidation_finished", activity_id=activity_id, phase="end", detail=memory_detail,
                      status=status, elapsed_s=time.monotonic()-started, **details)
 
     def foreground_idle():

@@ -22,6 +22,7 @@ from training_suite.sophon_acoustic_session import (
     INPUT_FRAME_BYTES, AcousticTurnCancelled, AcousticTurnDone, AcousticTurnSession,
 )
 from training_suite.sophon_runtime import NativeSpeechFailure, NativeSpeechFrame, NativeSpeechSegmentDone, NativeToolResult
+from training_suite.sophon_public_delivery import live_delivery_heard
 
 from .episode_recording import EpisodeRecorder
 from .alsa_duplex import duplex_card, reserve_card, restore_profile, profile_record
@@ -31,6 +32,7 @@ from .ornith import InvalidAcousticEvidence, NoIntelligibleSpeech, OrnithBackpla
 from .personality import prompt_suffix
 from .preferences import read_preferences
 from .pulse_audio import AudioRouteChanged, _inventory, echo_cancel, prefer_high_fidelity_output, restore_capture, select_devices
+from .runtime_observatory import publish_runtime_event
 from .speak_thinking import LiveReasoningSpeech, REASONING_GAIN_DB, REASONING_PITCH_SEMITONES, TOOL_NAME as THINKING_TOOL
 from .terminal_input import PASSWORD_REQUEST, TERMINAL_HANDLE
 
@@ -61,6 +63,7 @@ class _Speech:
     message: dict
     start: int
     end: int | None = None
+    voiced: bool = False
 
     def heard(self, count):
         if self.end is None or self.end <= self.start or count <= self.start:
@@ -88,6 +91,7 @@ class _Turn:
     speech: list = field(default_factory=list)
     prompts: set = field(default_factory=set)
     received: int = 0
+    last_voiced_frame_end: int = 0
     submitted: int = 0
     playback_started: float | None = None
     playback_queued_until: float | None = None
@@ -109,7 +113,9 @@ class _Turn:
 
     def close_segment(self):
         if self.speech and self.speech[-1].end is None:
-            self.speech[-1].end = self.received
+            segment = self.speech[-1]
+            segment.end = self.received
+            segment.voiced = self.last_voiced_frame_end > segment.start
 
     def history(self, interrupted=False, now=None):
         if not self.heard or self.password is not None or self.ignored:
@@ -224,7 +230,7 @@ class DuplexVoice:
             return
         turn.pcm = (turn.prefix + media)[-960_000:]
         model_audio = None
-        transcript_logged = False
+        last_transcript = None
 
         def await_addressed_commit():
             if not await_commit():
@@ -235,17 +241,18 @@ class DuplexVoice:
                 cancelled.wait(.02)
             return False
 
-        def log_transcript():
-            nonlocal transcript_logged
-            if transcript_logged or turn.committed_at is None or model_audio is None:
+        def log_transcript(*, finished=False):
+            nonlocal last_transcript
+            if turn.committed_at is None or turn.password is not None or model_audio is None or cancelled.is_set():
                 return
-            transcript_logged = True
-            heard = model_audio.user_text or getattr(model_audio, "reference_transcript", None) or ""
-            details = {"character_count": len(heard)}
-            if self.log_voice_diagnostics:
-                details.update(transcript=heard[:4096],
-                               acoustic_observation=model_audio.audio_observation[:2048])
-            self.log(event="voice_transcript", generation=turn.generation, **details)
+            heard = live_delivery_heard(model_audio)
+            if heard != last_transcript and (heard or finished and last_transcript is None):
+                last_transcript = heard
+                fields = {"event": "voice_transcript", "generation": turn.generation, "character_count": len(heard)}
+                if self.preferences_root is not None:
+                    publish_runtime_event(self.preferences_root, fields, detail=heard)
+                else:
+                    self.log(**fields)
 
         def diagnostics(**fields):
             log_transcript()
@@ -291,7 +298,7 @@ class DuplexVoice:
                     await_commit=await_addressed_commit, max_new_tokens=self.profile["max_new_tokens"],
                     max_tool_rounds=self.runtime.backplane.tool_rounds, language=self.profile["language"], **native_options,
                 ):
-                    turn.heard = model_audio.user_text or getattr(model_audio, "reference_transcript", None) or ""
+                    turn.heard = live_delivery_heard(model_audio)
                     if isinstance(event, NativeAssistantTurn):
                         if event.text:
                             turn.progress_cancelled.set()
@@ -316,8 +323,8 @@ class DuplexVoice:
                 turn.failure_type = type(error).__name__
                 raise
             finally:
-                turn.heard = model_audio.user_text or getattr(model_audio, "reference_transcript", None) or ""
-                log_transcript()
+                turn.heard = live_delivery_heard(model_audio)
+                log_transcript(finished=True)
 
     def _conversation_messages(self):
         system = self.profile["system_prompt"]
@@ -660,7 +667,11 @@ class DuplexVoice:
 
     def _event(self, turn, event):
         if isinstance(event, NativeSpeechFrame):
-            if not turn.first_generated_pcm and np.any(np.abs(np.frombuffer(event.pcm, dtype="<i2").astype(np.int32)) > 30):
+            voiced = np.any(np.abs(np.frombuffer(event.pcm, dtype="<i2").astype(np.int32)) > 30)
+            turn.received += len(event.pcm)
+            if voiced:
+                turn.last_voiced_frame_end = turn.received
+            if voiced and not turn.first_generated_pcm:
                 turn.first_generated_pcm = True
                 receipt = {}
                 if os.environ.get("PHOSPHOR_NATIVE_DUPLEX_TIMING") == "1":
@@ -668,7 +679,6 @@ class DuplexVoice:
                     receipt["monotonic_ns"] = time.monotonic_ns()
                 self.log(event="first_generated_pcm", generation=turn.generation,
                          after_turn_commit_s=round(time.monotonic() - turn.committed_at, 3), **receipt)
-            turn.received += len(event.pcm)
             self.pending_audio.extend(event.pcm)
             if self.adaptive_playback:
                 now = time.monotonic()
@@ -874,6 +884,13 @@ class DuplexVoice:
                 self.log(event="turn_ignored", generation=turn.generation, retained_turns=len(self.history))
             elif not turn.failed and turn.first_pcm and (self.player is None or self.player.returncode == 0):
                 self._retain(turn.history())
+                if turn.password is None and self.preferences_root is not None:
+                    for segment in turn.speech:
+                        if segment.voiced and segment.end is not None and segment.end <= turn.submitted:
+                            spoken = segment.heard(turn.submitted)
+                            publish_runtime_event(self.preferences_root, {
+                                "event": "voice_played", "generation": turn.generation, "character_count": len(spoken),
+                            }, detail=spoken)
                 if len(turn.prompts) == 1 and turn.messages and turn.messages[-1]["content"] == PASSWORD_REQUEST:
                     self.tools.password_request = next(iter(turn.prompts)), time.monotonic() + 75
                 self.log(event="turn_complete", generation=turn.generation, retained_turns=len(self.history),

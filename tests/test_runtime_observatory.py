@@ -40,6 +40,19 @@ def test_new_runtime_activity_is_retained_without_private_payload():
     assert event_packet({"event": None}) is None
 
 
+def test_only_the_local_scope_reads_bounded_voice_and_memory_details(tmp_path):
+    for kind, detail in (("voice_transcript", "What did you hear?\n"), ("voice_played", "I heard your question."),
+                         ("memory_consolidation_finished", "Stored episode."), ("tool_result", "private tool data")):
+        publish_runtime_event(tmp_path, {"event": kind, "detail": "untrusted payload", "event_id": 42}, detail=detail)
+    assert all("detail" not in row for row in read_events(tmp_path))
+    records = read_events(tmp_path, include_details=True)
+    assert [record.get("detail") for record in records] == [
+        "What did you hear?", "I heard your question.", "Stored episode.", None,
+    ]
+    assert records[2]["event_id"] == 42
+    assert "detail" not in event_packet({"event": "voice_transcript", "detail": "journal payload"})
+
+
 def test_background_decode_keeps_its_task_identity():
     packet = event_packet({"event": "background_task_decode", "task_id": "task-abc",
                            "stop_reason": "eos", "prompt_tokens": 800, "text": "private"})

@@ -53,7 +53,7 @@ def reasoning_options(root, client):
 
 def trace_options(client):
     parameters = inspect.signature(client).parameters
-    return {name: True for name in ("trace_tools", "trace_final_text") if name in parameters}
+    return {name: True for name in ("trace_tools", "trace_final_text", "observe_voice") if name in parameters}
 
 
 async def listen_route(args, config, token, prefs, route):
@@ -161,6 +161,14 @@ async def listen_route(args, config, token, prefs, route):
         def report_event(event):
             nonlocal reply_active, pcm_started
             kind = event["type"]
+            if kind in {"input.transcript", "client.voice_played"}:
+                heard = event.get("text")
+                if isinstance(heard, str):
+                    publish_runtime_event(args.root, {
+                        "event": "voice_transcript" if kind == "input.transcript" else "voice_played",
+                        "generation": event.get("generation"), "character_count": len(heard),
+                    }, detail=heard)
+                return
             if kind == "input.committed":
                 reply_active, pcm_started = True, False
                 start_preparation()
@@ -191,7 +199,7 @@ async def listen_route(args, config, token, prefs, route):
         try:
             async with aclosing(capture()) as frames, asyncio.timeout(None) as capture_deadline:
                 await run_live(config["url"], frames, boundaries, player,
-                               lambda text: print(text, flush=True), report_event,
+                               lambda _text: None, report_event,
                                token=token, prebuffer_ms=prefs.get("buffer_ms", config["prebuffer_ms"]),
                                **trace_options(run_live), **options)
         finally:

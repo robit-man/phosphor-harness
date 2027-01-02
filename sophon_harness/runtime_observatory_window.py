@@ -14,7 +14,8 @@ from urllib.request import urlopen
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk, Gdk
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import GLib, Gtk, Gdk, Pango, PangoCairo
 
 if __package__:
     from .control import write_file
@@ -30,6 +31,7 @@ BASE_PALETTE = ((1, .74, .24), (1, .93, .48), (.74, .45, .16), (.44, .24, .09), 
 AMBER, HOT, MUTED, EDGE, BLACK = BASE_PALETTE
 HUE = DEFAULT_HUE
 FONT = "Departure Mono"
+LABEL_LINES = 5
 CSS = b"""
 window.phosphor-observatory, .phosphor-observatory box, .phosphor-observatory grid,
 .phosphor-observatory scrolledwindow, .phosphor-observatory viewport, .phosphor-observatory list {
@@ -131,7 +133,7 @@ def snapshot(root):
         except (OSError, ValueError, KeyError, TypeError):
             # The portal can be starting or intentionally unavailable.
             pass
-    events = read_events(root, include_journal=True)
+    events = read_events(root, include_journal=True, include_details=True)
     marker = root / "state/dreaming.active"
     if active == "active" and marker.is_file() and not any(
             interval["channel"] == "MEMORY" and interval["end"] is None for interval in event_intervals(events)):
@@ -290,7 +292,7 @@ def branch(ctx, anchor_x, anchor_y, edge_x, middle_y, opacity):
 COMPACT_LABELS = {
     "speech_detected": "HEARING", "client.speech_detected": "HEARING", "draft_started": "DRAFT",
     "input.staged": "STAGED", "input.committed": "COMMIT", "turn_committed": "COMMIT",
-    "voice_transcript": "HEARD", "voice_model_started": "MODEL", "voice_model_timing": "MODEL",
+    "voice_transcript": "HEARD", "voice_played": "SPOKEN", "voice_model_started": "MODEL", "voice_model_timing": "MODEL",
     "tool_dispatch": "TOOL", "tool_dispatch_end": "RETURN", "response.tool.call": "TOOL",
     "tool.result": "RETURN", "tool_result": "RETURN", "response.text.final": "REPLY",
     "response.text.progress": "UPDATE", "voice_progress_prepared": "UPDATE",
@@ -304,9 +306,18 @@ COMPACT_LABELS = {
 
 
 def description(packet):
-    event = packet["event"].replace("_", " ").replace(".", " ")
+    kind = packet["event"]
+    event = {"voice_transcript": "Recognized speech", "voice_played": "Spoken response",
+             "memory_consolidation_finished": "Memory consolidation",
+             "memory_dmn_finished": "Memory reflection"}.get(kind, kind.replace("_", " ").replace(".", " "))
     fragments = [packet.get("stage") or packet.get("name") or packet.get("unit") or ", ".join(packet.get("names", [])),
                  packet.get("action"), packet.get("decision"), packet.get("status"), packet.get("error_type")]
+    if kind == "voice_transcript" and packet.get("character_count") == 0:
+        fragments.append("No words recognized")
+    for key, label in (("event_id", "source event"), ("cycle_count", "cycles"), ("goal_count", "goals"),
+                       ("archive_count", "archive entries")):
+        if key in packet:
+            fragments.append(f'{label} {packet[key]}')
     if "pending" in packet:
         fragments.append(f'{packet["pending"]} pending')
     if "facts" in packet:
@@ -317,7 +328,27 @@ def description(packet):
         fragments.append(f'{packet["elapsed_s"]:.2f}s')
     if "after_turn_commit_s" in packet:
         fragments.append(f'{packet["after_turn_commit_s"]:.2f}s from commit')
-    return event + "  " + " · ".join(str(value) for value in fragments if value)
+    if packet.get("detail"):
+        fragments.append(packet["detail"])
+    return " · ".join([event, *(str(value) for value in fragments if value)])
+
+
+def wrapped_label(text, *, selectable=False):
+    label = Gtk.Label(label=text, xalign=0, yalign=0, wrap=True, selectable=selectable)
+    label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    label.set_ellipsize(Pango.EllipsizeMode.END)
+    label.set_lines(LABEL_LINES)
+    return label
+
+
+def callout_layout(widget, label, width):
+    layout = widget.create_pango_layout(label)
+    layout.set_font_description(Pango.FontDescription(f"{FONT} 7"))
+    layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+    layout.set_ellipsize(Pango.EllipsizeMode.END)
+    layout.set_height(-LABEL_LINES)
+    layout.set_width(max(1, int(width - 12)) * Pango.SCALE)
+    return layout
 
 
 class ObservatoryWindow(Gtk.ApplicationWindow):
@@ -450,7 +481,7 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
         self.packet_list.connect("row-selected", self.packet_selected)
         scroll.add(self.packet_list)
         packet.pack_start(scroll, True, True, 0)
-        self.detail = Gtk.Label(label="Select a recorded packet", xalign=0, yalign=0, wrap=True, selectable=True)
+        self.detail = wrapped_label("Select a recorded packet", selectable=True)
         self.detail.get_style_context().add_class("scope-small")
         packet.pack_start(self.detail, False, False, 0)
         split.pack2(packet, resize=False, shrink=True)
@@ -717,7 +748,7 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             stamp = Gtk.Label(label=time.strftime("%H:%M:%S", time.localtime(event["time"])) + "  " + event["channel"], xalign=0)
             stamp.get_style_context().add_class("scope-small")
             body.pack_start(stamp, False, False, 0)
-            value = Gtk.Label(label=description(event), xalign=0, wrap=True)
+            value = wrapped_label(description(event))
             body.pack_start(value, False, False, 0)
             row.add(body)
             self.packet_list.add(row)
@@ -726,8 +757,8 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
     def packet_selected(self, _list, row):
         if row is not None:
             fields = [f"{key.replace('_', ' ')}  {value}" for key, value in row.packet.items()
-                      if key not in {"time", "channel", "event"}]
-            self.detail.set_text("\n".join(fields) or description(row.packet))
+                      if key not in {"time", "channel", "event", "detail"}]
+            self.detail.set_text(" · ".join([description(row.packet), *fields]))
 
     def draw_scope(self, widget, ctx):
         width, height = widget.get_allocated_width(), widget.get_allocated_height()
@@ -832,7 +863,7 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             if active or any(packet.get(key) for key in ("activity_id", "request_id", "call_id")):
                 compacted.append(item)
                 continue
-            key = (packet["channel"], packet["event"])
+            key = identifier if packet.get("detail") else (packet["channel"], packet["event"])
             if key not in groups:
                 groups[key] = [item, 1]
             else:
@@ -857,9 +888,9 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
             label = description(packet) if expansion > .42 else COMPACT_LABELS.get(packet["event"], packet["event"].replace("_", " "))
             ctx.select_font_face(FONT); ctx.set_font_size(9)
             box_width = min(max(44, ctx.text_extents(label).x_advance + 14), max(44, right - left), 68 + 170 * expansion)
-            height_box = 19
-            candidates = [(x - box_width - 36, y - 36), (x - box_width - 36, y + 17),
-                          (x + 36, y - 36), (x + 36, y + 17)]
+            height_box = max(19, callout_layout(widget, label, box_width).get_pixel_size()[1] + 6)
+            candidates = [(x - box_width - 36, y - height_box - 17), (x - box_width - 36, y + 17),
+                          (x + 36, y - height_box - 17), (x + 36, y + 17)]
             for proposed_x, proposed_y in candidates:
                 bx = max(left + 2, min(right - box_width - 2, proposed_x))
                 by = max(top + 2, min(bottom - height_box - 2, proposed_y))
@@ -894,20 +925,19 @@ class ObservatoryWindow(Gtk.ApplicationWindow):
                 if identifier not in targets:
                     del self.callouts[identifier]
                 continue
+            layout = callout_layout(widget, label, box_width)
+            height_box = max(19, layout.get_pixel_size()[1] + 6)
+            by = max(top + 2, min(bottom - height_box - 2, by))
             edge = bx + box_width if anchor_x >= bx + box_width / 2 else bx
-            middle = by + 9
+            middle = by + height_box / 2
             branch(ctx, anchor_x, anchor_y, edge, middle, opacity)
             ctx.set_source_rgba(*scope_color((.08, .038, .017), HUE), opacity * .96)
-            rounded_rectangle(ctx, bx, by, box_width, 19); ctx.fill_preserve()
+            rounded_rectangle(ctx, bx, by, box_width, height_box); ctx.fill_preserve()
             ctx.set_source_rgba(*AMBER, opacity * .16); ctx.set_line_width(3); ctx.stroke_preserve()
             ctx.set_source_rgba(*AMBER, opacity); ctx.set_line_width(.8); ctx.stroke()
-            ctx.select_font_face(FONT); ctx.set_font_size(9)
-            visible_label = label
-            if ctx.text_extents(visible_label).x_advance > box_width - 10:
-                while visible_label and ctx.text_extents(visible_label + "…").x_advance > box_width - 10:
-                    visible_label = visible_label[:-1]
-                visible_label += "…"
-            ctx.set_source_rgba(*AMBER, opacity); ctx.move_to(bx + 5, by + 13); ctx.show_text(visible_label)
+            ctx.set_source_rgba(*AMBER, opacity)
+            ctx.move_to(bx + 6, by + (height_box - layout.get_pixel_size()[1]) / 2)
+            PangoCairo.show_layout(ctx, layout)
         return False
 
     def draw_resources(self, widget, ctx):

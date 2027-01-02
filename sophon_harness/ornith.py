@@ -1648,34 +1648,45 @@ class OrnithBackplane:
         decision = self._review_live_decision(messages, media, heard, cancelled,
                                               PUBLIC_ADDRESS_DECISIONS, "live_public_address_review")
         if decision == "quiet" and not cancelled.is_set() and (recognized := heard or live_delivery_heard(media)):
-            decision = self._recheck_live_address(messages, media, recognized, cancelled) or decision
+            decision = self._recheck_live_address(messages, recognized, cancelled) or decision
         if not cancelled.is_set():
             media.live_address_decision = decision
             return decision
         return None
 
-    def _recheck_live_address(self, messages, media, heard, cancelled):
-        from training_suite.sophon_public_delivery import PUBLIC_ADDRESS_DECISIONS
-
-        # Reconsider the invitation with the recognized words. Leave intent
-        # and the answer to the turn itself so this remains a short decision.
+    def _recheck_live_address(self, messages, heard, cancelled):
         try:
             evidence = json.loads(messages[-1]["content"])
             evidence["latest_speech"] = heard
+            room_context = bool(evidence.get("recent_unaddressed_room_speech"))
             encoded = json.dumps(evidence).replace("<", r"\u003c").replace(">", r"\u003e")
             prompt = [{"role": "system", "content": (
                 "Review whether the latest recognized speech invites Phosphor to participate. "
-                "Use the words and recent dialogue as evidence, including any recent dialogue among other people. "
-                "Choose addressed only for a clear invitation, such as a directed question, greeting, request, "
-                "or follow-up in an active exchange. The speaker need not say the assistant's name. "
-                "Choose repeat for a directed request to render supplied words. Choose quiet for ambiguous speech, "
-                "speech addressed elsewhere, an overheard quotation, or talk without an invitation."
+                "A direct question, request, greeting, or follow-up to Phosphor can be addressed without its name. "
+                "Use repeat for a directed request to render supplied words. Use quiet for uncertainty. "
+                "Use elsewhere only if a short verbatim quote from latest_speech shows another addressee "
+                "(other_address) or continues the supplied unaddressed room dialogue (side_exchange). "
+                "Return decision, evidence_kind and quote. Use empty evidence fields for other decisions."
             )}, {"role": "user", "content": encoded}]
-            result = self._review_live_decision(prompt, media, heard, cancelled,
-                                                PUBLIC_ADDRESS_DECISIONS, "live_address_recheck")
-        except (RuntimeError, ValueError, TypeError):
+            schema = {"type": "object", "additionalProperties": False, "properties": {
+                "decision": {"type": "string", "enum": ["addressed", "repeat", "quiet", "elsewhere"]},
+                "evidence_kind": {"type": "string", "enum": ["", "other_address", "side_exchange"]},
+                "quote": {"type": "string"},
+            }, "required": ["decision", "evidence_kind", "quote"]}
+            result = self._chat(prompt, max_tokens=72, timing_stage="live_address_recheck",
+                                review_timeout=LIVE_TEXT_REVIEW_READ_SECONDS, response_format={"type": "json_schema",
+                                "json_schema": {"name": "live_address_recheck", "strict": True, "schema": schema}})
+            decision = _arguments(result.get("content"))
+        except (httpx.HTTPError, RuntimeError, ValueError, TypeError):
             return None
-        return result if not cancelled.is_set() and result in PUBLIC_ADDRESS_DECISIONS else None
+        if cancelled.is_set():
+            return None
+        answer = decision.get("decision")
+        if answer == "elsewhere":
+            quote = decision.get("quote")
+            return "elsewhere" if isinstance(quote, str) and grounded_addressee_evidence(
+                decision.get("evidence_kind"), quote, heard, room_context=room_context) else "quiet"
+        return answer if answer in {"addressed", "repeat", "quiet"} else None
 
     def extract_live_repetition(self, messages, *, cancelled):
         if cancelled.is_set():

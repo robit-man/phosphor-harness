@@ -1,6 +1,8 @@
 from collections import deque
 from contextlib import nullcontext
+from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 from threading import Event
 import time
 from types import SimpleNamespace
@@ -392,6 +394,35 @@ class DuplexVoiceTests(unittest.TestCase):
         speech.more.set()
         self.play_until(loop, lambda: loop.player is not None)
         self.assertIn("first_non_silent_pcm", [event["event"] for event in events])
+
+    def test_local_observatory_records_recognized_and_drained_speech(self):
+        from sophon_harness.runtime_observatory import read_events
+
+        loop, backplane, speech, _, journal = self.make_loop({
+            0: [SpeechBoundary("speech_started", 0), SpeechBoundary("draft", 0, 0), SpeechBoundary("commit", 0, 0)],
+        }, with_tool=False)
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        loop.preferences_root = Path(root.name)
+        loop.embed = lambda pcm, _cancelled: SimpleNamespace(pcm=pcm, user_text="")
+        complete = backplane.complete_turn
+
+        def frames(*_args, **_options):
+            yield b"\x11\x11" * 960
+
+        def recognize(*args, media, **kwargs):
+            media.reference_transcript = "Words recognized after encoding."
+            return complete(*args, media=media, **kwargs)
+
+        backplane.complete_turn = recognize
+        speech.frames = frames
+        loop.feed(0, frame(1))
+        self.play_until(loop, lambda: any(event["event"] == "turn_complete" for event in journal))
+        packets = read_events(loop.preferences_root, include_details=True)
+        self.assertEqual([(packet["event"], packet["detail"]) for packet in packets], [
+            ("voice_transcript", "Words recognized after encoding."), ("voice_played", "An audible answer."),
+        ])
+        self.assertFalse(any("detail" in event or "transcript" in event for event in journal))
 
     def test_slow_synthesis_waits_for_contiguous_pcm_without_stalling_capture(self):
         from sophon_harness.duplex_voice import _Turn

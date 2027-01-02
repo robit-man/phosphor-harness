@@ -236,14 +236,15 @@ def test_live_public_reviews_have_separate_bounded_uncached_requests(monkeypatch
     ]
 
 
-@pytest.mark.parametrize(("heard", "verdict", "expected"), [
-    ("Could you set a reminder?", "addressed", "addressed"),
-    ("Morgan, could you reopen the window?", "quiet", "quiet"),
-    ("I wonder what time it is.", "quiet", "quiet"),
-    ("Would you read this aloud? First, check the label.", "repeat", "repeat"),
-    ("Is anyone there?", None, "quiet"),
+@pytest.mark.parametrize(("heard", "verdict", "quote", "expected"), [
+    ("Could you set a reminder?", "addressed", "", "addressed"),
+    ("Morgan, could you reopen the window?", "elsewhere", "Morgan, could you", "elsewhere"),
+    ("Could you reopen the window?", "elsewhere", "Morgan, could you", "quiet"),
+    ("I wonder what time it is.", "quiet", "", "quiet"),
+    ("Would you read this aloud? First, check the label.", "repeat", "", "repeat"),
+    ("Is anyone there?", None, "", "quiet"),
 ])
-def test_quiet_review_rechecks_recognized_speech_for_an_invitation(monkeypatch, heard, verdict, expected):
+def test_quiet_review_rechecks_recognized_speech_for_an_invitation(monkeypatch, heard, verdict, quote, expected):
     from training_suite.sophon_public_delivery import public_address_prompt
 
     monkeypatch.setenv("PHOSPHOR_TEST_MODEL_FLOOR", "phosphor")
@@ -264,12 +265,12 @@ def test_quiet_review_rechecks_recognized_speech_for_an_invitation(monkeypatch, 
         assert evidence["recent_unaddressed_room_speech"] == room_speech
         assert request.extensions["timeout"]["read"] == 15
         assert payload["id_slot"] == 1 and not payload["cache_prompt"]
-        assert payload["max_tokens"] == requests[0]["max_tokens"]
+        assert payload["max_tokens"] <= 72
         assert payload["chat_template_kwargs"]["enable_thinking"] is False
         assert "reasoning_budget_tokens" not in payload
         if verdict is None:
             raise httpx.ReadTimeout("address review timed out", request=request)
-        return response(json.dumps({"decision": verdict}))
+        return response(json.dumps({"decision": verdict, "evidence_kind": "other_address" if quote else "", "quote": quote}))
 
     with OrnithBackplane("http://127.0.0.1", "phosphor", transport=httpx.MockTransport(review)) as model:
         prompt = public_address_prompt([], 0, "", room_speech)

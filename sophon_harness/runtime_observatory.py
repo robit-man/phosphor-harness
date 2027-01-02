@@ -19,7 +19,7 @@ EVENT_CHANNEL = {
     "speech_detected": "INPUT", "draft_started": "INPUT", "draft_revised": "INPUT",
     "interruption_captured": "INPUT",
     "duplex_turn_assessment_started": "INFERENCE", "duplex_turn_assessed": "INFERENCE",
-    "turn_committed": "INPUT", "input.committed": "INPUT", "voice_transcript": "HEARD",
+    "turn_committed": "INPUT", "input.committed": "INPUT", "voice_transcript": "HEARD", "voice_played": "SAID",
     "voice_model_started": "INFERENCE", "voice_model_timing": "INFERENCE", "voice_model_request": "INFERENCE",
     "tool_call": "TOOLS", "tool_result": "TOOLS", "tool_dispatch": "TOOLS", "tool_dispatch_end": "TOOLS", "task_resumed": "TASKS",
     "resource_inventory_started": "TOOLS", "resource_inventory_finished": "TOOLS",
@@ -69,6 +69,7 @@ def annotation_life(age):
 
 
 MAX_BYTES = 2 * 1024 * 1024
+DETAIL_EVENTS = {"voice_transcript", "voice_played", "memory_consolidation_finished"}
 _EVENT_LOCK = Lock()
 
 
@@ -114,7 +115,7 @@ def event_packet(fields, timestamp=None):
     # Preserve measured scalar activity and bounded machine identifiers. Raw
     # spoken content, model reasoning, credentials and tool payloads stay in
     # their actual authorized stores; activity packets describe the work.
-    counts = {"generation", "episodes", "facts", "pending", "events", "entities", "vectors",
+    counts = {"generation", "event_id", "episodes", "facts", "pending", "events", "entities", "vectors",
               "probability_finished", "probability_backchannel", "threshold", "active_facts", "cpu_embeddings", "external_power", "battery_percent", "speaker_stream", "encoding_active",
               "seq", "before_seq", "through_seq", "spectrum", "mean", "dry", "terse", "cruel", "sultry", "expressive", "restart",
               "prior_receipts", "completed_receipts", "retained_turns", "acoustic", "draft_review", "http_status", "thinking_enabled",
@@ -141,9 +142,13 @@ def event_packet(fields, timestamp=None):
     return packet
 
 
-def publish_runtime_event(root, fields):
+def publish_runtime_event(root, fields, *, detail=None):
     if root is None or (packet := event_packet(fields)) is None:
         return
+    if packet["event"] in DETAIL_EVENTS and isinstance(detail, str):
+        cleaned = " ".join("".join(c if c.isprintable() else " " for c in detail[:4096]).split())
+        if cleaned:
+            packet["detail"] = cleaned
     path = Path(root) / "state/runtime-observatory.jsonl"
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -154,13 +159,14 @@ def publish_runtime_event(root, fields):
             if path.exists() and path.stat().st_size >= MAX_BYTES:
                 path.replace(path.with_suffix(".previous"))
             with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as stream:
+                os.fchmod(stream.fileno(), 0o600)
                 stream.write(json.dumps(packet, separators=(",", ":")) + "\n")
     except OSError:
         # Observation must not interrupt actual inference, playback or storage.
         return
 
 
-def read_events(root, seconds=900, *, include_journal=False):
+def read_events(root, seconds=900, *, include_journal=False, include_details=False):
     cutoff = time.time() - seconds
     events = []
     path = root / "state/runtime-observatory.jsonl"
@@ -171,6 +177,8 @@ def read_events(root, seconds=900, *, include_journal=False):
                     try:
                         packet = json.loads(line)
                         if packet["channel"] in CHANNELS:
+                            if not include_details:
+                                packet.pop("detail", None)
                             events.append(packet)
                     except (ValueError, KeyError, TypeError):
                         continue
