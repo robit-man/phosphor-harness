@@ -319,7 +319,8 @@ def compact_live_prompt(instructions):
 
 
 def compact_round_prompt(messages, visible_tools, audio_index, *, personality_root=None, affect_available=False,
-                         stable_native_prefix=False, managed_system_message=None, receipt_prompt_budget=12_000):
+                         stable_native_prefix=False, managed_system_message=None, receipt_prompt_budget=12_000,
+                         device_clock=None):
     """Let the native model choose when its actual receipts satisfy the request."""
     from sophon_harness.context_compaction import compact_receipt_bodies
     from sophon_harness.tools import current_turn
@@ -342,6 +343,12 @@ def compact_round_prompt(messages, visible_tools, audio_index, *, personality_ro
         if suffix:
             system, *history = messages
             messages = [{**system, "content": system["content"] + suffix}, *history]
+    if device_clock is not None and audio_index is not None:
+        entry = messages[audio_index]
+        if entry["role"] == "user" and isinstance(entry["content"], str):
+            note = f"<device_clock_observation>Local device clock: {device_clock()}</device_clock_observation>"
+            messages = [*messages[:audio_index], {**entry, "content": f"{entry['content']}\n{note}".lstrip("\n")},
+                        *messages[audio_index + 1:]]
     turn = current_turn(messages, audio_index)
     if receipt_prompt_budget is not None:
         messages = compact_receipt_bodies(messages, visible_tools, receipt_prompt_budget)
@@ -400,6 +407,7 @@ def install_compact_voice_context(profile=None, *, port=None, token_file=None):
 
     tools.active_tools = partial(tools.active_tools, initial_core=tools.PRISM_CORE_TOOLS)
     sophon_harness_session.phosphor_live_prompt = compact_live_prompt
+    from training_suite.sophon_public_delivery import local_clock_observation
     configured_root = os.environ.get("PHOSPHOR_PERSONALITY_ROOT")
     package = Path(__file__).resolve().parent.parent
     root = (Path(configured_root) if configured_root else package.parent.parent
@@ -415,7 +423,7 @@ def install_compact_voice_context(profile=None, *, port=None, token_file=None):
     sophon_harness_session.phosphor_round_prompt = partial(compact_round_prompt, personality_root=root,
                                                            affect_available=bool((profile or {}).get("speech_affect")),
                                                            stable_native_prefix=bool((profile or {}).get("qwen4", {}).get("stable_native_prefix")),
-                                                           managed_system_message=managed)
+                                                           managed_system_message=managed, device_clock=local_clock_observation)
     native_stream = bool((profile or {}).get("qwen4", {}).get("native_direct_stream"))
     sophon_harness_session.PhosphorConversation = with_acoustic_history(
         sophon_harness_session.PhosphorConversation, attach_current=not native_stream,

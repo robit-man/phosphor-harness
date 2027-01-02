@@ -243,6 +243,22 @@ def test_stable_native_prefix_keeps_progress_in_the_current_tool_message():
     assert "runtime_guidance" not in messages[-1]["content"]
 
 
+def test_device_clock_is_observed_in_the_current_acoustic_prompt():
+    from scripts.run_prism_backend import compact_round_prompt
+
+    history = [{"role": "system", "content": "Speak naturally."},
+               {"role": "user", "content": "An earlier request."},
+               {"role": "assistant", "content": "An earlier reply."},
+               {"role": "user", "content": "Current recognition."}]
+    observation = "Friday, 2027-01-01 20:00:00 PST (-0800)"
+    prompt = compact_round_prompt(history, [], 3, stable_native_prefix=True, device_clock=lambda: observation)
+    assert prompt[:3] == history[:3]
+    assert prompt[3]["content"] == (
+        f"Current recognition.\n<device_clock_observation>Local device clock: {observation}</device_clock_observation>"
+    )
+    assert history[3]["content"] == "Current recognition."
+
+
 def test_prism_bounds_receipt_bodies_without_moving_the_active_audio(monkeypatch, tmp_path):
     from scripts.run_prism_backend import compact_round_prompt
 
