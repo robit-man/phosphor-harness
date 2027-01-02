@@ -13,7 +13,6 @@ import time
 
 from .context_compaction import compact_receipt_bodies
 from .control import read_json, write_file
-from .native_recovery import _BUDGET_ERROR
 from .runtime_observatory import publish_runtime_event
 from .task_inference import TaskInference
 
@@ -90,6 +89,7 @@ class PrismTaskService:
 
     @contextmanager
     def running(self):
+        from .native_recovery import _BUDGET_ERROR
         from training_suite.models.qwen4_audio_backplane import TURN_REASONING
         from training_suite.models.native_turn import NativeAssistantFormatError
         from training_suite.sophon_acoustic_websocket import read_acoustic_token

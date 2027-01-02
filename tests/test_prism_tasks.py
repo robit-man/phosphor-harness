@@ -3,9 +3,34 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
+import subprocess
+import sys
 from threading import Event
 
 from sophon_harness.task_inference import TaskInference
+
+
+def test_tool_portal_can_load_task_state_without_native_decoder_dependencies(tmp_path):
+    from portal import app as adapter_app
+
+    adapter = Path(adapter_app.__file__).resolve().parent.parent
+    subprocess.run([sys.executable, "-c", """
+import sys
+from pathlib import Path
+from importlib.abc import MetaPathFinder
+
+class PortalWithoutDecoder(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "training_suite" or fullname.startswith("training_suite."):
+            raise ModuleNotFoundError("the tool portal has no native decoder package")
+
+sys.meta_path.insert(0, PortalWithoutDecoder())
+from harness.location import BrowserLocationProvider
+from sophon_harness.portal_server import make_app
+BrowserLocationProvider.start = lambda self: None
+state = Path(sys.argv[2])
+make_app(Path(sys.argv[1]), state, state, enable_camera=False, episodic_memory=False)
+""", str(adapter), str(tmp_path)], check=True, timeout=20)
 
 
 def test_durable_task_prompt_carries_the_actual_device_date(monkeypatch):
