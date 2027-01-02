@@ -348,6 +348,54 @@ def test_compact_prism_menu_keeps_native_discovery_and_revealed_capabilities():
                         initial_core=PRISM_CORE_TOOLS) == catalog
 
 
+def test_voice_status_receipt_preserves_task_progress_without_archived_executor_fields(tmp_path):
+    from training_suite.models.native_turn import NativeToolCall
+
+    status = {"found": True, "task": {
+        "task_id": "dashboard-id", "status": "running", "objective": "Build the requested page.",
+        "current_stage": "Checking local prerequisites", "progress": ["Verified the tunnel client is installed."],
+        "actions": [{"arguments": '"' * 4000}] * 12, "task_state": {"private_working_set": "large"},
+    }}
+    token = tmp_path / "token"
+    token.write_text("b" * 32)
+    token.chmod(0o600)
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"tools": [definition("tool_search"), definition("background_task")]})
+        return httpx.Response(200, json={"result": status})
+
+    with PortalTools("http://127.0.0.1:18214", token, transport=httpx.MockTransport(handler)) as tools:
+        call = NativeToolCall("status", "background_task", {"action": "status", "task_id": "dashboard-id"})
+        envelope = json.loads(tools.dispatch(call, Event()).as_message()["content"])
+    assert envelope["data"]["task"] == {
+        key: status["task"][key] for key in ("task_id", "status", "objective", "current_stage", "progress")
+    }
+
+
+def test_nested_shell_json_preview_fits_native_receipt_budget(tmp_path, monkeypatch):
+    from training_suite.models.native_turn import NativeToolCall
+
+    monkeypatch.setenv("PHOSPHOR_TOOL_OUTPUT_DIR", str(tmp_path))
+    token = tmp_path / "token"
+    token.write_text("b" * 32)
+    token.chmod(0o600)
+    stdout = '"\\' * 4000
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"tools": [definition("tool_search"), definition("shell")]})
+        return httpx.Response(200, json={"result": {"exit_code": 0, "stdout": stdout, "timed_out": False}})
+
+    with PortalTools("http://127.0.0.1:18214", token, transport=httpx.MockTransport(handler)) as tools:
+        call = NativeToolCall("read", "shell", {"command": "cat report.json", "intent": "inspect"})
+        result = tools.dispatch(call, Event())
+    envelope = json.loads(result.as_message()["content"])
+    assert envelope["status"] == "ok"
+    assert envelope["data"]["exit_code"] == 0
+    assert json.loads(Path(envelope["data"]["full_output"]).read_text())["stdout"] == stdout
+
+
 def test_failed_fetch_keeps_source_discovery_available():
     tools = object.__new__(PortalTools)
     tools._definitions = {"web_search": definition("web_search"), "web_fetch": definition("web_fetch")}

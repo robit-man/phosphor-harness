@@ -357,6 +357,30 @@ def _text_receipt(value, token: str):
     return value
 
 
+def _voice_task_receipt(value):
+    """Give live speech the task's actual status without its full executor context."""
+    def task_summary(task):
+        summary = {key: task[key] for key in ("task_id", "status", "current_stage", "round") if key in task}
+        for key, limit in (("objective", 420), ("result", 1600), ("error", 480)):
+            if isinstance(text := task.get(key), str) and text:
+                archive = _save_full_receipt("background_task", _json(task)) if key == "result" and len(text) > limit else None
+                summary[key] = _middle_cut(text, limit, archive)
+        if isinstance(progress := task.get("progress"), list):
+            summary["progress"] = [line[:320] for line in progress[-3:] if isinstance(line, str)]
+        return summary
+
+    result = {key: value[key] for key in ("accepted", "found", "worker_ready", "next_action", "ok", "error", "message")
+              if key in value}
+    if "task_id" in value:
+        result.update(task_summary(value))
+    if isinstance(value.get("task"), dict):
+        result["task"] = task_summary(value["task"])
+    for key in ("tasks", "active_tasks"):
+        if isinstance(entries := value.get(key), list):
+            result[key] = [task_summary(task) for task in entries if isinstance(task, dict)]
+    return result
+
+
 def _compact_episodic_receipt(receipt):
     if not isinstance(receipt.get("results"), list):
         return receipt
@@ -900,6 +924,8 @@ class PortalTools:
             if standalone_bluetooth:
                 value = bluetooth_observation(value, name_filter.strip())
             receipt = _text_receipt(value, self.token)
+            if name == "background_task":
+                receipt = _voice_task_receipt(receipt)
             if name == "episodic_search":
                 receipt = _compact_episodic_receipt(receipt)
             if name == "terminal_session" and arguments.get("action") == "list" and receipt.get("scope") == "current_portal_session":
@@ -945,7 +971,13 @@ class PortalTools:
                 if name == "browser_interact":
                     bounded.update(_browser_summary(receipt))
                 else:
-                    bounded["receipt"] = _middle_cut(_json_page_first(receipt), MAX_RECEIPT, full_output)
+                    if isinstance(bounded.get("message"), str):
+                        bounded["message"] = bounded["message"][:600]
+                    # The preview is serialized as a string, so embedded quotes
+                    # and backslashes need space in the enclosing JSON too.
+                    remaining = MAX_RECEIPT - len(_json(bounded)) - 512
+                    if remaining > 0:
+                        bounded["receipt"] = _middle_cut(_json_page_first(receipt), remaining // 2, full_output)
                 return bounded
             return receipt
         except httpx.HTTPStatusError as failure:

@@ -12,6 +12,7 @@ import time
 
 from .context_compaction import compact_receipt_bodies
 from .control import read_json, write_file
+from .native_recovery import _BUDGET_ERROR
 from .runtime_observatory import publish_runtime_event
 from .task_inference import TaskInference
 
@@ -141,9 +142,20 @@ class PrismTaskService:
                         turn = service._task_complete(
                             messages, media=None, tools=tools, audio_index=None,
                             max_new_tokens=payload["options"]["num_predict"], cancelled=cancelled,
+                            trace_decode=lambda timing: publish_runtime_event(service.root, {
+                                "event": "background_task_decode", "channel": "INFERENCE", "task_id": self.task_id,
+                                **{key: timing[key] for key in ("prompt_tokens", "generated_tokens", "stop_reason")
+                                   if key in timing},
+                            }),
                         )
                     except NativeAssistantFormatError as error:
                         raise worker_module._MalformedToolCall(str(error)) from error
+                    except RuntimeError as error:
+                        if str(error) != _BUDGET_ERROR:
+                            raise
+                        raise worker_module._MalformedToolCall(
+                            "The native draft exhausted its output budget. Choose one smaller, complete action."
+                        ) from error
                     finally:
                         TURN_REASONING.reset(reasoning)
                     if cancelled.is_set() or turn is None:
@@ -164,7 +176,7 @@ class PrismTaskService:
                     model="prism-native", foreground_active=self.admission.live, stop=Event(),
                     on_complete=lambda task: announce("background_task_finished", task),
                     on_progress=lambda task: announce("background_task_progress", task),
-                    manage_execute_audit=False,
+                    step_token_limit=1152, manage_execute_audit=False,
                 )
                 agent.start()
                 workers.append(agent)
